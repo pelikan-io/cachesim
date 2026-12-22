@@ -509,7 +509,9 @@ mod tests {
                 let size = 40 + (id as u32 * 37) % 1000;
                 let op = [Op::Get, Op::Get, Op::Set, Op::Delete][(x >> 20) as usize % 4];
                 let mut e = row(i, id, size, -1, Some(op as u8));
-                e.key_size = Some(8 + (id as u32 % 30));
+                // Keys are half the object, so charging the value alone would
+                // change the results.
+                e.key_size = Some(size / 2);
                 e.value_size = (op != Op::Get).then(|| size - e.key_size.unwrap());
                 e
             })
