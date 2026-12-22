@@ -100,6 +100,9 @@ pub enum Error {
 
     #[error("Fetch error: {0}")]
     Fetch(String),
+
+    #[error("Local tiers: {0}")]
+    Tiers(String),
 }
 
 /// Each `cachetrace` error maps to the variant of the same name, carrying the
@@ -130,6 +133,7 @@ impl From<kvtrace::Error> for Error {
             kvtrace::Error::Arrow(e) => Self::Arrow(e),
             kvtrace::Error::InvalidFormat(m) => Self::InvalidFormat(m),
             kvtrace::Error::Fetch(m) => Self::Fetch(m),
+            kvtrace::Error::Tiers(m) => Self::Tiers(m),
             other => Self::InvalidFormat(other.to_string()),
         }
     }
@@ -158,6 +162,7 @@ mod tests {
             Error::from(kvtrace::Error::Arrow(ar())),
             Error::from(kvtrace::Error::InvalidFormat("bad".into())),
             Error::from(kvtrace::Error::Fetch("net".into())),
+            Error::from(kvtrace::Error::Tiers("gpu".into())),
         ];
         for errs in [&from_trace[..], &from_kv[..]] {
             assert!(
@@ -168,5 +173,6 @@ mod tests {
             assert!(matches!(&errs[3], Error::InvalidFormat(m) if m == "bad"));
         }
         assert!(matches!(&from_kv[4], Error::Fetch(m) if m == "net"));
+        assert!(matches!(&from_kv[5], Error::Tiers(m) if m == "gpu"));
     }
 }

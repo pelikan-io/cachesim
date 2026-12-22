@@ -13,6 +13,9 @@
 //!   the ids a lookup probes at a chunk ([`ObjectMapper`]).
 //! * [`mooncake`]: conversion of the public Mooncake trace into the request
 //!   format.
+//! * [`tiers`]: the local cache tiers of one serving-engine instance (vLLM's
+//!   GPU prefix cache, LMCache's CPU and disk backends) and the per-request
+//!   step that finds which chunks reach the remote store ([`LocalTiers`]).
 //! * `hf` (feature `hf-fetch`, on by default): fetch a model's `config.json`
 //!   from Hugging Face. Without the feature the crate has no HTTP client.
 //!
@@ -27,6 +30,7 @@ pub mod hf;
 pub mod mooncake;
 pub mod objects;
 pub mod output;
+pub mod tiers;
 
 pub use format::{Request, RequestReader, RequestWriter};
 pub use geometry::{
@@ -36,6 +40,7 @@ pub use objects::{
     obj_id, obj_id_fields, KvObject, LookupIds, ObjectKind, ObjectMapper, Objects, SLOT_CHUNK,
     SLOT_STATE,
 };
+pub use tiers::{LocalTiers, Served, TierCapacities, TierConfig};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,6 +67,10 @@ pub enum Error {
 
     #[error("Fetch error: {0}")]
     Fetch(String),
+
+    /// A local-tier configuration or request that [`tiers`] refuses.
+    #[error("Local tiers: {0}")]
+    Tiers(String),
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
