@@ -61,7 +61,7 @@ impl Ends {
 
 /// What [`LruTier::insert`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Insert {
+pub(crate) enum Insert {
     /// The tier already held the chunk; its position is unchanged.
     Held,
     /// The chunk was appended at the most-recent end, after evicting the
@@ -89,7 +89,8 @@ pub enum Insert {
 /// second ("parked") list, so the next eviction does not scan it again; the
 /// parked entries were the least recent when parked and stay ahead of the
 /// main list, so [`unpin_all`](Self::unpin_all) puts the parked list back in
-/// front of the main list unchanged. Its cost is the size of the pin set.
+/// front of the main list unchanged. Its cost is proportional to the largest
+/// pin set the tier has had.
 #[derive(Debug, Clone)]
 pub struct LruTier {
     capacity: usize,
@@ -103,7 +104,7 @@ pub struct LruTier {
 
 impl LruTier {
     /// An empty tier holding at most `capacity` chunks; 0 is off.
-    pub fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
             nodes: Vec::new(),
@@ -137,7 +138,7 @@ impl LruTier {
     }
 
     /// Move `id` to the most-recent end. Returns whether the tier holds it.
-    pub fn touch(&mut self, id: u64) -> bool {
+    pub(crate) fn touch(&mut self, id: u64) -> bool {
         let Some(&i) = self.index.get(&id) else {
             return false;
         };
@@ -148,14 +149,14 @@ impl LruTier {
     }
 
     /// Touch `chunks` from last to first, so `chunks[0]` ends most recent.
-    pub fn touch_rev(&mut self, chunks: &[u64]) {
+    pub(crate) fn touch_rev(&mut self, chunks: &[u64]) {
         for &id in chunks.iter().rev() {
             self.touch(id);
         }
     }
 
     /// Insert `id` if absent; see [`Insert`].
-    pub fn insert(&mut self, id: u64) -> Insert {
+    pub(crate) fn insert(&mut self, id: u64) -> Insert {
         if self.capacity == 0 {
             return Insert::Declined;
         }
@@ -190,7 +191,7 @@ impl LruTier {
     }
 
     /// Remove `id`. Returns whether the tier held it.
-    pub fn remove(&mut self, id: u64) -> bool {
+    pub(crate) fn remove(&mut self, id: u64) -> bool {
         let Some(i) = self.index.remove(&id) else {
             return false;
         };
@@ -201,7 +202,7 @@ impl LruTier {
 
     /// Evict the least recent entry that is not pinned, and return it.
     /// `None` when every entry is pinned or the tier is empty.
-    pub fn evict(&mut self) -> Option<u64> {
+    pub(crate) fn evict(&mut self) -> Option<u64> {
         loop {
             let i = self.main.head;
             if i == NIL {
@@ -222,7 +223,7 @@ impl LruTier {
     /// Add `id` to the pin set. It is not evictable until
     /// [`unpin_all`](Self::unpin_all), whether the tier holds it now or
     /// inserts it later.
-    pub fn pin(&mut self, id: u64) {
+    pub(crate) fn pin(&mut self, id: u64) {
         if self.pins.insert(id) {
             if let Some(&i) = self.index.get(&id) {
                 self.nodes[i].pinned = true;
@@ -235,7 +236,7 @@ impl LruTier {
     }
 
     /// Empty the pin set. Recency order is unchanged.
-    pub fn unpin_all(&mut self) {
+    pub(crate) fn unpin_all(&mut self) {
         for id in self.pins.drain() {
             if let Some(&i) = self.index.get(&id) {
                 self.nodes[i].pinned = false;
@@ -333,7 +334,7 @@ pub struct GpuTier {
 }
 
 impl GpuTier {
-    pub fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             lru: LruTier::new(capacity),
         }
@@ -368,7 +369,7 @@ impl GpuTier {
     /// Refuses more chunks than the capacity, leaving the tier unchanged.
     /// `chunks` should hold distinct ids; a repeated id ends at the position
     /// of its first occurrence.
-    pub fn update(&mut self, chunks: &[u64]) -> Result<(), Error> {
+    pub(crate) fn update(&mut self, chunks: &[u64]) -> Result<(), Error> {
         let cap = self.capacity();
         if cap == 0 {
             return Ok(());
@@ -480,6 +481,7 @@ impl TierCapacities {
 /// What the local tiers did with one request (step 8 of the design
 /// document, plus the intermediate prefix lengths).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Served {
     /// The chunks after the local hit, `c[L..n)`: the part of the prompt
     /// the remote store is asked about.
@@ -502,8 +504,8 @@ pub struct Served {
 /// The local tiers of one engine instance and the remote it stores to.
 ///
 /// The remote is the set of chunk ids ever stored (an unbounded remote,
-/// approximation A5). It belongs to this value; with several instances it
-/// is shared, which is a later task.
+/// approximation A5). It belongs to this value, so two `LocalTiers`
+/// do not see each other's stores.
 #[derive(Debug, Clone)]
 pub struct LocalTiers {
     chunk_tokens: u32,
@@ -993,6 +995,31 @@ mod tests {
                   cpu: &[3, 4, 1], disk: &[5, 6, 7, 1, 2], gpu: &[4, 3, 2, 1] },
         ];
         run_example(&mut t, &rows);
+    }
+
+    /// Rules the two worked examples do not check.
+    #[test]
+    fn steps_not_covered_by_the_examples() {
+        // The pins end before step 6: storing 3 evicts 2, a lookup hit.
+        let mut t = LocalTiers::new(caps(0, 2, 0), 256, 3).unwrap();
+        t.serve(&req(1, &[1, 2], 522)).unwrap();
+        t.serve(&req(2, &[1, 2, 3], 778)).unwrap();
+        assert_eq!(t.cpu().ids(), [1, 3]);
+        assert!(!t.cpu().is_pinned(1));
+
+        // Step 6 touches a chunk the disk already holds.
+        let mut t = LocalTiers::new(caps(0, 0, 3), 256, 2).unwrap();
+        t.serve(&req(1, &[1, 2], 522)).unwrap();
+        t.serve(&req(2, &[9, 1], 522)).unwrap();
+        assert_eq!(t.disk().ids(), [2, 9, 1]);
+
+        // The disk lookup starts at c[Lc], with c[0] absent from the disk.
+        let mut t = LocalTiers::new(caps(0, 1, 1), 256, 2).unwrap();
+        t.serve(&req(1, &[1, 2], 522)).unwrap();
+        t.serve(&req(2, &[1], 266)).unwrap();
+        assert_eq!((t.cpu().ids(), t.disk().ids()), (vec![1], vec![2]));
+        let s = t.serve(&req(3, &[1, 2], 522)).unwrap();
+        assert_eq!((s.cpu_prefix, s.local_chunks), (1, 2));
     }
 
     /// Both examples' requests in one trace, for the controls.
