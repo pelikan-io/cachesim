@@ -64,8 +64,8 @@ pub fn annotate_next_access(
     let input = input.as_ref();
     let out = plan_output(input, &std::fs::metadata(input)?, output.as_ref())?;
     // The answers file is 8 bytes per row. Put it beside the output when the
-    // output is written through a temporary file, since that directory has
-    // room for a file of the trace's size.
+    // output is written through a temporary file, so that a small or
+    // memory-backed system temp directory is not filled.
     let scratch_dir = out.temp.as_ref().and_then(|t| t.parent()).map(|d| {
         if d.as_os_str().is_empty() {
             Path::new(".")
@@ -109,6 +109,8 @@ fn annotate_to(
     sync: bool,
     scratch_dir: Option<&Path>,
 ) -> Result<AnnotateStats, Error> {
+    // Opened first: it checks the column types before the backward pass.
+    let reader = TraceReader::open(input)?;
     // Row-group geometry from the footer: how many groups, how long each is,
     // and where each starts in virtual time.
     // The footer is parsed once and reused for every row group.
@@ -198,7 +200,6 @@ fn annotate_to(
     // Forward pass: copy each row with its answer.
     answers_file.seek(SeekFrom::Start(0))?;
     let mut answers_in = BufReader::new(answers_file);
-    let reader = TraceReader::open(input)?;
     let mut writer = TraceWriter::create(target, batch_size)?;
     for (k, v) in reader.key_value_metadata() {
         writer.append_key_value_metadata(k.clone(), v.clone());

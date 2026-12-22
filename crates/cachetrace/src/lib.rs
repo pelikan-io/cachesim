@@ -16,8 +16,9 @@
 //! The core of the crate is the schema ([`trace_schema`]), the row type
 //! ([`TraceEntry`], [`Op`]), [`TraceReader`] and [`TraceWriter`]. The `import`
 //! cargo feature (on by default) adds conversion from libCacheSim binary
-//! traces and [pelikan-io/cache-trace](https://github.com/pelikan-io/cache-trace)
-//! CSV files (optionally zstd-compressed). Build with
+//! traces, [pelikan-io/cache-trace](https://github.com/pelikan-io/cache-trace)
+//! CSV files and Meta's key-value cache trace CSV files (both optionally
+//! zstd-compressed). Build with
 //! `default-features = false` to leave the importers out; that removes this
 //! crate's direct dependencies on `ahash` and `zstd`, but both are still
 //! built through `arrow` and `parquet`.
@@ -42,7 +43,9 @@ use parquet::file::properties::WriterProperties;
 #[cfg(feature = "import")]
 mod import;
 #[cfg(feature = "import")]
-pub use import::{convert_bin_to_parquet, convert_cache_trace_to_parquet, BinFormat};
+pub use import::{
+    convert_bin_to_parquet, convert_cache_trace_to_parquet, convert_meta_kv_to_parquet, BinFormat,
+};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -287,13 +290,20 @@ fn check_columns(file_schema: &Schema) -> Result<(), Error> {
             Ok(found) => {
                 let ok = match (found.data_type(), expected.data_type()) {
                     (DataType::Timestamp(a, _), DataType::Timestamp(b, _)) => a == b,
+                    // pyarrow gives an all-null column this type.
+                    (DataType::Null, _) => expected.is_nullable(),
                     (a, b) => a == b,
                 };
                 if !ok {
+                    let wanted = match expected.data_type() {
+                        DataType::Timestamp(..) => {
+                            "Timestamp(ns) with or without a timezone".to_string()
+                        }
+                        other => other.to_string(),
+                    };
                     return Err(Error::InvalidFormat(format!(
-                        "column `{name}` has type {}, expected {}",
+                        "column `{name}` has type {}, expected {wanted}",
                         found.data_type(),
-                        expected.data_type()
                     )));
                 }
             }
@@ -319,7 +329,8 @@ impl TraceReader {
     /// - `timestamp`, `obj_id` and `obj_size` must be present. A missing
     ///   `next_access_vtime` reads as `-1`, a missing `op` or `ttl` as `None`.
     /// - A column named in the schema must have the schema's Arrow type
-    ///   (`timestamp` may carry any timezone). Otherwise `open` returns
+    ///   (`timestamp` may carry any timezone; `op` and `ttl` may have type
+    ///   `Null`, which reads as `None`). Otherwise `open` returns
     ///   [`Error::InvalidFormat`] naming the column, the type found and the
     ///   type expected.
     /// - Columns that are not in the schema are ignored.
@@ -581,6 +592,73 @@ mod tests {
         );
         let msg = open_err(&path);
         assert!(msg.contains("obj_size") && msg.contains("missing"), "{msg}");
+
+        for missing in ["timestamp", "obj_id"] {
+            let cols: Vec<(&str, ArrayRef, bool)> = vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+                ("obj_size", Arc::new(UInt32Array::from(vec![5, 6])), false),
+            ];
+            let cols = cols.into_iter().filter(|c| c.0 != missing).collect();
+            write_columns(&path, cols);
+            let msg = open_err(&path);
+            assert!(msg.contains(missing) && msg.contains("missing"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn open_refuses_microsecond_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        let us = arrow::array::TimestampMicrosecondArray::from(vec![1i64, 2]);
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", Arc::new(us), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+                ("obj_size", Arc::new(UInt32Array::from(vec![5, 6])), false),
+            ],
+        );
+        let msg = open_err(&path);
+        assert!(
+            msg.contains("timestamp") && msg.contains("Timestamp(ns)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn null_typed_columns_are_accepted_only_where_nullable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        let null = || Arc::new(arrow::array::NullArray::new(2)) as ArrayRef;
+        let ids = || Arc::new(UInt64Array::from(vec![1, 2])) as ArrayRef;
+        let sizes = || Arc::new(UInt32Array::from(vec![5, 6])) as ArrayRef;
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", ids(), false),
+                ("obj_size", sizes(), false),
+                ("op", null(), true),
+                ("ttl", null(), true),
+            ],
+        );
+        let rows: Vec<TraceEntry> = TraceReader::open(&path)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.op.is_none() && r.ttl.is_none()));
+
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", ids(), false),
+                ("obj_size", null(), true),
+            ],
+        );
+        assert!(open_err(&path).contains("obj_size"));
     }
 
     #[test]
