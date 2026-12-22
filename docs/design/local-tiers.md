@@ -141,8 +141,9 @@ With the default configuration, backends are created in this order:
 LocalCPU, then LocalDisk, then remote
 (`LMCache v1/storage_backend/__init__.py:145` "The hierarchy is fixed for
 now"; LocalCPU at `:188`, LocalDisk at `:233`, remote at `:275` and `:302`).
-PD (`:138`, `:143`) comes before LocalCPU when enabled, and P2P, NIXL, GDS
-and Maru come between disk and remote when enabled; none is on by default.
+When enabled, PD (`:138`, `:143`) comes before LocalCPU, P2P (`:192`) and
+NIXL (`:205`) come between LocalCPU and LocalDisk, and GDS (`:236`) and Maru
+(`:255`) come between LocalDisk and remote. None is on by default.
 `search_range` defaults to `retrieve_locations` (`LMCache v1/cache_engine.py:1179-1180`),
 which defaults to `None`, meaning all backends (`LMCache v1/config.py:159-163`).
 
@@ -307,8 +308,10 @@ Each backend's put handles a key it already holds as follows:
 Store truncation. Buffers allocated for the current call are not in the CPU
 cache yet, so they cannot be evicted to make room for the rest of the call.
 A call therefore stores everything only if its chunk count is at most the
-CPU tier's capacity in chunks less the entries that cannot be evicted. The
-call's size is bounded by the scheduler's per-step token budget,
+CPU tier's capacity in chunks less the entries that cannot be evicted. A
+call covers the chunks from the LMCache hit to the tokens scheduled so far
+(`LMCache integration/vllm/vllm_v1_adapter.py:1641-1644`). The newly computed
+part is bounded by the scheduler's per-step token budget,
 `max_num_scheduled_tokens`, which defaults to `max_num_batched_tokens`
 (`vLLM v1/core/sched/scheduler.py:132-136`, used at `:582`). Its defaults
 (`vLLM engine/arg_utils.py:2855-2920`) are, for the OpenAI server and the
@@ -325,9 +328,26 @@ bytes, so 5 GiB holds `floor(5 × 1024³ / 37,748,736) = 142` chunks. The
 largest default budget is 16384 tokens per step, which completes at most
 `floor((255 + 16384) / 256) = 64` chunks of one request in one step (the
 saved count is chunk-aligned, so up to 255 tokens from the previous step
-carry over). Throughput mode gives 128. Both are below 142, so truncation is
-not reachable at default settings for this model. It is reachable with a
-smaller CPU tier, a larger per-rank chunk, or chunked prefill off.
+carry over). Throughput mode gives 128. Both are below 142, so a step that
+stores only newly computed chunks fits when nothing else holds CPU buffers.
+
+Truncation is still reachable at default settings:
+
+- Chunks of earlier steps cannot be evicted while their remote or disk
+  writes are in flight (answer 6). With two 64-chunk steps in flight, a third
+  step has room for 14 chunks.
+- Lookup hits of other requests stay pinned until those requests save
+  (answer 6).
+- A store also covers chunks the GPU holds and LMCache does not, which the
+  step budget does not bound.
+
+A smaller CPU tier, a larger per-rank chunk, or chunked prefill off makes it
+reachable without any of these.
+
+Loads are not bounded by the step budget. A load that needs a buffer when no
+entry can be evicted waits and retries without a limit
+(`LMCache v1/storage_backend/local_cpu_backend.py:668-717`, with `busy_loop`,
+the default at `:631`).
 
 Answer:
 
@@ -600,7 +620,7 @@ The filter refuses:
 - a request whose `chunks` holds the same id twice. The fixture
   `crates/kvtrace/tests/fixtures/mooncake/trace.jsonl` has no such request.
   The source read here does not settle whether real Mooncake traces have
-  any; the refusal makes one visible if they do.
+  any. The error names the request.
 
 ### State
 
@@ -700,7 +720,7 @@ Version 2 differs from version 1 in these ways:
 - `kvtrace.max_chunks` keeps its meaning, the longest `chunks` list in the
   file.
 - Footer metadata under `kvtrace.tiers.*` records the configuration, the
-  derived chunk capacities, and `kvtrace.tiers.duration = "zero"`.
+  geometry, the derived chunk capacities, and `kvtrace.tiers.duration = "zero"`.
 
 `Request` gains the three fields. Reading a version 1 file sets them to 0.
 Struct-literal construction of `Request` in downstream crates breaks;
@@ -709,12 +729,14 @@ kvtrace is 0.x, so the change takes a minor-version bump.
 What each consumer must do:
 
 - `kv expand` then `cachesim simulate`: `kv expand` reads through the new
-  reader and maps whatever is in `chunks`, so it reads version 2 once its
-  kvtrace dependency is updated, with no other change. Object ids do not
+  reader and maps whatever is in `chunks`. Object ids do not
   depend on position, so trimming does not change them.
   `KvObject::chunk_index` from `ObjectMapper::objects(&req.chunks)` is a
   position within the suffix; the prompt position is `local_chunks +
-  chunk_index`. `kv expand` does not use it for dense or MLA geometry.
+  chunk_index`. `kv expand` does not use it.
+  `kv expand` compares its geometry with the one recorded under
+  `kvtrace.tiers.*` and refuses a version 2 file when they differ, because
+  the filter converted byte capacities with the recorded geometry.
   Every row stays a GET with fill on miss, which matches the remote's
   EXISTS-then-PUT sequence on a miss. On a hit inside the first
   `gpu_skip_chunks` chunks, the real engine does not load the object, while
@@ -747,25 +769,22 @@ file.
 - `crates/kvtrace/src/tiers.rs` or a small `filter.rs`: reader-to-writer
   driver using `output::plan_output`.
 - `crates/cachesim/src/main.rs`: `cachesim kv tiers` subcommand.
-- `crates/cachesim/src/kv.rs`: no change beyond the dependency update; a test
-  that a version 2 file expands to rows for the suffix.
+- `crates/cachesim/src/kv.rs`: the geometry check for version 2 files, and a
+  test that a version 2 file expands to rows for the suffix.
 
 A new `kvtrace::Error` variant (for example an invalid tier configuration)
 needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 
-### Settled choices
+### Choices
 
 - Output shape: trimmed `chunks` plus `local_chunks`, `gpu_skip_chunks` and
-  `instance`, written as version 2 (project owner, 2026-12-22).
-- Request duration: zero, recorded in the output metadata (project owner,
-  2026-12-22).
+  `instance`, written as version 2.
+- Request duration: zero, recorded in the output metadata.
 - Remote inside the filter: unbounded, so the output does not depend on one
-  remote configuration (lead, 2026-12-22).
-- `kv expand` rows: unchanged, with the byte overstatement documented (lead,
-  2026-12-22).
-- Capacity units: bytes for CPU and disk, tokens for the GPU (lead,
-  2026-12-22).
-- Default router: `round-robin` (lead, 2026-12-22).
+  remote configuration.
+- `kv expand` rows: unchanged, with the byte overstatement documented.
+- Capacity units: bytes for CPU and disk, tokens for the GPU.
+- Default router: `round-robin`.
 
 ### Approximations and the direction of their error
 
@@ -784,32 +803,37 @@ needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 | A9 | Second-round EXISTS (answer 1) left to consumers | the filter output carries what is needed | none if consumers apply it; EXISTS understated if they do not |
 | A10 | Mooncake partial-last-block ids (existing, see README) | prefix reuse undercounted in the input | local and remote hits understated equally |
 
-A6 in detail. LMCache stores one request's chunks in steps of at most
-`floor((255 + budget) / 256)` chunks (answer 2), allocates all buffers of a
-step before any put, and keeps the first chunks of a step that does not fit.
+A6 in detail. LMCache stores one request's chunks in steps (answer 2),
+allocates all buffers of a step before any put, and keeps the first chunks of
+a step that does not fit.
 The filter stores the whole request in step 6, one chunk at a time, so a
 store larger than the CPU tier evicts its own earlier chunks and keeps the
 last `cpu_chunks`. Loads differ the same way: LMCache holds every loaded
 buffer until the retrieve ends, while step 5 lets a later load evict an
-earlier one of the same request. The two agree whenever a request's store
-and its load each fit in the CPU tier. At default settings for Qwen3-8B at
-TP 1 a step holds at most 64 chunks against a 142-chunk tier (answer 2), so
-truncation is not reachable; the difference applies to small CPU tiers. When
-it does apply, for the affected request and the requests after it:
+earlier one of the same request. A load that needs more buffers than the
+tier can free waits in LMCache (answer 2); the filter does not model the
+wait. The filter and LMCache agree when a request's store and its load each
+fit in the CPU tier and no other request holds buffers. How often truncation
+occurs at default settings depends on remote write speed, which the filter
+does not model (A1). When it occurs, for the affected request and the
+requests after it:
 
 - PUT: LMCache sends the truncated tail to no backend, so the filter's PUT
   count for that request is higher. A later request with the same prefix
   misses that tail in LMCache's remote and PUTs it then, where the filter
   issues a GET.
-- EXISTS: LMCache keeps the head of the store in CPU, so a later request
-  with the same prefix gets a longer `Lc` and asks the remote about fewer
-  keys. The filter keeps the tail, so `c[0]` is evicted and `Lc = 0`; the
-  filter overstates EXISTS.
+- EXISTS: LMCache keeps the head of each step's store in CPU. When the store
+  is one step, a later request with the same prefix gets a longer `Lc` and
+  asks the remote about fewer keys. The filter keeps the tail, so `c[0]` is
+  evicted and `Lc = 0`; the filter overstates EXISTS. When the store takes
+  several steps, a later step can evict `c[0]` in LMCache too.
 - GET: the filter overstates GETs for chunks LMCache holds locally and
   understates them for the tail LMCache never stored.
 
 T5's summary reports the number of requests whose step-6 store or step-5
-load exceeded `cpu_chunks` chunks. A request counts once.
+load exceeded `cpu_chunks` chunks. A request counts once. The count leaves
+out truncation caused by writes in flight and by other requests' pins, and
+includes stores that LMCache completes in several steps without truncation.
 
 PUTs: with write-through and an unbounded remote, a chunk is PUT exactly
 when it is first seen, whatever the local tiers hold. Local tiers change the
@@ -927,7 +951,7 @@ Totals with the filter: EXISTS 5 (plus 2 in S8's second round), GET 2, PUT 7,
 0+4+3+2+0+3+1+4+3 = 20, PUT 7, `kv expand` rows 27.
 
 These rules are checked by the two examples together and not by example 1
-alone: pinning (S8, S9), the disk lookup touch and its order (S2 to S6), the
+alone: the `T - 1` cap on `G` (S2, S3, S7), pinning (S8, S9), the disk lookup touch and its order (S2 to S6), the
 disk touch on load (S2, S3), and disk-to-CPU promotion (S7 to S9).
 
 Both examples should be unit tests of `LocalTiers::serve`, asserting
@@ -956,7 +980,10 @@ Each is reviewable alone, in this order.
 - T4 Format: version 2; `local_chunks`, `gpu_skip_chunks`, `instance`
   columns and `Request` fields; `kvtrace.tiers.*` metadata; the reader
   accepts versions 1 and 2 and sets the fields to 0 for version 1; the
-  writer writes version 2 only when asked for a filtered file. Round-trip
+  writer writes version 2 only when asked for a filtered file, and returns
+  an error for a version 1 file given a request with nonzero tier fields.
+  Update the `chunks` and `chunk_index` descriptions in `format.rs`,
+  `objects.rs` and the README for version 2. Round-trip
   tests for both versions, and the existing pyarrow-written fixture read as
   version 1.
 - T5 Driver and CLI: `filter_to_parquet` in kvtrace using `plan_output`,
@@ -964,7 +991,8 @@ Each is reviewable alone, in this order.
   flags; README section; a summary on stderr (requests, chunks in, chunks
   out, local and GPU-skip counts, and the A6 count of requests whose store
   or load exceeded `cpu_chunks`).
-- T6 `kv expand`: a test that a version 2 file expands to rows for the
+- T6 `kv expand`: refuse a version 2 file whose recorded geometry differs
+  from the one given; a test that a version 2 file expands to rows for the
   suffix only; README text on the GET-byte overstatement for the first
   `gpu_skip_chunks` rows of a request.
 - T7 Validation run on the Mooncake traces: control equality, the CPU sweep
