@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -10,7 +11,7 @@ use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
 use cachesim::kvtrace::{sha256_hex, Geometry, ModelSizes, StateLayout, StateMode, DTYPE_NAMES};
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
-    simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig, SimConfig,
+    simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig, SimConfig, SimResult,
 };
 use cachesim::synth::{generate, GenSpec, Pattern};
 use cachesim::trace::{
@@ -36,6 +37,14 @@ struct Cli {
 enum Command {
     /// Run a cache simulation against a Parquet trace file.
     Simulate(SimulateCmd),
+
+    /// Sweep cache sizes and print the miss-ratio curve.
+    ///
+    /// Runs one full simulation per size, one after another, so peak memory
+    /// is one cache. The table has an `insert_failures` column: a flat curve
+    /// with a nonzero count usually means the segcache hash table is full
+    /// (raise `--hash-power`), not that the cache size has no effect.
+    Mrc(MrcCmd),
 
     /// Convert a trace file to Parquet.
     Convert {
@@ -453,6 +462,25 @@ struct SimulateCmd {
     engine: Engine,
 }
 
+#[derive(Args)]
+struct MrcCmd {
+    /// Path to the trace file (Parquet format).
+    #[arg(short, long)]
+    trace: PathBuf,
+
+    /// Comma-separated cache sizes with K/M/G suffixes, e.g. "64M,128M,1G".
+    #[arg(short, long)]
+    sizes: String,
+
+    /// Also write the curve as CSV to this path.
+    #[arg(long)]
+    csv: Option<PathBuf>,
+
+    /// Cache engine and its policy.
+    #[command(subcommand)]
+    engine: Engine,
+}
+
 #[derive(Subcommand)]
 enum Engine {
     /// Simulate using the segcache engine.
@@ -641,6 +669,182 @@ fn parse_size(s: &str) -> Result<usize, String> {
         .map_err(|e| format!("invalid size '{s}': {e}"))
 }
 
+/// Run one simulation of `engine` at `cache_size` bytes over `trace`.
+///
+/// Shared by `simulate` (one size) and `mrc` (a sweep). `verbose` prints the
+/// resolved engine configuration to stderr first.
+fn run_engine(
+    trace: &Path,
+    cache_size: usize,
+    engine: &Engine,
+    verbose: bool,
+) -> Result<SimResult, cachesim::Error> {
+    match engine {
+        Engine::Segcache {
+            policy,
+            segment_size,
+            hash_power,
+            default_ttl,
+            max_obj_size,
+            admission_ratio,
+        } => {
+            let config = SimConfig {
+                cache_size,
+                segment_size: *segment_size,
+                hash_power: *hash_power,
+                eviction: policy.clone().into_policy(*admission_ratio),
+                default_ttl: *default_ttl,
+                max_obj_size: *max_obj_size,
+            };
+            if verbose {
+                eprintln!("Running segcache simulation …");
+                eprintln!("  cache size:    {} bytes", config.cache_size);
+                eprintln!("  segment size:  {} bytes", config.segment_size);
+                eprintln!("  hash power:    {}", config.hash_power);
+                eprintln!("  eviction:      {:?}", config.eviction);
+            }
+            simulate_segcache(trace, &config)
+        }
+
+        Engine::Cuckoo {
+            policy,
+            item_size,
+            max_displace,
+            max_ttl,
+            default_ttl,
+            max_obj_size,
+        } => {
+            let config = CuckooConfig {
+                nitem: cache_size / item_size,
+                item_size: *item_size,
+                max_displace: *max_displace,
+                eviction: policy.clone().into(),
+                default_ttl: *default_ttl,
+                max_ttl: *max_ttl,
+                max_obj_size: *max_obj_size,
+            };
+            if verbose {
+                eprintln!("Running cuckoo-cache simulation …");
+                eprintln!("  cache size:      {cache_size} bytes");
+                eprintln!("  item size:       {} bytes", config.item_size);
+                eprintln!("  nitem:           {}", config.nitem);
+                eprintln!("  max displace:    {}", config.max_displace);
+                eprintln!("  eviction:        {:?}", config.eviction);
+            }
+            simulate_cuckoo(trace, &config)
+        }
+
+        Engine::Oracle { policy } => {
+            let oracle_policy: OraclePolicy = policy.clone().into();
+            if verbose {
+                eprintln!("Running oracle simulation …");
+                eprintln!("  cache size:    {cache_size} bytes");
+                eprintln!("  eviction:      {oracle_policy:?}");
+            }
+            simulate_oracle(trace, cache_size, oracle_policy)
+        }
+    }
+}
+
+/// Parse a comma-separated list of sizes (`64M,128M,1G`), each as `parse_size`.
+fn parse_sizes(s: &str) -> Result<Vec<usize>, String> {
+    let sizes: Vec<usize> = s
+        .split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(parse_size)
+        .collect::<Result<_, _>>()?;
+    if sizes.is_empty() {
+        return Err("no sizes given".into());
+    }
+    Ok(sizes)
+}
+
+const MRC_CSV_HEADER: &str =
+    "cache_size,hit_rate,miss_rate,requests,hits,misses,inserts,insert_failures,deletes,skipped";
+
+fn mrc_csv_row(cache_size: usize, r: &SimResult) -> String {
+    format!(
+        "{},{:.6},{:.6},{},{},{},{},{},{},{}",
+        cache_size,
+        r.hit_rate(),
+        r.miss_rate(),
+        r.total_requests,
+        r.hits,
+        r.misses,
+        r.inserts,
+        r.insert_failures,
+        r.deletes,
+        r.skipped
+    )
+}
+
+/// One simulation per size, in order. The table goes to `table` as each
+/// finishes. With `csv`, the rows are written through `plan_output`: the file
+/// may not be the trace, and an existing file is replaced only when every
+/// size succeeded.
+fn run_sweep(
+    trace: &Path,
+    sizes: &[usize],
+    engine: &Engine,
+    csv: Option<&Path>,
+    table: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let out = match csv {
+        Some(path) => Some(cachesim::kvtrace::output::plan_output(
+            trace,
+            &std::fs::metadata(trace)?,
+            path,
+        )?),
+        None => None,
+    };
+    let mut sweep = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = match &out {
+            Some(o) => {
+                let mut f = std::io::BufWriter::new(std::fs::File::create(o.target())?);
+                writeln!(f, "{MRC_CSV_HEADER}")?;
+                Some(f)
+            }
+            None => None,
+        };
+        writeln!(
+            table,
+            "{:>14} {:>9} {:>9} {:>14} {:>14} {:>15}",
+            "cache_size", "hit_rate", "miss_rate", "hits", "misses", "insert_failures"
+        )?;
+        for &cache_size in sizes {
+            eprintln!("mrc: {cache_size} bytes …");
+            let r = run_engine(trace, cache_size, engine, false)?;
+            writeln!(
+                table,
+                "{:>14} {:>8.4}% {:>8.4}% {:>14} {:>14} {:>15}",
+                cache_size,
+                r.hit_rate() * 100.0,
+                r.miss_rate() * 100.0,
+                r.hits,
+                r.misses,
+                r.insert_failures
+            )?;
+            if let Some(f) = file.as_mut() {
+                writeln!(f, "{}", mrc_csv_row(cache_size, &r))?;
+            }
+        }
+        if let Some(mut f) = file {
+            f.flush()?;
+        }
+        Ok(())
+    };
+    let result = sweep();
+    match (&out, result) {
+        (Some(o), Ok(())) => o.commit()?,
+        (Some(o), Err(e)) => {
+            o.discard();
+            return Err(e);
+        }
+        (None, r) => return r,
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -663,74 +867,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cache_size =
                 parse_size(&sim.cache_size).map_err(|e| format!("bad --cache-size: {e}"))?;
 
-            let result = match sim.engine {
-                Engine::Segcache {
-                    policy,
-                    segment_size,
-                    hash_power,
-                    default_ttl,
-                    max_obj_size,
-                    admission_ratio,
-                } => {
-                    let config = SimConfig {
-                        cache_size,
-                        segment_size,
-                        hash_power,
-                        eviction: policy.into_policy(admission_ratio),
-                        default_ttl,
-                        max_obj_size,
-                    };
-
-                    eprintln!("Running segcache simulation …");
-                    eprintln!("  cache size:    {} bytes", config.cache_size);
-                    eprintln!("  segment size:  {} bytes", config.segment_size);
-                    eprintln!("  hash power:    {}", config.hash_power);
-                    eprintln!("  eviction:      {:?}", config.eviction);
-
-                    simulate_segcache(&sim.trace, &config)?
-                }
-
-                Engine::Cuckoo {
-                    policy,
-                    item_size,
-                    max_displace,
-                    max_ttl,
-                    default_ttl,
-                    max_obj_size,
-                } => {
-                    let nitem = cache_size / item_size;
-                    let config = CuckooConfig {
-                        nitem,
-                        item_size,
-                        max_displace,
-                        eviction: policy.into(),
-                        default_ttl,
-                        max_ttl,
-                        max_obj_size,
-                    };
-
-                    eprintln!("Running cuckoo-cache simulation …");
-                    eprintln!("  cache size:      {} bytes", cache_size);
-                    eprintln!("  item size:       {} bytes", config.item_size);
-                    eprintln!("  nitem:           {}", config.nitem);
-                    eprintln!("  max displace:    {}", config.max_displace);
-                    eprintln!("  eviction:        {:?}", config.eviction);
-
-                    simulate_cuckoo(&sim.trace, &config)?
-                }
-
-                Engine::Oracle { policy } => {
-                    let oracle_policy: OraclePolicy = policy.into();
-
-                    eprintln!("Running oracle simulation …");
-                    eprintln!("  cache size:    {cache_size} bytes");
-                    eprintln!("  eviction:      {oracle_policy:?}");
-
-                    simulate_oracle(&sim.trace, cache_size, oracle_policy)?
-                }
-            };
-
+            let result = run_engine(&sim.trace, cache_size, &sim.engine, true)?;
             println!("{result}");
+        }
+
+        Command::Mrc(mrc) => {
+            check_object_trace(&mrc.trace)?;
+            let sizes = parse_sizes(&mrc.sizes).map_err(|e| format!("bad --sizes: {e}"))?;
+            run_sweep(
+                &mrc.trace,
+                &sizes,
+                &mrc.engine,
+                mrc.csv.as_deref(),
+                &mut std::io::stdout().lock(),
+            )?;
         }
 
         Command::Convert {
@@ -1190,5 +1340,146 @@ mod tests {
             "get"
         ])
         .is_err());
+    }
+
+    // ---- mrc ----
+
+    /// A zipf trace of 20,000 requests over 2,000 objects, annotated so the
+    /// oracle can run on it.
+    fn zipf_trace(dir: &Path) -> PathBuf {
+        let path = dir.join("t.parquet");
+        let spec = GenSpec {
+            pattern: Pattern::Zipf {
+                keys: 2_000,
+                theta: 0.9,
+                requests: 20_000,
+                seed: 1,
+            },
+            op: Some(cachesim::trace::Op::Get),
+            sizes: vec![200, 1_000],
+            interval_ns: 1,
+            next_access: true,
+        };
+        generate(&spec, &path, true, 4096).unwrap();
+        path
+    }
+
+    fn mrc_cmd(trace: &Path, sizes: &str, csv: Option<&Path>, engine: &[&str]) -> MrcCmd {
+        let mut args = vec![
+            "cachesim".to_string(),
+            "mrc".into(),
+            "-t".into(),
+            trace.display().to_string(),
+            "-s".into(),
+            sizes.into(),
+        ];
+        if let Some(c) = csv {
+            args.push("--csv".into());
+            args.push(c.display().to_string());
+        }
+        args.extend(engine.iter().map(|s| s.to_string()));
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Mrc(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    fn sweep(m: &MrcCmd) -> Result<String, String> {
+        let mut table = Vec::new();
+        run_sweep(
+            &m.trace,
+            &parse_sizes(&m.sizes)?,
+            &m.engine,
+            m.csv.as_deref(),
+            &mut table,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8(table).unwrap())
+    }
+
+    #[test]
+    fn size_lists_take_suffixes_and_spaces() {
+        assert_eq!(
+            parse_sizes("64M, 1g ,512k,100").unwrap(),
+            [64 << 20, 1 << 30, 512 << 10, 100]
+        );
+        // A trailing comma adds no size.
+        assert_eq!(parse_sizes("1K,").unwrap(), [1024]);
+    }
+
+    #[test]
+    fn empty_and_bad_size_lists_are_rejected() {
+        assert!(parse_sizes("").unwrap_err().contains("no sizes"));
+        assert!(parse_sizes(" , ").unwrap_err().contains("no sizes"));
+        assert!(parse_sizes("64M,abc").unwrap_err().contains("abc"));
+    }
+
+    #[test]
+    fn mrc_csv_has_a_header_and_one_row_per_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = zipf_trace(dir.path());
+        let csv = dir.path().join("out.csv");
+        let m = mrc_cmd(&trace, "1M,2M,4M", Some(&csv), &["segcache"]);
+        let table = sweep(&m).unwrap();
+        assert_eq!(table.lines().count(), 4, "{table}");
+        let text = std::fs::read_to_string(&csv).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap(), MRC_CSV_HEADER);
+        let sizes: Vec<&str> = lines.map(|l| l.split(',').next().unwrap()).collect();
+        assert_eq!(sizes, ["1048576", "2097152", "4194304"]);
+        // No temporary file is left beside the CSV.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn mrc_rows_equal_simulate_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = zipf_trace(dir.path());
+        // Segcache runs below the working set differ from run to run, so its
+        // sizes are ones that hold every object. The oracle is exact, and its
+        // sizes are below the working set so the two rows differ.
+        for (engine, sizes, differ) in [
+            (&["segcache", "-s", "16384"][..], "4M,8M", false),
+            (&["oracle"][..], "64K,256K", true),
+        ] {
+            let csv = dir.path().join("out.csv");
+            let m = mrc_cmd(&trace, sizes, Some(&csv), engine);
+            sweep(&m).unwrap();
+            let text = std::fs::read_to_string(&csv).unwrap();
+            let rows: Vec<&str> = text.lines().skip(1).collect();
+            assert_eq!(rows.len(), 2);
+            for (row, size) in rows.iter().zip(parse_sizes(sizes).unwrap()) {
+                let r = run_engine(&trace, size, &m.engine, false).unwrap();
+                assert_eq!(*row, mrc_csv_row(size, &r), "{engine:?}");
+            }
+            let hits = |row: &str| row.split(',').nth(4).unwrap().to_string();
+            assert_eq!(hits(rows[0]) != hits(rows[1]), differ, "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn mrc_csv_may_not_be_the_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = zipf_trace(dir.path());
+        let before = std::fs::read(&trace).unwrap();
+        let m = mrc_cmd(&trace, "1M", Some(&trace), &["segcache"]);
+        let err = sweep(&m).unwrap_err();
+        assert!(err.contains("is the input file"), "{err}");
+        assert_eq!(std::fs::read(&trace).unwrap(), before);
+        assert!(cachesim::trace::TraceReader::open(&trace).is_ok());
+    }
+
+    #[test]
+    fn a_failed_sweep_leaves_an_existing_csv_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = zipf_trace(dir.path());
+        let csv = dir.path().join("out.csv");
+        std::fs::write(&csv, "previous\n").unwrap();
+        // The second size is smaller than one segment, so it fails after the
+        // first size has succeeded and been written.
+        let m = mrc_cmd(&trace, "1M,1K", Some(&csv), &["segcache", "-s", "16384"]);
+        assert!(sweep(&m).is_err());
+        assert_eq!(std::fs::read_to_string(&csv).unwrap(), "previous\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

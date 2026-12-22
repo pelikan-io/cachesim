@@ -50,7 +50,7 @@ crates/cachesim/src/annotate.rs  annotate_next_access(): two-pass next_access_vt
 crates/cachesim/src/oracle.rs    OracleCache with Belady/BeladySize policies
 crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult
 crates/cachesim/src/synth.rs     generate(): GenSpec (sequential or seeded zipf Pattern, one op, sizes by id) → object-level trace; `cachesim gen`
-crates/cachesim/src/main.rs      CLI (clap): simulate, convert, annotate, info, kv expand, gen
+crates/cachesim/src/main.rs      CLI (clap): simulate, mrc, convert, annotate, info, kv expand, gen
 crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); cli_convert.rs (runs the binary); fixtures/ copies kvtrace fixtures used by kv.rs tests
 ```
 
@@ -71,7 +71,7 @@ Each engine has its own config struct, simulation function, and policy enum:
 1. Add dependency to `crates/cachesim/Cargo.toml`
 2. Add policy enum + `From` impl in `crates/cachesim/src/lib.rs`; add error variant to `Error`
 3. Add config struct + `simulate_*()` function in `simulator.rs`
-4. Add `Engine` variant, CLI arg enum, and handler in `main.rs`
+4. Add `Engine` variant, CLI arg enum, and a match arm in `run_engine()` in `main.rs` (`simulate` and `mrc` both call it)
 5. Add tests in `simulator.rs`
 
 ### Simulation model
