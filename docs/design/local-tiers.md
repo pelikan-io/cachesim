@@ -99,7 +99,7 @@ need_to_allocate = num_external_hit_tokens - num_computed_tokens
 ```
 
 The default lookup client (`LMCacheLookupClient`,
-`LMCache v1/lookup_client/factory.py:79-86`) sends the hashes to every worker,
+`LMCache v1/lookup_client/factory.py:79-87`) sends the hashes to every worker,
 and each worker calls `LMCacheEngine.lookup` with `pin=True`
 (`LMCache v1/lookup_client/lmcache_lookup_client.py:246-251`). The engine
 asks the storage manager for the longest stored prefix
@@ -122,9 +122,12 @@ for backend_name, backend in self.get_active_storage_backends(
     keys = keys[hit_chunks:]
 ```
 
-Backends are created in a fixed order: LocalCPU, then LocalDisk, then remote
+With the default configuration, backends are created in this order:
+LocalCPU, then LocalDisk, then remote
 (`LMCache v1/storage_backend/__init__.py:145` "The hierarchy is fixed for
-now"; LocalCPU at `:188`, LocalDisk at `:233`, remote at `:275` and `:302`).
+now"; LocalCPU at `:188`, LocalDisk at `:233`, remote at `:275` and `:302`). PD (`:138`, `:143`) comes before LocalCPU
+when enabled, and P2P, NIXL, GDS and Maru come between disk and remote when
+enabled; none is on by default.
 `search_range` defaults to `retrieve_locations` (`LMCache v1/cache_engine.py:1179-1180`),
 which defaults to `None`, meaning all backends (`LMCache v1/config.py:159-163`).
 
@@ -196,7 +199,7 @@ default `False`). Decode tokens are not saved by default
 
 The engine allocates a CPU buffer per chunk and puts the batch with
 `location=self.store_location` (`LMCache v1/cache_engine.py:499-514`,
-`:564-567`); `store_location` defaults to `None` (`LMCache v1/config.py:164`).
+`:564-568`); `store_location` defaults to `None` (`LMCache v1/config.py:164`).
 With no location, the storage manager hands the batch to every backend.
 `LMCache v1/storage_backend/storage_manager.py:412-431`:
 
@@ -232,9 +235,11 @@ Each backend then decides for itself:
       return None
   ```
 
-- Remote skips a key only if a put of the same key is in flight from this
-  worker (`LMCache v1/storage_backend/remote_backend.py:248-249`). It does
-  not check whether the store holds the key.
+- Remote does not check whether the store holds the key. Connectors with a
+  batched put (Redis, Valkey and others) put every key they are given
+  (`LMCache v1/storage_backend/remote_backend.py:300-334`). Connectors
+  without one go key by key and skip only a key whose put from this worker
+  is still in flight (`:335-339`, calling `submit_put_task`, `:248-249`).
 
 Answer:
 
@@ -310,8 +315,9 @@ LMCache CPU backend:
   (`LMCache v1/storage_backend/local_cpu_backend.py:384`). The tier is used
   as a cache only when `local_cpu` is true, default `True`
   (`config.py:91-95`, `local_cpu_backend.py:65`). The same memory pool is
-  also the staging buffer for disk and remote transfers; the remote backend
-  refuses to start without it (`LMCache v1/storage_backend/__init__.py:259-264`).
+  also the staging buffer for disk and remote transfers; a remote backend
+  configured through `remote_storage_plugins` asserts that it exists
+  (`LMCache v1/storage_backend/__init__.py:259-264`).
 - Eviction: on allocation failure, one candidate at a time
   (`local_cpu_backend.py:672-690`). Policy `cache_policy`, default `LRU`
   (`LMCache v1/config.py:401-405`); `LRU`, `LFU`, `FIFO` and `MRU` are
@@ -346,7 +352,7 @@ LMCache local disk backend:
   that is a multiple of a finer hash size (hybrid models), it can also match
   inside the first unmatched block (`single_type_kv_cache_manager.py:806-827`);
   for dense models the two sizes are equal and this does not apply
-  (`:859-861`).
+  (`:782-784`, `fine_grained` requires `alignment_tokens < block_size`).
 - LMCache matches whole chunks of `chunk_size` tokens, default 256
   (`LMCache v1/config.py:90`). A partial last chunk is not hashed unless
   `save_unfull_chunk` is set (`LMCache v1/token_database.py:347-356`).
@@ -372,9 +378,10 @@ LMCache local disk backend:
   `lmcache_lookup_client.py:250`; `local_cpu_backend.py:127-135`). They are
   unpinned when the worker next saves (`vllm_v1_adapter.py:1137-1139`,
   `lookup_unpin`). An object can be evicted only when it is not pinned and
-  has one reference (`LMCache v1/memory_management.py:893-898`). Objects
-  being written to disk or remote hold an extra reference until the write
-  finishes (`remote_backend.py:251`).
+  has one reference (`LMCache v1/memory_management.py:893-898`). An object
+  being written to disk holds an extra reference until the write finishes
+  (`local_disk_backend.py:426`, released at `:712` after `write_file` at
+  `:699`). I did not confirm the same for remote writes.
 
 The trace gives arrival times and output lengths, not durations. The model
 has to assume one of:
@@ -393,8 +400,10 @@ has to assume one of:
 The traces have no instance assignment, so the filter has to assign one.
 
 vLLM's own data-parallel client balances by load, not by prefix: it picks
-the engine with the lowest `waiting + running` score, rotating the start
-index to break ties (`vLLM v1/engine/core_client.py:1589-1640`).
+the engine with the lowest score, `max(client_count * inflight, waiting +
+running)` plus a penalty for waiting requests when KV-cache usage is above
+50%, rotating the start index to break ties
+(`vLLM v1/engine/core_client.py:1589-1640`, score at `:1614` and `:1622`).
 
 production-stack's router offers, among others:
 
@@ -455,7 +464,10 @@ The remote sees `c[L..n)` in prefix order. With remote prefix hit `r` (which
 only the remote's model can know): EXISTS on `c[L..L+r]` (per-key connector)
 or one batched EXISTS over `c[L..n)`; GET on `c[L+g..L+r)`; PUT on
 `c[L+r..n)`. When `L > 0`, `r > 0` and `r > g`, a second EXISTS round covers
-`c[L+g..L+r)` (answer 1, `get_block_mapping`). Everything here is computable
+`c[L+g..L+r)` (answer 1, `get_block_mapping`). That round starts at the
+first unmasked chunk, so if the CPU tier happens to hold `c[G]` (a chunk
+after its first miss), the CPU is credited and the remote is asked about
+fewer keys; the filter does not model this. Everything here is computable
 by a consumer from `(c[L..n), g, L > 0)` and its own remote state.
 
 ### Configuration
@@ -672,8 +684,7 @@ State after each request:
   1: `Lc = 0`, so the remote is asked about all four chunks; 1,2,3 hit, 6
   misses (4 EXISTS). The GPU covers 1,2, so only 3 is loaded (1 GET). 6 is
   PUT. CPU inserts `c[max(0,2)..4)` = 3,6: 3 is held, so nothing moves; 6
-  evicts 2: [3,4,5,6]. The fetched chunk 2 was evicted because a put of a
-  held key does not refresh it. GPU: 1,2 are in use; 3,6 need 2 slots, so 5,4
+  evicts the least recent, 2: [3,4,5,6]. GPU: 1,2 are in use; 3,6 need 2 slots, so 5,4
   are evicted; then 6,3,2,1 are appended: [6,3,2,1].
 - R4: GPU lacks 4: `G = 0`. CPU holds 4,5, not 8: `Lc = 2`. The remote is
   asked about 8 only (1 EXISTS, miss), 4,5 come from the CPU, 8 is PUT. CPU
