@@ -467,8 +467,8 @@ or one batched EXISTS over `c[L..n)`; GET on `c[L+g..L+r)`; PUT on
 `c[L+g..L+r)` (answer 1, `get_block_mapping`). That round starts at the
 first unmasked chunk, so if the CPU tier happens to hold `c[G]` (a chunk
 after its first miss), the CPU is credited and the remote is asked about
-fewer keys; the filter does not model this. Everything here is computable
-by a consumer from `(c[L..n), g, L > 0)` and its own remote state.
+fewer keys; the filter does not model this. Apart from that case,
+everything here is computable by a consumer from `(c[L..n), g, L > 0)` and its own remote state.
 
 ### Configuration
 
