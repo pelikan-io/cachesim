@@ -311,9 +311,10 @@ pub fn simulate_cuckoo(
 /// no object is requested twice has `-1` in every row legitimately and
 /// simulates normally.
 ///
-/// The check does not detect an unannotated trace whose repeated objects were
-/// all evicted before their next request: it saw no reuse. Tracking every id
-/// seen would detect it at the cost of memory proportional to the number of
+/// The check misses a trace in which no request found its object in the
+/// cache, because the object had been evicted or deleted, or was larger than
+/// the cache. A value of `i64::MAX` counts as annotated. Detecting every such
+/// trace would need a set of all ids seen, which grows with the number of
 /// distinct objects.
 pub fn simulate_oracle(
     trace_path: impl AsRef<Path>,
@@ -674,6 +675,18 @@ mod tests {
         let (_dir, path) = write_synthetic_trace(&unannotated_rows(&[1, 2, 3], None));
         let r = simulate_oracle(&path, 100, OraclePolicy::Belady).unwrap();
         assert_eq!((r.hits, r.misses), (0, 3));
+    }
+
+    #[test]
+    fn oracle_counts_next_access_on_a_skipped_row_as_annotated() {
+        // The only non-negative value is on a size-0 row, which the
+        // simulation skips; the later read of object 1 hits.
+        let mut rows = unannotated_rows(&[1, 2, 1], None);
+        rows[1].obj_size = 0;
+        rows[1].next_access_vtime = 5;
+        let (_dir, path) = write_synthetic_trace(&rows);
+        let r = simulate_oracle(&path, 100, OraclePolicy::Belady).unwrap();
+        assert_eq!((r.hits, r.skipped), (1, 1));
     }
 
     #[test]

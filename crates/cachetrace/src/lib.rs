@@ -229,14 +229,24 @@ struct Columns {
 }
 
 impl Columns {
-    fn from_batch(batch: &RecordBatch) -> Self {
+    fn from_batch(batch: &RecordBatch) -> Result<Self, Error> {
         fn col<T: Array + Clone + 'static>(batch: &RecordBatch, name: &str) -> Option<T> {
             batch
                 .column_by_name(name)
                 .and_then(|c| c.as_any().downcast_ref::<T>())
                 .cloned()
         }
-        Self {
+        for name in ["timestamp", "obj_id", "obj_size", "next_access_vtime"] {
+            if let Some(c) = batch.column_by_name(name) {
+                if c.null_count() > 0 {
+                    return Err(Error::InvalidFormat(format!(
+                        "column `{name}` has {} null value(s); it must not contain nulls",
+                        c.null_count()
+                    )));
+                }
+            }
+        }
+        Ok(Self {
             len: batch.num_rows(),
             timestamp: col(batch, "timestamp"),
             obj_id: col(batch, "obj_id"),
@@ -244,7 +254,7 @@ impl Columns {
             next_access_vtime: col(batch, "next_access_vtime"),
             op: col(batch, "op"),
             ttl: col(batch, "ttl"),
-        }
+        })
     }
 
     fn entry(&self, i: usize) -> TraceEntry {
@@ -269,14 +279,56 @@ impl Columns {
     }
 }
 
+/// Check a file's schema against [`trace_schema`]; see [`TraceReader::open`].
+fn check_columns(file_schema: &Schema) -> Result<(), Error> {
+    for expected in trace_schema().fields() {
+        let name = expected.name();
+        match file_schema.field_with_name(name) {
+            Ok(found) => {
+                let ok = match (found.data_type(), expected.data_type()) {
+                    (DataType::Timestamp(a, _), DataType::Timestamp(b, _)) => a == b,
+                    (a, b) => a == b,
+                };
+                if !ok {
+                    return Err(Error::InvalidFormat(format!(
+                        "column `{name}` has type {}, expected {}",
+                        found.data_type(),
+                        expected.data_type()
+                    )));
+                }
+            }
+            Err(_) if matches!(name.as_str(), "timestamp" | "obj_id" | "obj_size") => {
+                return Err(Error::InvalidFormat(format!(
+                    "required column `{name}` is missing"
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
 impl TraceReader {
     /// Open a Parquet trace file.
     ///
     /// Reads the footer only; row groups are decoded on demand as the
     /// iterator advances.
+    ///
+    /// The file's columns are checked against [`trace_schema`]:
+    ///
+    /// - `timestamp`, `obj_id` and `obj_size` must be present. A missing
+    ///   `next_access_vtime` reads as `-1`, a missing `op` or `ttl` as `None`.
+    /// - A column named in the schema must have the schema's Arrow type
+    ///   (`timestamp` may carry any timezone). Otherwise `open` returns
+    ///   [`Error::InvalidFormat`] naming the column, the type found and the
+    ///   type expected.
+    /// - Columns that are not in the schema are ignored.
+    /// - A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime`
+    ///   makes the iterator return [`Error::InvalidFormat`] naming the column.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let file = File::open(path)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        check_columns(builder.schema())?;
         let total_entries = usize::try_from(builder.metadata().file_metadata().num_rows())
             .map_err(|_| Error::InvalidFormat("negative row count in footer".into()))?;
         let metadata = builder
@@ -320,7 +372,7 @@ impl TraceReader {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    self.current = Some(Columns::from_batch(&batch));
+                    self.current = Some(Columns::from_batch(&batch)?);
                     self.row_idx = 0;
                     return Ok(true);
                 }
@@ -471,6 +523,128 @@ impl TraceWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write a file with the given columns, bypassing `TraceWriter`.
+    fn write_columns(path: &Path, cols: Vec<(&str, ArrayRef, bool)>) {
+        let fields: Vec<Field> = cols
+            .iter()
+            .map(|(n, a, nullable)| Field::new(*n, a.data_type().clone(), *nullable))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let batch =
+            RecordBatch::try_new(schema.clone(), cols.into_iter().map(|c| c.1).collect()).unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    fn ts(n: usize) -> ArrayRef {
+        Arc::new(TimestampNanosecondArray::from(vec![1i64; n]).with_timezone("UTC"))
+    }
+
+    fn open_err(path: &Path) -> String {
+        match TraceReader::open(path) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("open succeeded"),
+        }
+    }
+
+    #[test]
+    fn open_refuses_column_with_wrong_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+                ("obj_size", Arc::new(Int64Array::from(vec![5, 6])), false),
+            ],
+        );
+        let msg = open_err(&path);
+        assert!(
+            msg.contains("obj_size") && msg.contains("Int64") && msg.contains("UInt32"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn open_refuses_missing_required_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+            ],
+        );
+        let msg = open_err(&path);
+        assert!(msg.contains("obj_size") && msg.contains("missing"), "{msg}");
+    }
+
+    #[test]
+    fn open_accepts_missing_optional_columns_and_any_timezone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_columns(
+            &path,
+            vec![
+                (
+                    "timestamp",
+                    Arc::new(TimestampNanosecondArray::from(vec![9i64, 10])),
+                    false,
+                ),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+                ("obj_size", Arc::new(UInt32Array::from(vec![5, 6])), false),
+            ],
+        );
+        let rows: Vec<TraceEntry> = TraceReader::open(&path)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].obj_size, 6);
+        assert_eq!(rows[1].next_access_vtime, -1);
+        assert_eq!(rows[1].op, None);
+    }
+
+    #[test]
+    fn null_in_required_column_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(2), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1, 2])), false),
+                (
+                    "obj_size",
+                    Arc::new(UInt32Array::from(vec![Some(5), None])),
+                    true,
+                ),
+            ],
+        );
+        let first = TraceReader::open(&path).unwrap().next().unwrap();
+        let msg = first.unwrap_err().to_string();
+        assert!(msg.contains("obj_size") && msg.contains("null"), "{msg}");
+    }
+
+    #[test]
+    fn extra_columns_are_ignored_by_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(1), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![1])), false),
+                ("obj_size", Arc::new(UInt32Array::from(vec![5])), false),
+                ("extra", Arc::new(UInt32Array::from(vec![7])), false),
+            ],
+        );
+        assert_eq!(TraceReader::open(&path).unwrap().count(), 1);
+    }
 
     #[test]
     fn parquet_write_read_roundtrip() {

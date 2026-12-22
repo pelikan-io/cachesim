@@ -34,4 +34,3 @@ thiserror.workspace = true
 default = ["hf-fetch"]
 # `--model <repo id>`: fetch a model config.json from Hugging Face.
 hf-fetch = ["kvtrace/hf-fetch"]
-

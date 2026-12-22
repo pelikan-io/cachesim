@@ -43,6 +43,19 @@ The first four columns correspond directly to libCacheSim's **oracleGeneral**
 binary format. `op` and `ttl` are extension columns that support richer trace
 data (e.g. the **oracleGeneralOpNs** format).
 
+Readers check a file against this schema when they open it:
+
+- `timestamp`, `obj_id` and `obj_size` must be present. A missing
+  `next_access_vtime` reads as `-1`, and a missing `op` or `ttl` as null.
+- A column named in the table must have the type shown (`timestamp` may carry
+  any timezone). Otherwise opening the file fails with an error naming the
+  column, the type found and the type expected.
+- A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` fails the
+  read with an error naming the column.
+- Columns that are not in the table are ignored by `simulate` and `info`.
+  `annotate` refuses a file that has one, because it cannot write it to the
+  output.
+
 ### Operation Types
 
 The `op` column uses the same integer encoding as libCacheSim's `req_op_e`:
@@ -126,7 +139,7 @@ Field mapping during import:
 | —             | `next_access_vtime`  | set to `-1` (not available in CSV)          |
 
 The oracle engine needs `next_access_vtime`. Run `cachesim annotate` on a
-converted CSV trace before simulating with it.
+trace converted from CSV before simulating it with the oracle engine.
 
 ### Mooncake traces and KV-cache request traces
 
@@ -647,15 +660,10 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
 
 #### `annotate` module
 
-- **`annotate_next_access()`** — copies a trace with `next_access_vtime` set
-  to the row index of the next row with the same `obj_id`, or `-1`. It reads
-  `obj_id` backward over the row groups into a temporary file of answers,
-  then copies the input forward with the answers. Memory is one row group
-  plus a map with an entry per distinct object. All other columns and the
-  file's key-value metadata are copied unchanged. The output is written to a
-  temporary file and renamed into place on success; `-o` equal to `-i` is
-  refused and a failed run leaves an existing output unchanged. It returns an
-  `AnnotateStats` (rows, unique objects, rows with a later access).
+- **`annotate_next_access()`** — copies a trace with `next_access_vtime`
+  computed from the request sequence; see "[`annotate` options](#annotate-options)".
+  It returns an `AnnotateStats` (rows, unique objects, rows with a later
+  access).
 
 #### `synth` module
 
@@ -678,8 +686,8 @@ theoretical upper bounds when evaluating online policies.
   is a better reference for variable-size workloads, biasing toward evicting
   large objects that will not be needed soon.
 - **`OracleCache`** — byte-capacity cache backed by a `BTreeSet` priority
-  queue. Supports `lookup` (hit + update oracle data), `insert` (with
-  eviction), and `remove`.
+  queue. Supports `lookup` (hit + update oracle data), `contains`, `insert`
+  (with eviction), and `remove`.
 
 #### `simulator` module
 
@@ -703,8 +711,8 @@ theoretical upper bounds when evaluating online policies.
   It returns an error naming `cachesim annotate` when no row has
   `next_access_vtime >= 0` and a request found its object already cached (a
   read hit, or a write to a cached object). A trace with no repeated object
-  has `-1` in every row and simulates normally. A trace whose repeated
-  objects were all evicted before their next request is not detected.
+  has `-1` in every row and simulates normally. Some unannotated traces are
+  not detected; see "[`oracle` engine](#oracle-engine)".
 
 #### CLI (`main.rs`)
 
@@ -773,10 +781,21 @@ cachesim info -t trace.parquet
 
 `next_access_vtime` is set to the zero-based row index of the next row with
 the same `obj_id`, or `-1` if there is none. Every other column and the
-file's key-value metadata are copied unchanged. The output may not be the
-input file. It is written to a temporary file and renamed into place, so a
-failed run leaves an existing output unchanged. `info` prints how many rows
-have `next_access_vtime >= 0`.
+file's key-value metadata are copied unchanged. A file with a column outside
+the trace schema is refused, with the column named.
+
+The output may not be the input file. It is written to a temporary file in
+the output's directory and renamed into place, so a failed run leaves an
+existing output unchanged.
+
+The command makes two passes. The first reads only `obj_id`, last row group
+first, and keeps a map with an entry per distinct object. It writes the
+answers to an unnamed scratch file of 8 bytes per row, in the output's
+directory (the system temporary directory when the output is written
+directly, such as a device). The second pass streams the input and writes the
+output. Memory is one row group plus the map.
+
+`info` prints how many rows have `next_access_vtime >= 0`.
 
 ### Convert options
 
@@ -939,11 +958,15 @@ failures).
 
 Oracle policies use `next_access_vtime` from the trace and ignore
 segcache-specific options (segment size, hash power, TTL). A trace converted
-from cache-trace CSV has `-1` in every row; run `cachesim annotate` on it
-first. The engine refuses such a trace when it requests an object that is
-still in the cache (a read hit or a write to a cached object), and the error
-names `cachesim annotate`. A trace whose repeated objects were all evicted
-before their next request is not detected.
+from CSV has `-1` in every row; run `cachesim annotate` on it first. The
+engine refuses such a trace when it requests an object that is still in the
+cache (a read hit or a write to a cached object), and the error names
+`cachesim annotate`. A trace with no repeated object has `-1` in every row
+legitimately and is simulated.
+
+The check misses a trace in which no request found its object in the cache,
+because the object had been evicted or deleted, or was larger than the cache.
+A value of `i64::MAX` counts as annotated.
 
 ## Building
 

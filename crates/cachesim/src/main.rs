@@ -56,8 +56,9 @@ enum Command {
 
     /// Fill in `next_access_vtime` from the request sequence.
     ///
-    /// The oracle engine needs it. A trace converted from cache-trace CSV has
-    /// -1 in every row, and `simulate --engine oracle` refuses such a trace.
+    /// The oracle engine needs it. A trace converted from CSV has -1 in every
+    /// row; `simulate -t <TRACE> oracle` returns an error when such a trace
+    /// requests an object that is still cached.
     Annotate {
         /// Input object-level trace (Parquet).
         #[arg(short, long)]
@@ -902,7 +903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  total footprint: {total_size} bytes");
                 println!(
                     "  next access:     {with_next_access} of {total} rows have next_access_vtime >= 0{}",
-                    if with_next_access == 0 {
+                    if with_next_access == 0 && unique_ids.len() < total {
                         " (`cachesim annotate` fills it in; the oracle engine needs it)"
                     } else {
                         ""

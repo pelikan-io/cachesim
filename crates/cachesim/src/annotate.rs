@@ -2,7 +2,7 @@
 //!
 //! The oracle policies read `next_access_vtime` as the virtual time (row
 //! index) of the object's next request, or `-1` when there is none. A trace
-//! converted from cache-trace CSV has `-1` in every row, so the oracle has no
+//! converted from CSV has `-1` in every row, so the oracle has no
 //! information to rank objects by. [`annotate_next_access`] computes the
 //! column from the request sequence.
 //!
@@ -27,10 +27,10 @@ use std::path::Path;
 
 use arrow::array::{Array, UInt64Array};
 use kvtrace::output::plan_output;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
 
-use crate::trace::{TraceReader, TraceWriter};
+use crate::trace::{trace_schema, TraceReader, TraceWriter};
 use crate::Error;
 
 /// What an annotation pass found.
@@ -63,12 +63,43 @@ pub fn annotate_next_access(
 ) -> Result<AnnotateStats, Error> {
     let input = input.as_ref();
     let out = plan_output(input, &std::fs::metadata(input)?, output.as_ref())?;
-    let result = annotate_to(input, out.target(), batch_size, out.temp.is_some())
-        .and_then(|stats| out.commit().map(|()| stats).map_err(Error::from));
+    // The answers file is 8 bytes per row. Put it beside the output when the
+    // output is written through a temporary file, since that directory has
+    // room for a file of the trace's size.
+    let scratch_dir = out.temp.as_ref().and_then(|t| t.parent()).map(|d| {
+        if d.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            d
+        }
+    });
+    let result = annotate_to(
+        input,
+        out.target(),
+        batch_size,
+        out.temp.is_some(),
+        scratch_dir,
+    )
+    .and_then(|stats| out.commit().map(|()| stats).map_err(Error::from));
     if result.is_err() {
         out.discard();
     }
     result
+}
+
+/// `TraceWriter` writes the columns of `trace_schema()` only, so a column
+/// outside it would be dropped. Refuse the file and name the column.
+fn check_columns(schema: &arrow::datatypes::Schema) -> Result<(), Error> {
+    let known = trace_schema();
+    for f in schema.fields() {
+        if known.field_with_name(f.name()).is_err() {
+            return Err(Error::InvalidFormat(format!(
+                "column `{}` is not part of the trace schema and annotate cannot copy it",
+                f.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn annotate_to(
@@ -76,10 +107,15 @@ fn annotate_to(
     target: &Path,
     batch_size: usize,
     sync: bool,
+    scratch_dir: Option<&Path>,
 ) -> Result<AnnotateStats, Error> {
     // Row-group geometry from the footer: how many groups, how long each is,
     // and where each starts in virtual time.
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(input)?)?;
+    // The footer is parsed once and reused for every row group.
+    let reader_meta = ArrowReaderMetadata::load(&File::open(input)?, Default::default())?;
+    check_columns(reader_meta.schema())?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(input)?, reader_meta.clone());
     let meta = builder.metadata().clone();
     let group_rows: Vec<usize> = (0..meta.num_row_groups())
         .map(|k| meta.row_group(k).num_rows() as usize)
@@ -102,18 +138,24 @@ fn annotate_to(
     drop(builder);
 
     // Backward pass: answers go to a temporary file at their row offset.
-    let mut answers_file = tempfile::tempfile()?;
+    let mut answers_file = match scratch_dir {
+        Some(dir) => tempfile::tempfile_in(dir)?,
+        None => tempfile::tempfile()?,
+    };
     let mut next_seen: HashMap<u64, i64> = HashMap::new();
     let mut reused_rows = 0u64;
     let mut ids: Vec<u64> = Vec::new();
     let mut answers: Vec<u8> = Vec::new();
 
     for k in (0..group_rows.len()).rev() {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(input)?)?
-            .with_row_groups(vec![k])
-            .with_projection(mask.clone())
-            .with_batch_size(batch_size.max(1))
-            .build()?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            File::open(input)?,
+            reader_meta.clone(),
+        )
+        .with_row_groups(vec![k])
+        .with_projection(mask.clone())
+        .with_batch_size(batch_size.max(1))
+        .build()?;
 
         ids.clear();
         ids.reserve(group_rows[k]);
@@ -411,5 +453,84 @@ mod tests {
         std::fs::write(&output, b"existing output").unwrap();
         assert!(annotate_next_access(dir.path().join("none.parquet"), &output, 64).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+    }
+
+    #[test]
+    fn extra_column_is_refused_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let output = dir.path().join("out.parquet");
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("obj_id", arrow::datatypes::DataType::UInt64, false),
+            arrow::datatypes::Field::new("obj_size", arrow::datatypes::DataType::UInt32, false),
+            arrow::datatypes::Field::new(
+                "timestamp",
+                arrow::datatypes::DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Nanosecond,
+                    Some("UTC".into()),
+                ),
+                false,
+            ),
+            arrow::datatypes::Field::new("key_blob", arrow::datatypes::DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1, 1])),
+                Arc::new(UInt32Array::from(vec![5, 5])),
+                Arc::new(TimestampNanosecondArray::from(vec![1i64, 2]).with_timezone("UTC")),
+                Arc::new(UInt32Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        // The reader ignores the extra column.
+        assert_eq!(TraceReader::open(&input).unwrap().count(), 2);
+        let err = annotate_next_access(&input, &output, 64).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidFormat(m) if m.contains("key_blob")),
+            "{err:?}"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn wrong_typed_column_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let output = dir.path().join("out.parquet");
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new(
+                "timestamp",
+                arrow::datatypes::DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Nanosecond,
+                    Some("UTC".into()),
+                ),
+                false,
+            ),
+            arrow::datatypes::Field::new("obj_id", arrow::datatypes::DataType::UInt64, false),
+            arrow::datatypes::Field::new("obj_size", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![1i64, 2]).with_timezone("UTC")),
+                Arc::new(UInt64Array::from(vec![1, 1])),
+                Arc::new(Int64Array::from(vec![5, 5])),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let err = annotate_next_access(&input, &output, 64).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidFormat(m) if m.contains("obj_size")),
+            "{err:?}"
+        );
+        assert!(!output.exists());
     }
 }
