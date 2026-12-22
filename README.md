@@ -44,6 +44,20 @@ The first four columns correspond directly to libCacheSim's **oracleGeneral**
 binary format. `op` and `ttl` are extension columns that support richer trace
 data (e.g. the **oracleGeneralOpNs** format).
 
+Readers check a file against this schema:
+
+- `timestamp`, `obj_id` and `obj_size` must be present. A missing
+  `next_access_vtime` reads as `-1`, and a missing `op` or `ttl` as null.
+- A column named in the table must have the type shown (`timestamp` may carry
+  any timezone, and `op` and `ttl` may have the Arrow type `Null`, which
+  reads as null). Otherwise opening the file fails with an error naming the
+  column, the type found and the type expected.
+- A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` fails the
+  read with an error naming the column.
+- Columns that are not in the table are ignored by `simulate` and `info`.
+  `annotate` refuses a file that has one, because it cannot write it to the
+  output.
+
 ### Operation Types
 
 The `op` column uses the same integer encoding as libCacheSim's `req_op_e`:
@@ -126,8 +140,8 @@ Field mapping during import:
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                       |
 | —             | `next_access_vtime`  | set to `-1` (not available in CSV)          |
 
-The oracle engine needs `next_access_vtime`, so its results on an imported
-CSV trace are not optimal hit rates.
+The oracle engine needs `next_access_vtime`. Run `cachesim annotate` on a
+trace converted from CSV before simulating it with the oracle engine.
 
 ### Meta key-value cache trace CSV
 
@@ -157,14 +171,14 @@ written as `op_count` rows with the same timestamp.
 | `cache_hits`  | —                    | not stored                                       |
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                            |
 | `usecase`, `sub_usecase` | —         | not stored                                       |
-| —             | `next_access_vtime`  | set to `-1` (not available in CSV), as for cache-trace CSV |
+| —             | `next_access_vtime`  | set to `-1` (not available in CSV); run `cachesim annotate` before the oracle engine |
 
 A GET miss and every DELETE record `size` 0. Any row with `size` 0, whatever
 its op, takes the key's value size from its most recent row with a size, or,
 when there is none yet, from the first row after it with one. A key that
-never has a size keeps 0, so its `obj_size` is `key_size`. The importer reads the input
-twice to do this, so the input must be a regular file, not a pipe. It
-holds one map entry per key with a size.
+never has a size keeps 0, so its `obj_size` is `key_size`. The importer reads
+the input twice to do this, so the input must be a regular file, not a pipe.
+It holds one map entry per key with a size.
 
 Day 1 of the release (`kvcache_traces_1.csv`) has 154,604,153 rows
 standing for 281,577,413 requests to 19,087,078 keys over 86,520 s, and
@@ -544,6 +558,7 @@ crates/
 └── cachesim/            # Package `cachesim-rs`: library `cachesim`, binary `cachesim`
     ├── src/
     │   ├── lib.rs       # Policy enums, Error, re-exports of cachetrace and kvtrace
+    │   ├── annotate.rs  # Compute next_access_vtime for a trace (annotate)
     │   ├── kv.rs        # Request trace → object-level trace (expand)
     │   ├── oracle.rs    # Belady and BeladySize oracle caches
     │   ├── simulator.rs # Cache simulation engine
@@ -628,6 +643,8 @@ checked to compile.
 - **`TraceReader`** — opens a Parquet file and streams `Result<TraceEntry>` values
   one record batch at a time, so traces larger than memory replay at a fixed
   footprint. The footer's row count is available up front via `total_entries()`.
+  `key_value_metadata()` returns the footer's key-value pairs (without
+  `ARROW:schema`), for copying to another file.
 - **`TraceWriter`** — buffers entries into Arrow `RecordBatch`es and writes
   them to a ZSTD-compressed Parquet file.
 - **`TraceWriter::append_key_value_metadata()`** — add a key-value pair to
@@ -698,6 +715,13 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   trace, as described above. A KV simulation mode that replays request
   traces directly belongs here.
 
+#### `annotate` module
+
+- **`annotate_next_access()`** — copies a trace with `next_access_vtime`
+  computed from the request sequence; see "[`annotate` options](#annotate-options)".
+  It returns an `AnnotateStats` (rows, unique objects, rows with a later
+  access).
+
 #### `synth` module
 
 - **`generate()`** — writes a synthetic object-level trace from a
@@ -719,8 +743,8 @@ theoretical upper bounds when evaluating online policies.
   is a better reference for variable-size workloads, biasing toward evicting
   large objects that will not be needed soon.
 - **`OracleCache`** — byte-capacity cache backed by a `BTreeSet` priority
-  queue. Supports `lookup` (hit + update oracle data), `insert` (with
-  eviction), and `remove`.
+  queue. Supports `lookup` (hit + update oracle data), `contains`, `insert`
+  (with eviction), and `remove`.
 
 #### `simulator` module
 
@@ -741,6 +765,11 @@ theoretical upper bounds when evaluating online policies.
   cuckoo hashing (D=4 candidate positions per key).
 - **`simulate_oracle()`** — same replay loop but against an `OracleCache`.
   Only needs cache size and oracle policy (engine-specific knobs do not apply).
+  It returns an error naming `cachesim annotate` when no row has
+  `next_access_vtime >= 0` and a request found its object already cached (a
+  read hit, or a write to a cached object). A trace with no repeated object
+  has `-1` in every row and simulates normally. Some unannotated traces are
+  not detected; see "[`oracle` engine](#oracle-engine)".
 
 #### CLI (`main.rs`)
 
@@ -748,6 +777,7 @@ theoretical upper bounds when evaluating online policies.
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
 | `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, or Mooncake) |
+| `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
 | `gen`       | Write a synthetic object-level trace from a pattern          |
@@ -795,9 +825,37 @@ cachesim simulate -t trace.parquet -c 64M oracle -p belady
 # Run a size-aware optimal simulation
 cachesim simulate -t trace.parquet -c 64M oracle -p belady-size
 
+# Fill in next_access_vtime (needed by the oracle engine for CSV imports)
+cachesim annotate -i trace.parquet -o annotated.parquet
+
 # Inspect a trace
 cachesim info -t trace.parquet
 ```
+
+### `annotate` options
+
+```
+-i, --input <INPUT>        Input object-level trace (Parquet)
+-o, --output <OUTPUT>      Output trace
+```
+
+`next_access_vtime` is set to the zero-based row index of the next row with
+the same `obj_id`, or `-1` if there is none. Every other column and the
+file's key-value metadata are copied unchanged. A file with a column outside
+the trace schema is refused, with the column named.
+
+The output may not be the input file. It is written to a temporary file in
+the output's directory and renamed into place, so a failed run leaves an
+existing output unchanged.
+
+The command makes two passes. The first reads only `obj_id`, last row group
+first, and keeps a map with an entry per distinct object. It writes the
+answers to an unnamed scratch file of 8 bytes per row, in the output's
+directory (the system temporary directory when the output is written
+directly, such as a device). The second pass streams the input and writes the
+output. Memory is one row group plus the map.
+
+`info` prints how many rows have `next_access_vtime >= 0`.
 
 ### Convert options
 
@@ -961,7 +1019,16 @@ failures).
 | `belady-size` | Optimal (size-aware): evict max(distance × size) |
 
 Oracle policies use `next_access_vtime` from the trace and ignore
-segcache-specific options (segment size, hash power, TTL).
+segcache-specific options (segment size, hash power, TTL). A trace converted
+from CSV has `-1` in every row; run `cachesim annotate` on it first. The
+engine refuses such a trace when it requests an object that is still in the
+cache (a read hit or a write to a cached object), and the error names
+`cachesim annotate`. A trace with no repeated object has `-1` in every row
+legitimately and is simulated.
+
+The check misses a trace in which no request found its object in the cache,
+because the object had been evicted or deleted, or was larger than the cache.
+A value of `i64::MAX` counts as annotated.
 
 ## Building
 
