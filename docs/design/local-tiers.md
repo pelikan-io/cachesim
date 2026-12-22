@@ -6,8 +6,8 @@ Status: design, not implemented. Tracks GitHub issue #16 (task CACHESIM-56).
 prefix to the remote store. A serving engine first serves what it can from
 vLLM's GPU prefix cache and LMCache's local CPU (and optionally disk) backend.
 This document records what the vLLM and LMCache source says those tiers do,
-and proposes a filter stage that turns a request trace into the traffic that
-reaches the remote store.
+and specifies a filter stage that turns a request trace into the requests
+that reach the remote store.
 
 ## Sources
 
@@ -33,7 +33,7 @@ from lmcache.integration.vllm.vllm_v1_adapter import (
     LMCacheConnectorV1Impl as LMCacheConnectorLatestImpl,
 ```
 
-I read the two together; I did not run them together.
+The two were read together from source; they were not run together.
 
 Citations below are `path:line` at the commit above, prefixed `LMCache`,
 `vLLM` or `prod-stack`. LMCache paths start at `lmcache/`, vLLM paths at
@@ -49,9 +49,20 @@ from `lmcache/v1/storage_backend/`. That is the path that reaches
 LMCache's multiprocess connector (`lmcache_mp_connector.py`, with its L1/L2
 managers under `lmcache/v1/distributed/`) is a separate implementation and is
 not analysed here. kvtrace's docs already record that hybrid models need it
-(`crates/kvtrace/src/objects.rs`, "Writes"). So nothing below applies to
-hybrid models, and the filter proposed here should refuse hybrid geometry
-until the MP path has been read (see "Decisions for the project owner").
+(`crates/kvtrace/src/objects.rs`, "Writes"). Nothing below applies to hybrid
+models, and the filter refuses hybrid geometry.
+
+The answers also assume four LMCache options are off. All four are off by
+default:
+
+| Option | Default | What changes when it is on |
+|--------|---------|----------------------------|
+| `use_layerwise` | `False` (`LMCache v1/config.py:121`) | A save skips each chunk a backend already holds (`LMCache v1/cache_engine.py:676-679`, `if self.storage_manager.contains(keys_multi_layer[0], ...): continue`). A load reads from one backend directly (`v1/storage_backend/storage_manager.py:517-541`, `backend.batched_get_non_blocking`), so fetched chunks are not written to the CPU tier. |
+| `enable_async_loading` | `False` (`config.py:411`) | The lookup itself fetches every chunk it finds, `backend_keys = keys[:num_hit_keys]` (`storage_manager.py:757`), with no mask for chunks the GPU holds, and the per-backend completion callback does not write to the CPU tier (`storage_manager.py:554-555`, `# TODO(Jiayi): support write-back policy here` / `pass`). |
+| `enable_blending` | `False` (`config.py:137`) | Not analysed. |
+| `enable_pd` | `False` (`config.py:232`) | Adds a PD backend before LocalCPU (answer 1). Not analysed. |
+
+The filter models none of these options.
 
 ## Answers
 
@@ -78,8 +89,8 @@ if request.num_computed_tokens == 0:
         )
 ```
 
-LMCache ignores that offset when it looks up. It hashes and looks up every
-token of the request, from position 0. `LMCache integration/vllm/vllm_v1_adapter.py:1407`
+LMCache's lookup does not use that offset. It hashes and looks up every token
+of the request, from position 0. `LMCache integration/vllm/vllm_v1_adapter.py:1407`
 and `:1421-1425`:
 
 ```python
@@ -98,14 +109,18 @@ The GPU hit is subtracted only afterwards, to size the load (`:1441`):
 need_to_allocate = num_external_hit_tokens - num_computed_tokens
 ```
 
-The default lookup client (`LMCacheLookupClient`,
-`LMCache v1/lookup_client/factory.py:79-87`) sends the hashes to every worker,
-and each worker calls `LMCacheEngine.lookup` with `pin=True`
-(`LMCache v1/lookup_client/lmcache_lookup_client.py:246-251`). The engine
-asks the storage manager for the longest stored prefix
-(`LMCache v1/cache_engine.py:1228-1230`). The storage manager walks the
-backends in creation order and gives each backend only the keys left after
-the previous backends' prefix hits. `LMCache v1/storage_backend/storage_manager.py:995-1008`:
+The default lookup client is `LMCacheLookupClient`
+(`LMCache v1/lookup_client/factory.py:79-87`). It sends the hashes to the
+workers that run a lookup server, and each calls `LMCacheEngine.lookup` with
+`pin=True` (`LMCache v1/lookup_client/lmcache_lookup_client.py:246-251`).
+Which workers run one is set by `lookup_server_worker_ids`, default `None`
+(`LMCache v1/config.py:478-482`): every worker, or worker 0 only for MLA
+models (`config.py:912-918`, `return [0] if use_mla else list(range(world_size))`;
+applied at `factory.py:122-127`). The engine asks the storage manager for the
+longest stored prefix (`LMCache v1/cache_engine.py:1228-1230`). The storage
+manager walks the backends in creation order and gives each backend only the
+keys left after the previous backends' prefix hits.
+`LMCache v1/storage_backend/storage_manager.py:995-1008`:
 
 ```python
 for backend_name, backend in self.get_active_storage_backends(
@@ -125,25 +140,46 @@ for backend_name, backend in self.get_active_storage_backends(
 With the default configuration, backends are created in this order:
 LocalCPU, then LocalDisk, then remote
 (`LMCache v1/storage_backend/__init__.py:145` "The hierarchy is fixed for
-now"; LocalCPU at `:188`, LocalDisk at `:233`, remote at `:275` and `:302`). PD (`:138`, `:143`) comes before LocalCPU
-when enabled, and P2P, NIXL, GDS and Maru come between disk and remote when
-enabled; none is on by default.
+now"; LocalCPU at `:188`, LocalDisk at `:233`, remote at `:275` and `:302`).
+PD (`:138`, `:143`) comes before LocalCPU when enabled, and P2P, NIXL, GDS
+and Maru come between disk and remote when enabled; none is on by default.
 `search_range` defaults to `retrieve_locations` (`LMCache v1/cache_engine.py:1179-1180`),
 which defaults to `None`, meaning all backends (`LMCache v1/config.py:159-163`).
 
 A remote `contains` is a network request: `RemoteBackend.contains` calls
 `connection.exists` (`LMCache v1/storage_backend/remote_backend.py:173-181`).
-Connectors without a batched form check key by key and stop at the first miss
-(`LMCache v1/storage_backend/abstract_backend.py:288-293`). Connectors with a
-batched form send all remaining keys in one request; Redis is one
-(`LMCache v1/storage_backend/connector/redis_connector.py:164-177`):
+`RemoteBackend.batched_contains` uses the connector's batched form only when
+the connector reports one (`remote_backend.py:197-204`); otherwise it falls
+back to the base class, which checks key by key and stops at the first miss
+(`LMCache v1/storage_backend/abstract_backend.py:288-293`). The base connector
+reports none (`v1/storage_backend/connector/base_connector.py:372-376`,
+`return False`).
+
+Of the Redis connectors, only `RESPConnector` has a batched EXISTS. It serves
+`resp://` URLs (`connector/redis_adapter.py:22-29`) and is defined at
+`connector/redis_connector.py:38`; its batched form is at `:164-177`:
 
 ```python
+def support_batched_contains(self) -> bool:
+    return True
+
 def batched_contains(self, keys: List[CacheEngineKey]) -> int:
     """Synchronous batched contains - checks consecutive prefix existence."""
     key_strs = [key.to_string() for key in keys]
     results = self.client.batch_exists_sync(key_strs)
 ```
+
+`RedisConnector` (`redis://`, `rediss://`, `unix://`; `redis_adapter.py:80-83`,
+class at `redis_connector.py:238`), `RedisSentinelConnector`
+(`redis-sentinel://`, `:452`) and `RedisClusterConnector`
+(`redis-cluster://`, `:599`) do not override `support_batched_contains`, so
+they check key by key. Other connectors that report a batched EXISTS are
+Valkey (`connector/valkey_connector.py:331-333`), Bigtable
+(`bigtable_connector.py:1137-1138`) and HF bucket
+(`hfbucket_connector.py:405-407`); 3FS overrides it to return `False`
+(`hf3fs_connector.py:270-271`). The connector returned to the backend is
+wrapped in `InstrumentedRemoteConnector` (`connector/__init__.py:423`), which
+forwards both calls (`instrumented_connector.py:204-208`).
 
 The load then skips chunks the GPU already holds, rounded down to a whole
 chunk. `LMCache integration/vllm/vllm_v1_adapter.py:814-820`:
@@ -180,8 +216,8 @@ Answer:
   and the remote GETs for the leading chunks it covers. When the local tiers
   hold the whole prefix, the remote is not asked at all (the `break` at
   `storage_manager.py:1006-1007`).
-- A chunk held locally but after the first local miss does not help: the
-  remote is asked for it, and if the remote misses it is stored again.
+- A chunk held locally but after the first local miss is not served locally:
+  the remote is asked for it, and if the remote misses it is stored again.
 
 ### 2. Store path
 
@@ -197,11 +233,34 @@ default `False`). Decode tokens are not saved by default
 (`save_decode_cache`, `LMCache v1/config.py:126-130`, default `False`;
 `vllm_v1_adapter.py:338`).
 
-The engine allocates a CPU buffer per chunk and puts the batch with
-`location=self.store_location` (`LMCache v1/cache_engine.py:499-514`,
-`:564-568`); `store_location` defaults to `None` (`LMCache v1/config.py:164`).
-With no location, the storage manager hands the batch to every backend.
-`LMCache v1/storage_backend/storage_manager.py:412-431`:
+A save is one `store` call per request per scheduler step
+(`vllm_v1_adapter.py:1137-1139`, the loop over `connector_metadata.requests`,
+then the store with `store_mask[:skip_leading_tokens] = False` at `:1166-1183`).
+With chunked prefill, one step covers at most the step's token budget of a
+request's prompt (answer 2, "Store truncation" below).
+
+The engine allocates a CPU buffer for every chunk of the call before any put,
+and stops at the first allocation that fails
+(`LMCache v1/cache_engine.py:485-514`):
+
+```python
+memory_obj = self.storage_manager.allocate(
+    ...
+)
+if memory_obj is None:
+    logger.warning(
+        "Local cpu memory under pressure so"
+        " choosing to store only "
+        " %d total chunks of KV cache.",
+        len(memory_objs),
+    )
+    break
+```
+
+It then puts the chunks it allocated with `location=self.store_location`
+(`cache_engine.py:564-568`); `store_location` defaults to `None`
+(`LMCache v1/config.py:164`). With no location, the storage manager hands the
+batch to every backend. `LMCache v1/storage_backend/storage_manager.py:412-431`:
 
 ```python
 for backend_name, backend in self.storage_backends.items():
@@ -211,7 +270,7 @@ for backend_name, backend in self.storage_backends.items():
     backend.batched_submit_put_task(ks, objs, transfer_spec=transfer_spec)
 ```
 
-Each backend then decides for itself:
+Each backend's put handles a key it already holds as follows:
 
 - LocalCPU skips a key it holds and does not update its recency
   (`LMCache v1/storage_backend/local_cpu_backend.py:163-170`):
@@ -235,11 +294,40 @@ Each backend then decides for itself:
       return None
   ```
 
-- Remote does not check whether the store holds the key. Connectors with a
-  batched put (Redis, Valkey and others) put every key they are given
-  (`LMCache v1/storage_backend/remote_backend.py:300-334`). Connectors
-  without one go key by key and skip only a key whose put from this worker
-  is still in flight (`:335-339`, calling `submit_put_task`, `:248-249`).
+- Remote does not check whether the store holds the key. When the connector
+  has a batched put, every key given is put in one batch
+  (`LMCache v1/storage_backend/remote_backend.py:300-334`). The connectors
+  for `resp://`, `redis://` and `redis-cluster://` have one
+  (`connector/redis_connector.py:108`, `:339`, `:718`); `redis-sentinel://`
+  does not override `support_batched_put`, and the base connector reports
+  none (`base_connector.py:261-267`). Without a batched put the backend goes
+  key by key and skips only a key whose put from this worker is still in
+  flight (`remote_backend.py:335-339`, calling `submit_put_task`, `:248-249`).
+
+Store truncation. Buffers allocated for the current call are not in the CPU
+cache yet, so they cannot be evicted to make room for the rest of the call.
+A call therefore stores everything only if its chunk count is at most the
+CPU tier's capacity in chunks less the entries that cannot be evicted. The
+call's size is bounded by the scheduler's per-step token budget,
+`max_num_scheduled_tokens`, which defaults to `max_num_batched_tokens`
+(`vLLM v1/core/sched/scheduler.py:132-136`, used at `:582`). Its defaults
+(`vLLM engine/arg_utils.py:2855-2920`) are, for the OpenAI server and the
+`LLM` class: 16384 and 16384 on GPUs with at least 160 GiB; 8192 and 16384
+on other GPUs with at least 70 GiB that are not A100; 2048 and 8192
+otherwise. `--performance-mode throughput` doubles them (`:3064-3067`).
+Chunked prefill is on by default for decoder generation models
+(`arg_utils.py:2925-2929`); with it off, the budget is raised to at least
+`max_model_len` (`:3071-3080`).
+
+Worked against Qwen3-8B at TP 1 with the default CPU tier: a chunk of 256
+tokens is `2 × 36 layers × 8 KV heads × 128 × 2 bytes × 256 = 37,748,736`
+bytes, so 5 GiB holds `floor(5 × 1024³ / 37,748,736) = 142` chunks. The
+largest default budget is 16384 tokens per step, which completes at most
+`floor((255 + 16384) / 256) = 64` chunks of one request in one step (the
+saved count is chunk-aligned, so up to 255 tokens from the previous step
+carry over). Throughput mode gives 128. Both are below 142, so truncation is
+not reachable at default settings for this model. It is reachable with a
+smaller CPU tier, a larger per-rank chunk, or chunked prefill off.
 
 Answer:
 
@@ -249,9 +337,8 @@ Answer:
   is skipped only for chunks inside the lookup hit, which covers chunks the
   remote reported present. A chunk the local tiers hold after the first local
   miss, and the remote lacks, is written to the remote again.
-- When CPU memory cannot be allocated and nothing is evictable, the store
-  stops and the rest of the batch goes to no backend
-  (`LMCache v1/cache_engine.py:507-514`, "choosing to store only ... chunks").
+- When one call needs more CPU buffers than can be freed, LMCache keeps the
+  first chunks of the call and sends the rest to no backend, remote included.
 
 ### 3. Remote fetch written to the CPU tier
 
@@ -289,17 +376,17 @@ vLLM GPU prefix cache:
   (`vLLM v1/core/kv_cache_utils.py:1771-1772`). Available memory comes from
   memory profiling against `gpu_memory_utilization` (default 0.92,
   `vLLM config/cache.py:103`), or from `kv_cache_memory_bytes`
-  (`:247`) or `num_gpu_blocks_override` (`:136`). The profiling step is not
-  something a trace replay can reproduce, so the filter takes the block
-  count as a parameter.
+  (`:247`) or `num_gpu_blocks_override` (`:136`). A trace replay cannot
+  reproduce the profiling step, so the filter takes the capacity as a
+  parameter.
 - Prefix caching is on by default (`vLLM config/cache.py:142`).
 - Policy: LRU over free blocks. A finished request's blocks are freed tail
   first (`vLLM v1/core/single_type_kv_cache_manager.py:588-589`, "Free blocks
   in reverse order so that the tail blocks are freed first"), cached blocks
   are appended to the free queue (`vLLM v1/core/block_pool.py:799-806`), and
   new blocks are taken from its head (`:684`), dropping their hash
-  (`:690-692`). A hit removes the block from the free queue (`:767-769`). I
-  found no option in `CacheConfig` that selects another policy.
+  (`:690-692`). A hit removes the block from the free queue (`:767-769`).
+  `CacheConfig` has no field that selects another policy.
 - What is cached: full blocks of all finalized tokens, output tokens
   included (`vLLM v1/core/kv_cache_manager.py:608-612`, capped at
   `request.num_tokens`, which is `len(self._all_token_ids)`,
@@ -374,30 +461,33 @@ LMCache local disk backend:
   the free queue (`vLLM v1/core/block_pool.py:765-769`). Only free-queue
   blocks are evicted (`:684-692`). So a running request's blocks, hit or
   newly computed, cannot be evicted.
-- LMCache: the lookup pins the chunks it finds (`pin=True`,
-  `lmcache_lookup_client.py:250`; `local_cpu_backend.py:127-135`). They are
-  unpinned when the worker next saves (`vllm_v1_adapter.py:1137-1139`,
-  `lookup_unpin`). An object can be evicted only when it is not pinned and
-  has one reference (`LMCache v1/memory_management.py:893-898`). An object
-  being written to disk holds an extra reference until the write finishes
+- LMCache: the lookup pins the chunks it finds, in the backend that reports
+  the hit (`pin=True`, `lmcache_lookup_client.py:250`; the CPU pins in its
+  own `contains`, `local_cpu_backend.py:127-135`; the disk in its own,
+  `local_disk_backend.py:226-234`). They are unpinned when the worker next
+  saves (`vllm_v1_adapter.py:1137-1139`, `lookup_unpin`). An object can be
+  evicted only when it is not pinned and has one reference
+  (`LMCache v1/memory_management.py:893-898`). An object being written to
+  disk holds an extra reference until the write finishes
   (`local_disk_backend.py:426`, released at `:712` after `write_file` at
-  `:699`). I did not confirm the same for remote writes.
+  `:699`).
+- Remote writes also hold a reference until the put ends. With the default
+  serde, `remote_serde = "naive"` (`LMCache v1/config.py:119`), the
+  serializer returns the same object with its count raised
+  (`v1/storage_backend/naive_serde/naive_serde.py:11-13`), and the
+  instrumented connector lowers it after the put, single
+  (`connector/instrumented_connector.py:32-34`) or batched (`:187-189`).
 
-The trace gives arrival times and output lengths, not durations. The model
-has to assume one of:
-
-- Zero duration (proposed default): each request is served completely, in
-  arrival order, before the next request on the same instance. Only the
-  request's own chunks are pinned while it is served. All GPU and CPU
-  capacity is available as cache between requests.
-- A duration model: a request holds its GPU blocks for an estimated prefill
-  plus `output_tokens` decode steps, and later arrivals see less free
-  capacity. This needs prefill and per-token decode times, which the trace
-  does not have.
+The trace gives arrival times and output lengths, not durations. The filter
+assumes zero duration: each request is served completely, in arrival order,
+before the next request on the same instance. Only the request's own lookup
+hits are pinned while it is served, and all GPU and CPU capacity is
+available as cache between requests. Puts in flight are not modelled. The
+output metadata records this (`kvtrace.tiers.duration = "zero"`).
 
 ### 7. Routing
 
-The traces have no instance assignment, so the filter has to assign one.
+The traces have no instance assignment, so the filter assigns one.
 
 vLLM's own data-parallel client balances by load, not by prefix: it picks
 the engine with the lowest score, `max(client_count * inflight, waiting +
@@ -425,50 +515,57 @@ production-stack's router offers, among others:
 
   With no match, the candidate set is every available endpoint
   (`hashtrie.py:88`), so the choice is random among all of them. The class
-  states that it ignores eviction ("we assume that there is no eviction of
-  prefix cache", `routing_logic.py:857`). `--prefix-min-match-length`
-  (default 0, `prod-stack parsers/parser.py:469-480`) sends short matches to
-  the least-loaded endpoint instead.
+  comment says it does not model eviction ("we assume that there is no
+  eviction of prefix cache", `routing_logic.py:857`).
+  `--prefix-min-match-length` (default 0, `prod-stack parsers/parser.py:469-480`)
+  sends short matches to the least-loaded endpoint instead.
 - `kvaware` (`routing_logic.py:286-480`): asks LMCache's controller which
   instance holds the longest prefix, and falls back to the session ring when
   the match is short.
 
-Minimum to model: round-robin (the baseline that spreads a prefix across all
-instances), session affinity (the trace has `session_id`, which is null for
-Mooncake traces), and prefix-aware routing in production-stack's form
-applied to chunk ids instead of characters. `kvaware` needs the tier
-contents of every instance; the filter has them, so it can be added later
-without new inputs.
+Minimum to model: round-robin (a prefix is spread across all instances),
+session affinity (the trace has `session_id`, which is null for Mooncake
+traces), and prefix-aware routing in production-stack's form applied to chunk
+ids instead of characters. `kvaware` needs the tier contents of every
+instance; the filter has them, so `kvaware` can be added later without new
+inputs.
 
-## Proposed design: the `kv tiers` filter
+## Design: the `kv tiers` filter
 
 ### What it computes
 
 Input: a request trace, a local-tier configuration and a router. Output: a
-request trace of what the remote store sees, with per-request counts of what
-the local tiers served.
+request trace of the requests that reach the remote store, with per-request
+counts of what the local tiers served.
 
 For request `i` routed to instance `k`, with full chunks `c[0..n)`:
 
 - `G`: chunks the GPU tier of `k` holds as a prefix, capped at
   `floor((input_tokens - 1) / chunk_tokens)` and at `n` (answer 5).
 - `Lc`: chunks the CPU tier holds as a prefix.
-- `Ld`: chunks the disk tier holds as a prefix of `c[Lc..n)`, or of
-  `c[0..n)` when `Lc = 0` (the `continue` in answer 1 means a backend with no
-  hit leaves the next backend to start from the same key).
-- `L = Lc + Ld`: chunks served locally; the remote is never asked about them.
-- `g = max(0, min(G, n) - L)`: chunks after `L` that the GPU holds, so the
-  engine will not load them from the remote even on a hit.
+- `Ld`: chunks the disk tier holds as a prefix of `c[Lc..n)` (when `Lc = 0`
+  this is `c[0..n)`: the `continue` in answer 1 makes a backend with no hit
+  leave the next backend to start from the same key).
+- `L = Lc + Ld`: chunks served locally; the remote is not asked about them.
+- `g = max(0, G - L)`: chunks after `L` that the GPU holds; the engine does
+  not load them from the remote even when the remote holds them.
 
-The remote sees `c[L..n)` in prefix order. With remote prefix hit `r` (which
-only the remote's model can know): EXISTS on `c[L..L+r]` (per-key connector)
-or one batched EXISTS over `c[L..n)`; GET on `c[L+g..L+r)`; PUT on
-`c[L+r..n)`. When `L > 0`, `r > 0` and `r > g`, a second EXISTS round covers
-`c[L+g..L+r)` (answer 1, `get_block_mapping`). That round starts at the
-first unmasked chunk, so if the CPU tier happens to hold `c[G]` (a chunk
-after its first miss), the CPU is credited and the remote is asked about
-fewer keys; the filter does not model this. Apart from that case,
-everything here is computable by a consumer from `(c[L..n), g, L > 0)` and its own remote state.
+The remote is asked about `c[L..n)` in prefix order. Let `r` be the remote's
+prefix hit on `c[L..n)`, which depends on the remote store's contents. Then:
+
+- EXISTS: a per-key connector checks the first `min(r + 1, n - L)` chunks of
+  `c[L..n)`; a batched connector sends one request over `c[L..n)`. When
+  `L = n` there is none.
+- GET: `c[L+g..L+r)`, empty when `r <= g`.
+- PUT: `c[L+r..n)`.
+- Second EXISTS round: when `L > 0` and `r > g`, over `c[L+g..L+r)`
+  (answer 1, `get_block_mapping`). That round starts at the first unmasked
+  chunk, `c[G]`. When `G >= L` and the CPU tier holds `c[G]` (a chunk after
+  its first miss), the CPU serves it and the remote is asked about fewer
+  keys; the filter does not model this.
+
+Apart from that case, a consumer computes all four from `c[L..n)`, `g`,
+whether `L > 0`, and its own remote state.
 
 ### Configuration
 
@@ -477,32 +574,41 @@ everything here is computable by a consumer from `(c[L..n), g, L > 0)` and its o
 | `instances` | engine instances | 1 | none; deployment |
 | `router` | `round-robin`, `session`, `prefix` | `round-robin` | none; deployment |
 | `router_seed` | seed for `prefix` tie-breaks | 0 | needed for reproducibility |
-| `gpu_chunks` | GPU prefix-cache capacity per instance, in chunks | required, 0 = off | vLLM capacity is set by profiling (answer 4) |
+| `gpu_capacity_tokens` | GPU prefix-cache capacity per instance, in tokens | required; 0 = off | vLLM capacity is set by profiling (answer 4) |
 | `cpu_bytes` | LMCache CPU capacity per worker | 5 GiB | `max_local_cpu_size = 5.0` |
 | `disk_bytes` | LMCache disk capacity per worker | 0 (off) | `max_local_disk_size = 0.0` |
-| `policy` | CPU and disk policy | LRU | `cache_policy = "LRU"` |
+| `policy` | CPU and disk eviction policy | `LRU` (the only value in the first version) | `cache_policy = "LRU"` |
 | geometry | model, TP, as for `kv expand` | as `kv expand` | converts bytes to chunks |
 
-The GPU capacity could also be given in tokens or blocks
-(`num_gpu_blocks * block_size / chunk_tokens` chunks). Byte capacities are
-converted with the per-rank chunk size from `kvtrace::Geometry`:
-`floor(bytes / chunk_bytes_per_rank)`. All ranks of an instance hold the same
-keys (the key includes the worker id, so each rank has its own copy of each
-chunk's shard), so one rank's tier stands for the instance. For MLA with
+The GPU capacity in chunks is `gpu_chunks = floor(gpu_capacity_tokens /
+chunk_tokens)`; a vLLM deployment's value is `num_gpu_blocks × block_size`.
+Byte capacities are converted with the per-rank chunk size from
+`kvtrace::Geometry`: `cpu_chunks = floor(cpu_bytes / chunk_bytes_per_rank)`,
+and the same for disk. All ranks of an instance hold the same keys (the key
+includes the worker id, so each rank has its own copy of each chunk's shard),
+so one rank's tier stands for the instance. For MLA with
 `save_only_first_rank`, only the first rank stores; its capacity is the one
 used.
 
-The filter refuses `gpu_chunks` below the trace's `max_chunks` when the GPU
-tier is on: vLLM cannot run a request whose prompt does not fit its KV cache.
-It refuses hybrid geometry (Scope).
+The filter refuses:
+
+- `gpu_chunks` below the trace's `max_chunks` when the GPU tier is on (vLLM
+  cannot run a request whose prompt does not fit its KV cache);
+- hybrid geometry (Scope);
+- an input file with `kvtrace.version = "2"` (its `chunks` are already a
+  suffix; see "Output format");
+- a request whose `chunks` holds the same id twice. The fixture
+  `crates/kvtrace/tests/fixtures/mooncake/trace.jsonl` has no such request.
+  The source read here does not settle whether real Mooncake traces have
+  any; the refusal makes one visible if they do.
 
 ### State
 
 Per instance:
 
-- GPU tier: an ordered set of chunk ids, least recent first, at most
+- GPU tier: an ordered list of chunk ids, least recent first, at most
   `gpu_chunks` entries.
-- CPU tier: an ordered set of chunk ids, least recent first, at most
+- CPU tier: an ordered list of chunk ids, least recent first, at most
   `cpu_chunks` entries.
 - Disk tier: the same, `disk_chunks` entries.
 
@@ -512,11 +618,28 @@ Global:
   each node to the set of instances that were sent that prefix (production-
   stack's form, never evicted), or nothing for `session` (a hash of
   `session_id`; a null session falls back to round-robin).
-- The set of chunk ids ever stored, which stands for the remote (see step 5
-  and the approximations).
+- The set of chunk ids ever stored, which stands for the remote (step 4 and
+  A5).
 
 With LRU, each tier is a hash map plus an intrusive list: O(1) per chunk.
 Memory is O(capacity) per tier plus O(distinct chunks) for the remote set.
+
+### Tier operations
+
+Every step uses these definitions.
+
+- A tier with capacity 0 is skipped: it has no hits, touches do nothing, and
+  inserts do nothing.
+- Touch: move the entry to the most-recent end.
+- Insert: if the chunk is present, leave it where it is (answers 2 and 3).
+  Otherwise, while the tier is full, evict the least recent evictable entry;
+  if no entry is evictable, do not insert the chunk. Then append the chunk
+  at the most-recent end.
+- Evictable: every entry, except that during step 5 the CPU entries
+  `c[0..Lc)` are not evictable (pinned by the lookup, answer 6). Disk hits
+  do not pin CPU copies: each backend pins only the keys its own `contains`
+  reports (`local_cpu_backend.py:127-135`). The pins end before step 6,
+  because LMCache unpins before the save (`vllm_v1_adapter.py:1137-1139`).
 
 ### Steps for one request
 
@@ -528,94 +651,121 @@ timestamps). For request `c[0..n)` with `input_tokens = T`:
    one with the seeded RNG, and insert `c` under it.
 2. GPU lookup: `G` = longest prefix of `c` in `k`'s GPU tier, capped at
    `min(n, floor((T - 1) / chunk_tokens))`.
-3. Local LMCache lookup: `Lc` = longest prefix of `c` in the CPU tier. If
-   `Lc > 0`, `Ld` = longest prefix of `c[Lc..n)` in the disk tier; if
-   `Lc = 0`, `Ld` = longest prefix of `c` in the disk tier. `L = Lc + Ld`.
-   Touch the CPU hits `c[0..Lc)` in reverse order (each moved to the
-   most-recent end, so `c[0]` ends most recent); the same for disk hits.
-4. Remote assumption: `r` = longest prefix of `c[L..n)` in the ever-stored
-   set (an unbounded remote).
-5. Loads: for each chunk in `c[max(Lc, G)..L+r)`: if it came from disk
-   (index below `L`), touch it in the disk tier in prefix order; insert it
-   into the CPU tier if absent (answer 3). If `L + r <= G`, nothing is loaded
-   (answer 1).
-6. Stores: for each chunk in `c[L+r..n)` in prefix order: insert into the
-   CPU tier if absent; insert into the disk tier if absent, otherwise touch
-   it; add it to the ever-stored set.
-7. Evictions in steps 5 and 6 remove the least recent entry that is not one
-   of this request's lookup hits from step 3 (pinned until the save,
-   answer 6). LMCache unpins before the save starts
-   (`vllm_v1_adapter.py:1137-1139`), so during step 6 the hits are
-   evictable; step 7 applies the pin during step 5 only.
-8. GPU update: remove `c[0..n)` from the GPU tier where present, evict least
+3. Local LMCache lookup: `Lc` = longest prefix of `c` in the CPU tier;
+   `Ld` = longest prefix of `c[Lc..n)` in the disk tier; `L = Lc + Ld`.
+   Touch the CPU hits `c[0..Lc)` in reverse order, so `c[0]` ends most
+   recent. Touch the disk hits `c[Lc..L)` in reverse order.
+4. Remote: `r` = longest prefix of `c[L..n)` in the ever-stored set (an
+   unbounded remote, A5).
+5. Loads: if `L + r <= G`, nothing is loaded (answer 1). Otherwise, for each
+   index `j` in `max(Lc, G) .. L + r`, in prefix order: if `j < L` (a disk
+   hit), touch `c[j]` in the disk tier; then insert `c[j]` into the CPU tier
+   (answer 3).
+6. Stores: for each chunk in `c[L+r..n)`, in prefix order: insert it into the
+   CPU tier; if the disk tier holds it, touch it there, otherwise insert it;
+   add it to the ever-stored set.
+7. GPU update: remove `c[0..n)` from the GPU tier where present, evict least
    recent entries until `n` slots are free, then append `c[n-1], ..., c[0]`,
-   so `c[0]` is most recent and `c[n-1]` is the next of this request to go
-   (answer 4: tail-first free order).
-9. Emit the request with `chunks = c[L..n)`, `local_chunks = L`,
-   `gpu_chunks = g = max(0, G - L)`, and `instance = k`.
+   so `c[0]` is most recent and `c[n-1]` is the first of this request to be
+   evicted (answer 4: tail-first free order).
+8. Emit the request with `chunks = c[L..n)`, `local_chunks = L`,
+   `gpu_skip_chunks = g = max(0, G - L)`, and `instance = k`.
 
-Under the unbounded-remote assumption, steps 5 and 6 together insert
-`c[max(Lc, G)..n)` into the CPU tier, and `r >= g` always holds (the GPU only
-holds chunks that were stored when computed).
+In this model `r >= g` holds: every chunk of an earlier request is in the
+ever-stored set by the end of that request, and the GPU tier holds only such
+chunks, so `c[L..G)` is in the set. It does not hold for vLLM in general,
+because vLLM's GPU cache also holds output blocks (answer 4), which LMCache
+does not store by default (answer 2).
 
 ### Output format
 
 The existing format (`crates/kvtrace/src/format.rs`) has `timestamp`,
 `req_id`, `input_tokens`, `output_tokens`, `chunks` and `session_id`. The
 reader looks columns up by name (`format.rs` `Columns::from_batch`) and
-ignores others, and it refuses any `kvtrace.version` other than `"1"`.
+does not read other columns, and it refuses any `kvtrace.version` other than `"1"`
+(`format.rs:413-420`).
 
-Proposed: write the trimmed suffix `c[L..n)` in `chunks`, and add three
-non-null columns: `local_chunks: u32` (`L`), `gpu_chunks: u32` (`g`) and
-`instance: u32`. Record the configuration in footer metadata under
-`kvtrace.tiers.*`. A trace without these columns reads as all zeros and
-instance 0, so an unfiltered trace is a filtered trace with all tiers off.
+A filtered file is written with `kvtrace.version = "2"`. Unfiltered files
+stay version `"1"`. An older reader refuses a filtered file instead of
+reading a suffix as the full prefix. The new reader accepts both.
 
-How each consumer uses it:
+Version 2 differs from version 1 in these ways:
 
-- `kv expand` then `cachesim simulate`: `kv expand` already maps whatever is
-  in `chunks`, so the remote-visible rows come out without changes. Every
-  row stays a GET with fill on miss, which matches the remote's EXISTS-then-
-  PUT sequence on a miss. On a hit inside the first `g` chunks, the real
-  engine does not load the object; a GET row counts its bytes as read. So
-  byte-hit figures are overstated by those rows until `kv expand` marks them.
-  Hit and miss counts are right, assuming the store's recency does not care
-  whether a hit was an EXISTS or a GET (store-dependent; not settled here).
-- cachecannon's replay depends on `kvtrace` only. It needs `chunks` and,
-  to skip GETs, `gpu_chunks`. It does not need `cachetrace`. If it ignores
-  the new columns, its EXISTS and PUT sets are still right; only GETs inside
-  the GPU region are added.
-- Chunk ids do not depend on position, so trimming does not change object
-  ids. kvtrace's per-request state snapshot stays at the last chunk, which
-  trimming keeps unless it removes the whole request. A request served
-  entirely locally is written with an empty `chunks` list, so request counts
-  and timestamps are preserved.
+- `chunks` holds the chunks after the first `local_chunks` chunks of the
+  prompt: element `i` is prompt chunk `local_chunks + i`. An empty list means
+  the local tiers served every full chunk.
+- `input_tokens` still counts the whole prompt.
+- Three non-null `u32` columns: `local_chunks` (`L`), `gpu_skip_chunks`
+  (`g`, counted from the start of `chunks`) and `instance` (`k`).
+- `kvtrace.max_chunks` keeps its meaning, the longest `chunks` list in the
+  file.
+- Footer metadata under `kvtrace.tiers.*` records the configuration, the
+  derived chunk capacities, and `kvtrace.tiers.duration = "zero"`.
 
-Alternative: keep the full `chunks` and add only the counts. Consumers that
-ignore the new columns would then overstate the remote traffic exactly as
-today, with no sign that the file was filtered. Trimming makes the default
-behaviour of an old reader closer to the truth. This is decision D1 below.
+`Request` gains the three fields. Reading a version 1 file sets them to 0.
+Struct-literal construction of `Request` in downstream crates breaks;
+kvtrace is 0.x, so the change takes a minor-version bump.
+
+What each consumer must do:
+
+- `kv expand` then `cachesim simulate`: `kv expand` reads through the new
+  reader and maps whatever is in `chunks`, so it reads version 2 once its
+  kvtrace dependency is updated, with no other change. Object ids do not
+  depend on position, so trimming does not change them.
+  `KvObject::chunk_index` from `ObjectMapper::objects(&req.chunks)` is a
+  position within the suffix; the prompt position is `local_chunks +
+  chunk_index`. `kv expand` does not use it for dense or MLA geometry.
+  Every row stays a GET with fill on miss, which matches the remote's
+  EXISTS-then-PUT sequence on a miss. On a hit inside the first
+  `gpu_skip_chunks` chunks, the real engine does not load the object, while
+  a GET row counts its bytes as read. `kv expand` rows stay unchanged, and
+  the README states that hit bytes for those rows are overstated. Hit and
+  miss counts are right if the remote store updates recency the same way for
+  an EXISTS and a GET; whether it does depends on the store and is not
+  settled here.
+- cachecannon's replay depends on `kvtrace` only and does not need
+  `cachetrace`. It must update to the kvtrace release that accepts version 2,
+  replay `chunks` as the remote-visible part of the prompt, issue no GET for
+  the first `gpu_skip_chunks` of them, and add `local_chunks` to any chunk
+  position it uses.
+- A request served entirely locally is written with an empty `chunks` list,
+  so request counts and timestamps are preserved.
 
 ### Where the code lives
 
 `kvtrace`. The filter is request-level, needs `Geometry` for byte capacities,
 and needs nothing from `cachetrace`, so it can live in kvtrace without
 breaking the rule that kvtrace must not depend on cachetrace. It needs only
-`std`, so it builds with `--no-default-features`. Putting it there also lets
+`std`, so it builds with `--no-default-features`. Placing it there lets
 cachecannon run the filter in-process on a request stream without writing a
 file.
 
 - `crates/kvtrace/src/tiers.rs`: tier and router state, the per-request step
   (`LocalTiers::serve(&Request) -> Served`), no I/O.
-- `crates/kvtrace/src/format.rs`: the new columns and metadata keys.
+- `crates/kvtrace/src/format.rs`: version 2, the new columns and fields, and
+  the `kvtrace.tiers.*` metadata keys.
 - `crates/kvtrace/src/tiers.rs` or a small `filter.rs`: reader-to-writer
   driver using `output::plan_output`.
 - `crates/cachesim/src/main.rs`: `cachesim kv tiers` subcommand.
-- `crates/cachesim/src/kv.rs`: `expand_to_parquet` reads `gpu_chunks` if the
-  marking of GPU-region rows is wanted (task T6).
+- `crates/cachesim/src/kv.rs`: no change beyond the dependency update; a test
+  that a version 2 file expands to rows for the suffix.
 
 A new `kvtrace::Error` variant (for example an invalid tier configuration)
 needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
+
+### Settled choices
+
+- Output shape: trimmed `chunks` plus `local_chunks`, `gpu_skip_chunks` and
+  `instance`, written as version 2 (project owner, 2026-12-22).
+- Request duration: zero, recorded in the output metadata (project owner,
+  2026-12-22).
+- Remote inside the filter: unbounded, so the output does not depend on one
+  remote configuration (lead, 2026-12-22).
+- `kv expand` rows: unchanged, with the byte overstatement documented (lead,
+  2026-12-22).
+- Capacity units: bytes for CPU and disk, tokens for the GPU (lead,
+  2026-12-22).
+- Default router: `round-robin` (lead, 2026-12-22).
 
 ### Approximations and the direction of their error
 
@@ -623,48 +773,80 @@ needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 
 | # | Approximation | Effect | Direction |
 |---|---------------|--------|-----------|
-| A1 | Zero request duration: no concurrent requests, no blocks held by running requests | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | local hits overstated, remote traffic understated |
+| A1 | Zero request duration: no concurrent requests, no blocks held by running requests, no puts in flight | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | local hits overstated, remote traffic understated |
 | A2 | Output (decode) tokens not added to the GPU tier, though vLLM caches them (answer 4) | GPU capacity effectively larger | GPU hits overstated, remote GETs understated; EXISTS and PUT unaffected |
-| A3 | GPU tier in whole chunks, not 16-token blocks; tokens after the last full chunk not counted | GPU holds slightly more chunks; a chunk with some tail blocks evicted counts as fully present until evicted | remote GETs slightly understated |
+| A3 | GPU tier in whole chunks, not 16-token blocks; tokens after the last full chunk not counted | GPU holds slightly more chunks; a chunk with some tail blocks evicted counts as fully present until evicted | remote GETs understated |
 | A4 | Byte capacity divided by chunk size, ignoring allocator alignment and the CPU pool's use as a staging buffer | CPU and disk hold more chunks | remote traffic understated |
 | A5 | Unbounded remote for steps 4 to 6 | when a finite remote has evicted a chunk the engine re-stores it into CPU and disk; the filter does not | local hits understated, remote traffic overstated |
-| A6 | Store truncation when one save batch exceeds CPU capacity not modelled (answer 2) | the filter stores every chunk | remote PUTs overstated for such requests; the filter should count them |
-| A7 | `prefix` router on 256-token chunk ids instead of 128-character text chunks | coarser matching | not known; likely small |
+| A6 | One request's stores and loads handled as one batch, with chunk-by-chunk eviction | see below | see below |
+| A7 | `prefix` router on 256-token chunk ids instead of 128-character text chunks | coarser matching | not known |
 | A8 | One tier state per instance for all TP ranks; lookup minimum over ranks not modelled | ranks would diverge only with per-rank failures or MLA first-rank storage | none expected for dense; MLA uses first-rank capacity |
 | A9 | Second-round EXISTS (answer 1) left to consumers | the filter output carries what is needed | none if consumers apply it; EXISTS understated if they do not |
 | A10 | Mooncake partial-last-block ids (existing, see README) | prefix reuse undercounted in the input | local and remote hits understated equally |
 
-A1 and A4 push the same way and are likely the largest. A5 pushes the other
-way. The result is neither an upper nor a lower bound on remote traffic; the
-validation runs should report the A1 and A5 sensitivities separately
-(decisions D3 and D4).
+A6 in detail. LMCache stores one request's chunks in steps of at most
+`floor((255 + budget) / 256)` chunks (answer 2), allocates all buffers of a
+step before any put, and keeps the first chunks of a step that does not fit.
+The filter stores the whole request in step 6, one chunk at a time, so a
+store larger than the CPU tier evicts its own earlier chunks and keeps the
+last `cpu_chunks`. Loads differ the same way: LMCache holds every loaded
+buffer until the retrieve ends, while step 5 lets a later load evict an
+earlier one of the same request. The two agree whenever a request's store
+and its load each fit in the CPU tier. At default settings for Qwen3-8B at
+TP 1 a step holds at most 64 chunks against a 142-chunk tier (answer 2), so
+truncation is not reachable; the difference applies to small CPU tiers. When
+it does apply, for the affected request and the requests after it:
 
-PUTs: with write-through and an unbounded remote, a chunk is PUT exactly when
-it is first seen, whatever the local tiers hold. Local tiers change the PUT
-count only through a finite remote: a chunk held locally is never re-PUT
-after the remote evicts it, because it is inside the lookup hit.
+- PUT: LMCache sends the truncated tail to no backend, so the filter's PUT
+  count for that request is higher. A later request with the same prefix
+  misses that tail in LMCache's remote and PUTs it then, where the filter
+  issues a GET.
+- EXISTS: LMCache keeps the head of the store in CPU, so a later request
+  with the same prefix gets a longer `Lc` and asks the remote about fewer
+  keys. The filter keeps the tail, so `c[0]` is evicted and `Lc = 0`; the
+  filter overstates EXISTS.
+- GET: the filter overstates GETs for chunks LMCache holds locally and
+  understates them for the tail LMCache never stored.
+
+T5's summary reports the number of requests whose step-6 store or step-5
+load exceeded `cpu_chunks` chunks. A request counts once.
+
+PUTs: with write-through and an unbounded remote, a chunk is PUT exactly
+when it is first seen, whatever the local tiers hold. Local tiers change the
+PUT count only through a finite remote. After the remote evicts a chunk, the
+chunk is PUT again when a request has it in `c[L..n)` and reaches it: a chunk
+held locally after the first local miss is re-PUT if the remote lacks it.
+Only chunks inside the local prefix hit `c[0..L)` are not re-PUT, because the
+remote is not asked about them.
+
+A1 and A4 understate remote traffic; A5 overstates it. The result is neither
+an upper nor a lower bound on remote traffic. The validation runs report the
+A1 and A5 sensitivities separately.
 
 ### Validation
 
-Control (no change): all local tiers at zero capacity. This is
+Control (no change): all local tiers at zero capacity
+(`gpu_capacity_tokens = 0`, `cpu_bytes = 0`, `disk_bytes = 0`). This is
 `enable_prefix_caching = False` and `local_cpu = False` with no disk; the CPU
 pool still exists as a staging buffer (answer 4) but caches nothing. The
 filter must emit every request with `chunks` equal to the input,
-`local_chunks = 0`, `gpu_chunks = 0`, and `instance` from the router; and
-`kv expand` of the output must produce the same rows as `kv expand` of the
-input. This must hold for every router and every instance count.
+`local_chunks = 0`, `gpu_skip_chunks = 0`, and `instance` from the router;
+and `kv expand` of the output must produce the same rows as `kv expand` of
+the input. This must hold for every router and every instance count.
 
 Second control: GPU tier on, CPU and disk off. Answer 1 predicts that
 `chunks` and `local_chunks` are unchanged from the input and only
-`gpu_chunks` moves. If `chunks` changes, the implementation has the GPU
-removing EXISTS traffic, which LMCache does not do.
+`gpu_skip_chunks` moves. A change in `chunks` means the implementation has
+the GPU removing EXISTS traffic, which LMCache does not do.
 
 Third control: `instances = 1` with each router gives identical output.
 
-Worked example. One instance, `chunk_tokens = 256`, GPU 4 chunks, CPU 4
-chunks, disk off, LRU, unbounded remote. Tier lists are written least recent
-first. "Remote" columns are what a consumer replaying the output against an
-unbounded remote with a per-key connector would issue.
+Both worked examples below use one instance, `chunk_tokens = 256`, LRU, and
+an unbounded remote. Tier lists are written least recent first. The EXISTS,
+GET and PUT columns are what a consumer replaying the output against an
+unbounded remote with a per-key connector issues in the first round.
+
+Example 1: GPU 4 chunks, CPU 4 chunks, disk off.
 
 | Req | chunks | T | G | Lc | out `chunks` | L | g | EXISTS | GET | PUT |
 |-----|--------|---|---|----|--------------|---|---|--------|-----|-----|
@@ -684,8 +866,8 @@ State after each request:
   1: `Lc = 0`, so the remote is asked about all four chunks; 1,2,3 hit, 6
   misses (4 EXISTS). The GPU covers 1,2, so only 3 is loaded (1 GET). 6 is
   PUT. CPU inserts `c[max(0,2)..4)` = 3,6: 3 is held, so nothing moves; 6
-  evicts the least recent, 2: [3,4,5,6]. GPU: 1,2 are in use; 3,6 need 2 slots, so 5,4
-  are evicted; then 6,3,2,1 are appended: [6,3,2,1].
+  evicts the least recent, 2: [3,4,5,6]. GPU: 1,2 are in use; 3,6 need 2
+  slots, so 5,4 are evicted; then 6,3,2,1 are appended: [6,3,2,1].
 - R4: GPU lacks 4: `G = 0`. CPU holds 4,5, not 8: `Lc = 2`. The remote is
   asked about 8 only (1 EXISTS, miss), 4,5 come from the CPU, 8 is PUT. CPU
   touches 5 then 4: [3,6,5,4]; 8 evicts 3: [6,5,4,8]. GPU evicts 6,3,2 and
@@ -700,102 +882,95 @@ R4 3/2/1 (4,5 hit, 8 misses), R5 2/2/0 (LMCache hit 512 = `T`, GPU 0, so both
 chunks load). Totals EXISTS 11, GET 7, PUT 7, `kv expand` rows 14. PUT is the
 same in both, as the PUT paragraph above predicts for an unbounded remote.
 
-This example should be a unit test of `LocalTiers::serve`, asserting
+Example 1 does not exercise the disk tier, pinning, or loads from disk.
+Example 2 does: GPU 4 chunks, CPU 3 chunks, disk 5 chunks.
+
+| Req | chunks | T | G | Lc | out `chunks` | L | g | EXISTS | GET | PUT | CPU | disk | GPU |
+|-----|--------|---|---|----|--------------|---|---|--------|-----|-----|-----|------|-----|
+| S1 | 1,2,3,4 | 1024 | 0 | 0 | 1,2,3,4 | 0 | 0 | 1 | 0 | 4 | 2,3,4 | 1,2,3,4 | 4,3,2,1 |
+| S2 | 1,2,3,4 | 1024 | 3 | 0 | (empty) | 4 | 0 | 0 | 0 | 0 | 2,3,4 | 3,2,1,4 | 4,3,2,1 |
+| S3 | 1,2,3 | 768 | 2 | 0 | (empty) | 3 | 0 | 0 | 0 | 0 | 2,3,4 | 4,2,1,3 | 4,3,2,1 |
+| S4 | 1,2 | 522 | 2 | 0 | (empty) | 2 | 0 | 0 | 0 | 0 | 2,3,4 | 4,3,2,1 | 4,3,2,1 |
+| S5 | 5,6,7 | 778 | 0 | 0 | 5,6,7 | 0 | 0 | 1 | 0 | 3 | 5,6,7 | 2,1,5,6,7 | 1,7,6,5 |
+| S6 | 5,6,7 | 778 | 3 | 3 | (empty) | 3 | 0 | 0 | 0 | 0 | 7,6,5 | 2,1,5,6,7 | 1,7,6,5 |
+| S7 | 1 | 256 | 0 | 0 | (empty) | 1 | 0 | 0 | 0 | 0 | 6,5,1 | 2,5,6,7,1 | 7,6,5,1 |
+| S8 | 1,2,3,4 | 1034 | 1 | 1 | 3,4 | 2 | 0 | 2 | 2 | 0 | 1,3,4 | 5,6,7,1,2 | 4,3,2,1 |
+| S9 | 1,2,3 | 778 | 3 | 1 | 3 | 2 | 1 | 1 | 0 | 0 | 3,4,1 | 5,6,7,1,2 | 4,3,2,1 |
+
+What each row tests:
+
+- S1: write-through to CPU and disk; the CPU's insert evicts its oldest entry
+  (1) while the disk keeps all four; GPU tail-first order.
+- S2: the disk lookup starts at `c[0]` when `Lc = 0`. The `T - 1` cap: the
+  GPU holds all four chunks but `G = floor(1023/256) = 3`, so chunk 4 is
+  loaded from disk. The disk lookup touch in reverse order gives [4,3,2,1];
+  the load of 4 touches it again: [3,2,1,4]. Inserting 4 into the CPU,
+  which holds it, moves nothing.
+- S3: `G = floor(767/256) = 2`. Lookup touches 3,2,1 give [4,3,2,1]; the
+  load of 3 touches it: [4,2,1,3]. The CPU holds 3 and does not move it.
+- S4: `L + r = 2 <= G = 2`, so nothing is loaded and the disk tier gets only the
+  lookup touch: [4,3,2,1].
+- S5: a new prefix evicts across all three tiers.
+- S6: CPU lookup hits touched in reverse order: [7,6,5]. `g = max(0, 3 - 3)
+  = 0`, not `G`.
+- S7: the GPU holds 1, but `T = 256` caps `G` at 0. The disk hit is loaded
+  and written to the CPU (answer 3), evicting 7.
+- S8: `Lc = 1` (1), `Ld = 1` (2), `r = 2` (3,4). Loads are 2 (from disk,
+  touched there), 3 and 4 (from the remote). Inserting 3 and 4 into a full
+  CPU must skip the pinned 1: 2 evicts 6, 3 evicts 5, 4 evicts 2. A second
+  EXISTS round over 3,4 applies (`L > 0`, `r > g`).
+- S9: `G = 3 > L = 2`, so `g = 1`, and `L + r = 3 <= G`, so nothing is
+  loaded: one EXISTS (3, hit), no GET.
+
+Totals with the filter: EXISTS 5 (plus 2 in S8's second round), GET 2, PUT 7,
+`kv expand` rows 10. The control: EXISTS 1+4+3+2+1+3+1+4+3 = 22, GET
+0+4+3+2+0+3+1+4+3 = 20, PUT 7, `kv expand` rows 27.
+
+These rules are checked by the two examples together and not by example 1
+alone: pinning (S8, S9), the disk lookup touch and its order (S2 to S6), the
+disk touch on load (S2, S3), and disk-to-CPU promotion (S7 to S9).
+
+Both examples should be unit tests of `LocalTiers::serve`, asserting
 `(chunks, L, g)` per request and the tier contents after each request.
 
 Real-trace check: on the Mooncake conversation trace with Qwen3-8B at TP 1,
 sweep `cpu_bytes` over 0, 1, 5 and 20 GiB with the GPU off. Prediction:
 `local_chunks` total rises with capacity and the 0 GiB point equals the
-control. A flat curve means the tier is not being consulted, not that it has
-no effect; check the counters before interpreting it.
+control. If the curve is flat, check that the CPU tier's hit counter
+increments before reporting the result.
 
 ## Implementation tasks
 
 Each is reviewable alone, in this order.
 
 - T1 `kvtrace::tiers`: an LRU chunk tier (insert-if-absent without refresh,
-  touch, reverse-order touch, pin set during a step, eviction that skips
-  pinned) and the GPU tier's append-in-reverse update. Unit tests only.
+  touch, reverse-order touch, a pin set during a step, eviction that skips
+  pinned entries and declines the insert when none is evictable, capacity 0
+  as off) and the GPU tier's append-in-reverse update. Unit tests only.
 - T2 `kvtrace::tiers`: `LocalTiers` for one instance and the per-request
-  step (steps 2 to 9), with the worked example and both tier-off controls as
-  tests. Refuses hybrid geometry and a GPU smaller than `max_chunks`.
+  steps 2 to 8, with both worked examples, the zero-capacity control and the
+  GPU-only control as tests. Refuses hybrid geometry, a GPU smaller than
+  `max_chunks`, and a request with a repeated chunk id.
 - T3 Routers: round-robin, session (null falls back to round-robin), and
   prefix trie on chunk ids with a seeded RNG; the `instances = 1` control.
-- T4 Format: `local_chunks`, `gpu_chunks`, `instance` columns and
-  `kvtrace.tiers.*` metadata; reader defaults for files without them;
-  round-trip tests and a pyarrow-written fixture without the columns. Owner
-  decision D1 and D2 first.
-- T5 Driver and CLI: `filter_to_parquet` in kvtrace using `plan_output`;
-  `cachesim kv tiers` with the configuration flags; README section; a
-  summary on stderr (requests, chunks in, chunks out, local and GPU counts,
-  requests whose save would exceed the CPU, per A6).
-- T6 `kv expand`: carry `gpu_chunks` so a consumer can tell GPU-region rows
-  apart (decision D5), and document the GET-bytes overstatement until then.
+- T4 Format: version 2; `local_chunks`, `gpu_skip_chunks`, `instance`
+  columns and `Request` fields; `kvtrace.tiers.*` metadata; the reader
+  accepts versions 1 and 2 and sets the fields to 0 for version 1; the
+  writer writes version 2 only when asked for a filtered file. Round-trip
+  tests for both versions, and the existing pyarrow-written fixture read as
+  version 1.
+- T5 Driver and CLI: `filter_to_parquet` in kvtrace using `plan_output`,
+  refusing a version 2 input; `cachesim kv tiers` with the configuration
+  flags; README section; a summary on stderr (requests, chunks in, chunks
+  out, local and GPU-skip counts, and the A6 count of requests whose store
+  or load exceeded `cpu_chunks`).
+- T6 `kv expand`: a test that a version 2 file expands to rows for the
+  suffix only; README text on the GET-byte overstatement for the first
+  `gpu_skip_chunks` rows of a request.
 - T7 Validation run on the Mooncake traces: control equality, the CPU sweep
   above, and the A1/A5 sensitivity; results recorded with commands.
-- Follow-up outside this repository: cachecannon's replay reads
-  `gpu_chunks` to skip GETs.
+- Follow-up outside this repository: cachecannon updates kvtrace, reads
+  version 2, skips GETs for the first `gpu_skip_chunks` of `chunks`, and
+  offsets chunk positions by `local_chunks`.
 - Follow-up: read LMCache's multiprocess connector and L1/L2 managers for
   the same seven questions, then lift the hybrid refusal.
-
-## Decisions for the project owner
-
-D1. Output shape.
-
-- (a) Trimmed `chunks` plus `local_chunks`, `gpu_chunks`, `instance`
-  columns. Old readers get the right EXISTS and PUT sets. Recommended.
-- (b) Full `chunks` plus the same columns. Old readers silently see the
-  unfiltered traffic.
-- (c) A separate per-request side file. No format change, but two files must
-  be kept together.
-
-D2. Format version.
-
-- (a) Keep `kvtrace.version = "1"` and add the columns. Old readers (an
-  older cachecannon) accept filtered files and ignore the counts.
-  Recommended with D1(a), since what they then get is close to right.
-- (b) Bump to `"2"`. Old readers refuse filtered files, so nobody consumes
-  them unknowingly; every consumer must upgrade.
-
-Either way `Request` gains fields, which breaks struct-literal construction
-for downstream crates; kvtrace is 0.x, so that is a minor-version bump.
-
-D3. Request duration.
-
-- (a) Zero duration (A1). Simple and reproducible; overstates local hits.
-  Recommended first, with A1 stated in the output metadata.
-- (b) A duration model from `input_tokens` and `output_tokens` with given
-  prefill and decode rates. Closer for the GPU tier; adds two parameters
-  with no source in the trace.
-
-D4. Remote model inside the filter.
-
-- (a) Unbounded remote (A5). The filter output does not depend on the remote
-  store being simulated. Recommended.
-- (b) Couple the filter to a finite remote (an LRU of given size). More
-  accurate for the disk tier and the GPU-region re-stores, but the output
-  then depends on a remote configuration, which defeats replaying one
-  filtered trace against several remotes.
-
-D5. GET-bytes in `kv expand`.
-
-- (a) Leave `kv expand` rows unchanged and document that hit bytes in the
-  first `gpu_chunks` rows of a request are overstated. Recommended until a
-  consumer needs the bytes.
-- (b) Emit those rows with a distinct op (for example `Op::Gets` or a new
-  marker) so `simulate` can count EXISTS-only hits; needs a simulator change.
-
-D6. Capacity units on the CLI.
-
-- (a) Bytes for CPU and disk (with the geometry), as LMCache configures
-  them; GPU in tokens. Recommended: matches the deployment's own settings.
-- (b) Chunks for every tier. No geometry needed, but every user has to
-  convert.
-
-D7. Default router.
-
-- (a) `round-robin`. The most pessimistic for local reuse with more than one
-  instance and needs no extra state. Recommended as the default; report
-  `prefix` alongside.
-- (b) `prefix`. Closer to a tuned deployment; depends on a seed and on a
-  router this repository does not control.
