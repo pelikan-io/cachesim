@@ -576,9 +576,11 @@ mod tests {
                 r.skipped,
             )
         };
+        // Both engines are small enough that sizes matter: segcache evicts and
+        // cuckoo refuses items past its 600-byte slots.
         let seg = SimConfig {
-            cache_size: 4 * 1024 * 1024,
-            segment_size: 1024 * 1024,
+            cache_size: 128 * 1024,
+            segment_size: 16 * 1024,
             ..Default::default()
         };
         let a = key(simulate_segcache(&with, &seg).unwrap());
@@ -586,7 +588,7 @@ mod tests {
         assert_eq!(a, key(simulate_segcache(&without, &seg).unwrap()));
         let cuckoo = CuckooConfig {
             nitem: 1024,
-            item_size: 2048,
+            item_size: 600,
             ..Default::default()
         };
         let a = key(simulate_cuckoo(&with, &cuckoo).unwrap());
