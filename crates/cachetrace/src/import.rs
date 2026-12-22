@@ -11,6 +11,39 @@ use std::path::Path;
 
 use crate::{Error, Op, TraceEntry, TraceWriter};
 
+/// Refuse an `output` that is the input file, or whose directory does not
+/// exist. Creating the output truncates it, so an importer calls this first.
+fn check_output(input: &Path, output: &Path) -> Result<(), Error> {
+    if same_file(input, output) {
+        return Err(Error::InvalidFormat(format!(
+            "output {} is the input file",
+            output.display()
+        )));
+    }
+    match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => Err(Error::InvalidFormat(
+            format!("output directory {} does not exist", dir.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether both paths name one existing file: the same path after resolving
+/// symlinks, or (on Unix) the same device and inode, which includes hard
+/// links.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 // ---------------------------------------------------------------------------
 // Binary trace formats
 // ---------------------------------------------------------------------------
@@ -36,13 +69,15 @@ impl BinFormat {
 
 /// Stream-convert a libCacheSim binary trace file into Parquet.
 ///
-/// Returns the number of records converted.
+/// Returns the number of records converted. An `output` that is the input
+/// file is an error.
 pub fn convert_bin_to_parquet(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     format: BinFormat,
     batch_size: usize,
 ) -> Result<usize, Error> {
+    check_output(input.as_ref(), output.as_ref())?;
     let file = File::open(input)?;
     let file_len = file.metadata()?.len() as usize;
     let rec_size = format.record_size();
@@ -117,12 +152,14 @@ fn parse_oracle_general_opns(buf: &[u8]) -> TraceEntry {
 /// * `next_access_vtime` is set to `-1` (not available in CSV).
 /// * Files with a `.zst` extension are decompressed automatically.
 ///
-/// Returns the number of records converted.
+/// Returns the number of records converted. An `output` that is the input
+/// file is an error.
 pub fn convert_cache_trace_to_parquet(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
     batch_size: usize,
 ) -> Result<usize, Error> {
+    check_output(input.as_ref(), output.as_ref())?;
     let reader = open_text(input.as_ref())?;
 
     let hash_state = ahash::RandomState::with_seeds(0, 0, 0, 0);
@@ -229,14 +266,14 @@ const META_KV_HEADER: &str =
 ///   written as `op_count` entries with the same timestamp.
 /// * `op_time` (seconds) is widened to nanoseconds; a negative value or one
 ///   past i64 nanoseconds is an error.
-/// * `key` is a 16-digit hex hash and is used as `obj_id`; a key that is
-///   not hex is hashed via ahash (fixed seed).
+/// * `key` is a 16-digit hex hash and is used as `obj_id`; any other key is
+///   hashed via ahash (fixed seed).
 /// * `GET` and `GET_LEASE` become [`Op::Get`], `SET` and `SET_LEASE`
 ///   [`Op::Set`], `DELETE` [`Op::Delete`]; anything else [`Op::Invalid`].
 /// * `obj_size` = `key_size + size`. A GET miss and every DELETE record
-///   `size` 0; such a row takes the key's size from its most recent row
-///   with a size, or, if it has none yet, from the first one after it. A
-///   key that never has a size keeps 0.
+///   `size` 0. Any row with `size` 0, whatever its op, takes the key's size
+///   from its most recent row with a size, or, if it has none yet, from the
+///   first one after it. A key that never has a size keeps 0.
 /// * `ttl` 0 becomes null. `cache_hits`, `usecase` and `sub_usecase` are
 ///   dropped; `next_access_vtime` is `-1`.
 /// * Files with a `.zst` extension are decompressed automatically.
@@ -245,7 +282,8 @@ const META_KV_HEADER: &str =
 /// It must therefore be a regular file, not a pipe. The size map holds one
 /// entry per key that has a size.
 ///
-/// Returns the number of entries written.
+/// Returns the number of entries written. An `output` that is the input file
+/// is an error.
 pub fn convert_meta_kv_to_parquet(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -257,6 +295,7 @@ pub fn convert_meta_kv_to_parquet(
             "input must be a regular file (it is read twice)",
         ));
     }
+    check_output(path, output.as_ref())?;
     let hash_state = ahash::RandomState::with_seeds(0, 0, 0, 0);
 
     let mut sizes: HashMap<u64, u32, ahash::RandomState> =
@@ -371,7 +410,8 @@ fn parse_meta_kv_line(line: &str, hash_state: &ahash::RandomState) -> Result<Met
     }
 
     let obj_id = match u64::from_str_radix(key, 16) {
-        Ok(id) if key.len() == 16 => id,
+        // from_str_radix also accepts a leading '+'.
+        Ok(id) if key.len() == 16 && !key.starts_with('+') => id,
         _ => {
             let mut hasher = hash_state.build_hasher();
             hasher.write(key.as_bytes());
@@ -596,6 +636,101 @@ mod tests {
         let err = convert_meta_kv_to_parquet(dir.path(), &out, 1024).unwrap_err();
         assert!(err.to_string().contains("regular file"), "{err}");
         assert!(!out.exists(), "no output is made");
+    }
+
+    #[test]
+    fn meta_kv_hashes_keys_that_are_not_16_hex_digits() {
+        let state = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        let id = |key: &str| {
+            parse_meta_kv_line(&format!("1,{key},8,GET,1,0,0,0,1,1"), &state)
+                .unwrap()
+                .obj_id
+        };
+        assert_eq!(id("000000000000000a"), 0xa);
+        assert_ne!(id("+00000000000000a"), 0xa);
+        assert_ne!(id("0a"), 0xa);
+    }
+
+    /// Run each importer on `content` with the output naming the input file,
+    /// and check that it is refused and the input keeps its bytes.
+    fn refuses_input_as_output(link: impl Fn(&Path, &Path)) {
+        type Convert = fn(&Path, &Path) -> Result<usize, Error>;
+        let bin = vec![0u8; 24];
+        let cache_trace = b"1,k,1,1,c,get,0\n".to_vec();
+        let meta = format!("{META_KV_HEADER}\n1,000000000000000a,8,GET,1,5,0,0,1,1\n");
+        let cases: [(&str, Vec<u8>, Convert); 3] = [
+            ("bin", bin, |i, o| {
+                convert_bin_to_parquet(i, o, BinFormat::OracleGeneral, 16)
+            }),
+            ("cache-trace", cache_trace, |i, o| {
+                convert_cache_trace_to_parquet(i, o, 16)
+            }),
+            ("meta-kv", meta.into_bytes(), |i, o| {
+                convert_meta_kv_to_parquet(i, o, 16)
+            }),
+        ];
+        for (name, content, convert) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in");
+            let output = dir.path().join("out");
+            std::fs::write(&input, &content).unwrap();
+            link(&input, &output);
+            let output = if output.exists() {
+                output
+            } else {
+                input.clone()
+            };
+            let err = convert(&input, &output).unwrap_err();
+            assert!(
+                err.to_string().contains("is the input file"),
+                "{name}: {err}"
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), content, "{name}");
+        }
+    }
+
+    #[test]
+    fn importers_refuse_the_input_path_as_output() {
+        refuses_input_as_output(|_, _| {});
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn importers_refuse_a_link_to_the_input_as_output() {
+        refuses_input_as_output(|i, o| std::os::unix::fs::symlink(i, o).unwrap());
+        refuses_input_as_output(|i, o| std::fs::hard_link(i, o).unwrap());
+    }
+
+    #[test]
+    fn meta_kv_reports_a_missing_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.csv");
+        std::fs::write(&input, format!("{META_KV_HEADER}\nnot a row\n")).unwrap();
+        // The bad row shows that the directory is checked before the input is read.
+        let err =
+            convert_meta_kv_to_parquet(&input, dir.path().join("no/t.parquet"), 16).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn csv_importers_decompress_zst() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("t.parquet");
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, zstd::encode_all(text.as_bytes(), 0).unwrap()).unwrap();
+            path
+        };
+        let meta = write(
+            "meta.csv.zst",
+            &format!("{META_KV_HEADER}\n1,000000000000000a,8,GET,2,5,0,0,1,1\n"),
+        );
+        assert_eq!(convert_meta_kv_to_parquet(meta, &out, 16).unwrap(), 2);
+        let cache_trace = write("trace.zst", "1,k,1,1,c,get,0\n");
+        assert_eq!(
+            convert_cache_trace_to_parquet(cache_trace, &out, 16).unwrap(),
+            1
+        );
     }
 
     #[test]

@@ -18,9 +18,10 @@ BeladySize — as theoretical baselines.
 Traces are stored on disk as [Parquet](https://parquet.apache.org/) files, and
 cachesim can import libCacheSim's binary trace formats,
 [pelikan-io/cache-trace](https://github.com/pelikan-io/cache-trace) CSV files,
-Meta's key-value cache trace CSV files, and the public [Mooncake](https://github.com/kvcache-ai/Mooncake) LLM serving
-traces (as KV-cache request traces, which `cachesim kv expand` turns into
-object traces for a given model).
+Meta's key-value cache trace CSV files, and the public
+[Mooncake](https://github.com/kvcache-ai/Mooncake) LLM serving traces (as
+KV-cache request traces, which `cachesim kv expand` turns into object traces
+for a given model).
 
 ## Data Format
 
@@ -125,6 +126,9 @@ Field mapping during import:
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                       |
 | —             | `next_access_vtime`  | set to `-1` (not available in CSV)          |
 
+The oracle engine needs `next_access_vtime`, so its results on an imported
+CSV trace are not optimal hit rates.
+
 ### Meta key-value cache trace CSV
 
 cachesim imports the 202401 release of the key-value cache traces Meta
@@ -149,25 +153,24 @@ written as `op_count` rows with the same timestamp.
 | `key_size`    | `obj_size` (partial) | `key_size + size`                                |
 | `op`          | `op`                 | `GET`, `GET_LEASE` -> GET; `SET`, `SET_LEASE` -> SET; `DELETE` -> DELETE |
 | `op_count`    | —                    | number of rows written                           |
-| `size`        | `obj_size` (partial) | 0 (a GET miss or a DELETE) -> the key's size, see below |
+| `size`        | `obj_size` (partial) | 0 -> the key's size, see below                   |
 | `cache_hits`  | —                    | not stored                                       |
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                            |
 | `usecase`, `sub_usecase` | —         | not stored                                       |
-| —             | `next_access_vtime`  | set to `-1`                                      |
+| —             | `next_access_vtime`  | set to `-1` (not available in CSV), as for cache-trace CSV |
 
-A GET miss and every DELETE record `size` 0. Such a row takes the key's
-value size from its most recent row with a size, or, when there is none
-yet, from the first row after it with one; a key that never has a size
-keeps 0, so its `obj_size` is `key_size`. The importer reads the input
+A GET miss and every DELETE record `size` 0. Any row with `size` 0, whatever
+its op, takes the key's value size from its most recent row with a size, or,
+when there is none yet, from the first row after it with one. A key that
+never has a size keeps 0, so its `obj_size` is `key_size`. The importer reads the input
 twice to do this, so the input must be a regular file, not a pipe. It
 holds one map entry per key with a size.
 
-Day 1 of the release (`kvcache_traces_1.csv.zst`) has 154,604,153 rows
+Day 1 of the release (`kvcache_traces_1.csv`) has 154,604,153 rows
 standing for 281,577,413 requests to 19,087,078 keys over 86,520 s, and
 35,079,591 size-0 GET and GET_LEASE rows. 2,335,801 keys (12.2%) never
 have a size; they take 10,465,374 requests (3.7%), 8,674,087 of them GET
-misses. Its conversion took 191 s and peaked at 1.04 GB resident on an
-Apple M4 Max.
+misses.
 
 ### Mooncake traces and KV-cache request traces
 
@@ -749,7 +752,7 @@ cachesim convert -i trace.oracleGeneral.bin -o trace.parquet
 cachesim convert -i cluster001.zst -o cluster001.parquet -f cache-trace
 
 # Convert a Meta key-value cache trace (202401 release)
-cachesim convert -i kvcache_traces_1.csv.zst -o meta-kv-1.parquet -f meta-kv
+cachesim convert -i kvcache_traces_1.csv -o meta-kv-1.parquet -f meta-kv
 
 # Convert a Mooncake trace to a KV-cache request trace (256-token chunks)
 cachesim convert -i conversation_trace.jsonl -o conv-requests.parquet -f mooncake
@@ -794,6 +797,8 @@ cachesim info -t trace.parquet
 -f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake
                            [default: oracle-general]
 ```
+
+The output may not be the input file.
 
 Mooncake option (`-f mooncake`):
 

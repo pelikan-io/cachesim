@@ -50,7 +50,7 @@ crates/cachesim/src/oracle.rs    OracleCache with Belady/BeladySize policies
 crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult
 crates/cachesim/src/synth.rs     generate(): GenSpec (sequential or seeded zipf Pattern, one op, sizes by id) → object-level trace; `cachesim gen`
 crates/cachesim/src/main.rs      CLI (clap): simulate, convert, info, kv expand, gen
-crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); fixtures/ copies kvtrace fixtures used by kv.rs tests
+crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); cli_convert.rs (runs the binary); fixtures/ copies kvtrace fixtures used by kv.rs tests
 ```
 
 ## Architecture
