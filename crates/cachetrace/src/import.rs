@@ -21,9 +21,12 @@ fn check_output(input: &Path, output: &Path) -> Result<(), Error> {
         )));
     }
     match output.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => Err(Error::InvalidFormat(
-            format!("output directory {} does not exist", dir.display()),
-        )),
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => {
+            Err(Error::InvalidFormat(format!(
+                "output directory {} does not exist or is not a directory",
+                dir.display()
+            )))
+        }
         _ => Ok(()),
     }
 }

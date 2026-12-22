@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use cachesim::annotate::annotate_next_access;
 use cachesim::kv::expand_to_parquet;
 use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
@@ -52,6 +53,23 @@ enum Command {
 
         #[command(flatten)]
         mooncake: MooncakeArgs,
+    },
+
+    /// Fill in `next_access_vtime` from the request sequence.
+    ///
+    /// The oracle engine needs it. A trace converted from CSV has -1 in every
+    /// row; `simulate -t <TRACE> oracle` returns an error when such a trace
+    /// requests an object that is still cached.
+    Annotate {
+        /// Input object-level trace (Parquet).
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Output trace. Every column and the file metadata are copied
+        /// unchanged except `next_access_vtime`. The input file itself is
+        /// refused.
+        #[arg(short, long)]
+        output: PathBuf,
     },
 
     /// Print statistics about a Parquet trace file.
@@ -836,6 +854,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Command::Annotate { input, output } => {
+            check_object_trace(&input)?;
+            let stats = annotate_next_access(&input, &output, 65_536)?;
+            eprintln!(
+                "Annotated {} rows ({} unique objects, {} rows with a later access) → {}",
+                stats.rows,
+                stats.unique_objects,
+                stats.reused_rows,
+                output.display()
+            );
+        }
+
         Command::Info { trace } => {
             check_object_trace(&trace)?;
             let reader = TraceReader::open(&trace)?;
@@ -847,9 +877,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut max_size = 0u32;
             let mut total_size: u64 = 0;
             let mut unique_ids = HashSet::new();
+            let mut with_next_access: u64 = 0;
 
             for entry in reader {
                 let entry = entry?;
+                if entry.next_access_vtime >= 0 {
+                    with_next_access += 1;
+                }
                 min_ts = min_ts.min(entry.timestamp);
                 max_ts = max_ts.max(entry.timestamp);
                 min_size = min_size.min(entry.obj_size);
@@ -871,6 +905,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     total_size as f64 / total as f64
                 );
                 println!("  total footprint: {total_size} bytes");
+                println!(
+                    "  next access:     {with_next_access} of {total} rows have next_access_vtime >= 0{}",
+                    if with_next_access == 0 && unique_ids.len() < total {
+                        " (`cachesim annotate` fills it in; the oracle engine needs it)"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
     }

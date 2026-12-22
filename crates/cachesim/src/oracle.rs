@@ -64,6 +64,11 @@ impl OracleCache {
         }
     }
 
+    /// Whether the object is in the cache. Does not change any state.
+    pub fn contains(&self, obj_id: u64) -> bool {
+        self.objects.contains_key(&obj_id)
+    }
+
     /// Look up an object.  If present, update its `next_access_vtime` and
     /// return `true` (hit).  Returns `false` on a miss without inserting.
     pub fn lookup(&mut self, obj_id: u64, nav: i64) -> bool {
