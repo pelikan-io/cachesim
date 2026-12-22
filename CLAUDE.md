@@ -46,10 +46,11 @@ crates/kvtrace/src/hf.rs         Hugging Face config.json fetch + cache (feature
 crates/kvtrace/tests/fixtures/   Mooncake trace, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
 crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Error, `pub use cachetrace as trace`, `pub use kvtrace`
 crates/cachesim/src/kv.rs        expand_to_parquet: request trace + Geometry → object-level trace (KV simulation mode goes here)
+crates/cachesim/src/annotate.rs  annotate_next_access(): two-pass next_access_vtime computation (backward over obj_id, then copy forward); `cachesim annotate`
 crates/cachesim/src/oracle.rs    OracleCache with Belady/BeladySize policies
 crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult
 crates/cachesim/src/synth.rs     generate(): GenSpec (sequential or seeded zipf Pattern, one op, sizes by id) → object-level trace; `cachesim gen`
-crates/cachesim/src/main.rs      CLI (clap): simulate, convert, info, kv expand, gen
+crates/cachesim/src/main.rs      CLI (clap): simulate, convert, annotate, info, kv expand, gen
 crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); fixtures/ copies kvtrace fixtures used by kv.rs tests
 ```
 
