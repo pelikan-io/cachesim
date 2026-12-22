@@ -237,8 +237,9 @@ default `False`). Decode tokens are not saved by default
 A save is one `store` call per request per scheduler step
 (`vllm_v1_adapter.py:1137-1139`, the loop over `connector_metadata.requests`,
 then the store with `store_mask[:skip_leading_tokens] = False` at `:1166-1183`).
-With chunked prefill, one step covers at most the step's token budget of a
-request's prompt (answer 2, "Store truncation" below).
+With chunked prefill, one step computes at most the step's token budget of a
+request's prompt; the save can cover more (answer 2, "Store truncation"
+below).
 
 The engine allocates a CPU buffer for every chunk of the call before any put,
 and stops at the first allocation that fails
@@ -309,7 +310,8 @@ Store truncation. Buffers allocated for the current call are not in the CPU
 cache yet, so they cannot be evicted to make room for the rest of the call.
 A call therefore stores everything only if its chunk count is at most the
 CPU tier's capacity in chunks less the entries that cannot be evicted. A
-call covers the chunks from the LMCache hit to the tokens scheduled so far
+call covers the chunks from the saved count, which is the LMCache hit on the
+request's first step, to the tokens scheduled so far
 (`LMCache integration/vllm/vllm_v1_adapter.py:1641-1644`). The newly computed
 part is bounded by the scheduler's per-step token budget,
 `max_num_scheduled_tokens`, which defaults to `max_num_batched_tokens`
@@ -749,7 +751,8 @@ What each consumer must do:
   `cachetrace`. It must update to the kvtrace release that accepts version 2,
   replay `chunks` as the remote-visible part of the prompt, issue no GET for
   the first `gpu_skip_chunks` of them, and add `local_chunks` to any chunk
-  position it uses.
+  position it uses. It must size objects with the geometry recorded under
+  `kvtrace.tiers.*`, or refuse the file.
 - A request served entirely locally is written with an empty `chunks` list,
   so request counts and timestamps are preserved.
 
@@ -812,11 +815,13 @@ last `cpu_chunks`. Loads differ the same way: LMCache holds every loaded
 buffer until the retrieve ends, while step 5 lets a later load evict an
 earlier one of the same request. A load that needs more buffers than the
 tier can free waits in LMCache (answer 2); the filter does not model the
-wait. The filter and LMCache agree when a request's store and its load each
-fit in the CPU tier and no other request holds buffers. How often truncation
-occurs at default settings depends on remote write speed, which the filter
-does not model (A1). When it occurs, for the affected request and the
-requests after it:
+wait. Batching makes no difference when a request's store fits in the CPU
+tier, its load fits beside its pinned hits, and no other request holds
+buffers. A smaller difference remains: LMCache allocates a buffer even for a
+chunk the CPU tier already holds, which can evict an entry, and the filter
+does not (A4). How often truncation occurs at default settings depends on
+remote write speed, which the filter does not model (A1). When it occurs, for
+the affected request and the requests after it:
 
 - PUT: LMCache sends the truncated tail to no backend, so the filter's PUT
   count for that request is higher. A later request with the same prefix
@@ -998,7 +1003,8 @@ Each is reviewable alone, in this order.
 - T7 Validation run on the Mooncake traces: control equality, the CPU sweep
   above, and the A1/A5 sensitivity; results recorded with commands.
 - Follow-up outside this repository: cachecannon updates kvtrace, reads
-  version 2, skips GETs for the first `gpu_skip_chunks` of `chunks`, and
-  offsets chunk positions by `local_chunks`.
+  version 2, sizes objects with the geometry recorded under `kvtrace.tiers.*`
+  or refuses the file, skips GETs for the first `gpu_skip_chunks` of
+  `chunks`, and offsets chunk positions by `local_chunks`.
 - Follow-up: read LMCache's multiprocess connector and L1/L2 managers for
   the same seven questions, then lift the hybrid refusal.
