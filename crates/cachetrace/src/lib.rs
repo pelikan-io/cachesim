@@ -10,8 +10,11 @@
 //! | obj_size           | u32    | 4     | Object size in bytes               |
 //! | next_access_vtime  | i64    | 8     | Virtual time of next access        |
 //!
-//! Two optional extension columns (`op`, `ttl`) support the richer
-//! `oracleGeneralOpNs` format and workloads with mixed operations.
+//! Optional extension columns: `op` and `ttl` support the richer
+//! `oracleGeneralOpNs` format and workloads with mixed operations;
+//! `key_size` and `value_size` hold the key and value lengths when the source
+//! records them. See [`TraceEntry`] for what the size fields mean and the rule
+//! that relates them.
 //!
 //! The core of the crate is the schema ([`trace_schema`]), the row type
 //! ([`TraceEntry`], [`Op`]), [`TraceReader`] and [`TraceWriter`]. The `import`
@@ -152,14 +155,40 @@ impl Op {
 // ---------------------------------------------------------------------------
 
 /// A single trace request, field-compatible with libCacheSim's oracleGeneral.
-#[derive(Debug, Clone)]
+///
+/// Non-exhaustive so that a column can be added without breaking callers:
+/// build one with [`TraceEntry::new`] and assign the other fields.
+///
+/// # Sizes
+///
+/// `obj_size` is the object's size as the source defines it. The CSV
+/// importers write key + value. A libCacheSim binary trace keeps its own
+/// meaning: the published Twitter files hold key + value, and the published
+/// Meta key-value files hold the value alone. `kv expand` writes the
+/// object's bytes, with no key.
+///
+/// `key_size` and `value_size` are lengths in bytes. `None` means unknown;
+/// `Some(0)` means a length of zero. Either may be `None` without the other.
+/// The size rule, checked by [`TraceWriter::write`] and by [`TraceReader`]
+/// for every row (see [`TraceEntry::check_sizes`]):
+///
+/// - when both are set, `key_size + value_size` (as u64) equals `obj_size`;
+/// - when one is set, it is not larger than `obj_size`.
+///
+/// Do not compute a missing part by subtracting the other from `obj_size`,
+/// because `obj_size` may not include the key. A consumer that finds
+/// `value_size` null may use `obj_size` as an approximation of the value
+/// length, and should say that it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TraceEntry {
     /// Real time as nanoseconds since Unix epoch (stored as Arrow
     /// `Timestamp(Nanosecond, Some("UTC"))` in Parquet).
     pub timestamp: i64,
     /// Object identifier.
     pub obj_id: u64,
-    /// Object size in bytes.
+    /// Object size in bytes, as the source defines it (see
+    /// [Sizes](#sizes)).
     pub obj_size: u32,
     /// Virtual time of the next access to this object.
     /// `-1` (or `i64::MAX`) means there is no future access.
@@ -168,6 +197,53 @@ pub struct TraceEntry {
     pub op: Option<u8>,
     /// Time-to-live in seconds (extended field).
     pub ttl: Option<i32>,
+    /// Key length in bytes; `None` when unknown (see [Sizes](#sizes)).
+    pub key_size: Option<u32>,
+    /// Value length in bytes; `None` when unknown (see [Sizes](#sizes)).
+    pub value_size: Option<u32>,
+}
+
+impl TraceEntry {
+    /// An entry with the three required fields, `next_access_vtime` -1 (no
+    /// known reuse) and every optional field `None`.
+    pub fn new(timestamp: i64, obj_id: u64, obj_size: u32) -> Self {
+        Self {
+            timestamp,
+            obj_id,
+            obj_size,
+            next_access_vtime: -1,
+            op: None,
+            ttl: None,
+            key_size: None,
+            value_size: None,
+        }
+    }
+
+    /// Check the size rule (see [Sizes](#sizes)): when `key_size` and
+    /// `value_size` are both set their sum (as u64) equals `obj_size`, and
+    /// when one is set it is not larger than `obj_size`. A row that breaks it
+    /// is [`Error::InvalidFormat`] naming its `obj_id` and the three sizes.
+    pub fn check_sizes(&self) -> Result<(), Error> {
+        let obj = u64::from(self.obj_size);
+        let ok = match (self.key_size, self.value_size) {
+            (Some(k), Some(v)) => u64::from(k) + u64::from(v) == obj,
+            (Some(x), None) | (None, Some(x)) => u64::from(x) <= obj,
+            (None, None) => true,
+        };
+        if ok {
+            return Ok(());
+        }
+        let show = |v: Option<u32>| v.map_or_else(|| "null".to_string(), |v| v.to_string());
+        Err(Error::InvalidFormat(format!(
+            "row with obj_id {} breaks the size rule: key_size {}, value_size {}, obj_size {} \
+             (key_size + value_size must equal obj_size when both are set, and either alone \
+             must not exceed it)",
+            self.obj_id,
+            show(self.key_size),
+            show(self.value_size),
+            self.obj_size
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +263,8 @@ pub fn trace_schema() -> Schema {
         Field::new("next_access_vtime", DataType::Int64, false),
         Field::new("op", DataType::UInt8, true),
         Field::new("ttl", DataType::Int32, true),
+        Field::new("key_size", DataType::UInt32, true),
+        Field::new("value_size", DataType::UInt32, true),
     ])
 }
 
@@ -229,6 +307,8 @@ struct Columns {
     next_access_vtime: Option<Int64Array>,
     op: Option<UInt8Array>,
     ttl: Option<Int32Array>,
+    key_size: Option<UInt32Array>,
+    value_size: Option<UInt32Array>,
 }
 
 impl Columns {
@@ -257,17 +337,19 @@ impl Columns {
             next_access_vtime: col(batch, "next_access_vtime"),
             op: col(batch, "op"),
             ttl: col(batch, "ttl"),
+            key_size: col(batch, "key_size"),
+            value_size: col(batch, "value_size"),
         })
     }
 
-    fn entry(&self, i: usize) -> TraceEntry {
+    fn entry(&self, i: usize) -> Result<TraceEntry, Error> {
         fn nullable<A, T>(col: &Option<A>, i: usize, get: impl Fn(&A, usize) -> T) -> Option<T>
         where
             A: Array,
         {
             col.as_ref().filter(|a| !a.is_null(i)).map(|a| get(a, i))
         }
-        TraceEntry {
+        let entry = TraceEntry {
             timestamp: self.timestamp.as_ref().map(|a| a.value(i)).unwrap_or(0),
             obj_id: self.obj_id.as_ref().map(|a| a.value(i)).unwrap_or(0),
             obj_size: self.obj_size.as_ref().map(|a| a.value(i)).unwrap_or(0),
@@ -278,7 +360,11 @@ impl Columns {
                 .unwrap_or(-1),
             op: nullable(&self.op, i, |a, i| a.value(i)),
             ttl: nullable(&self.ttl, i, |a, i| a.value(i)),
-        }
+            key_size: nullable(&self.key_size, i, |a, i| a.value(i)),
+            value_size: nullable(&self.value_size, i, |a, i| a.value(i)),
+        };
+        entry.check_sizes()?;
+        Ok(entry)
     }
 }
 
@@ -327,15 +413,20 @@ impl TraceReader {
     /// The file's columns are checked against [`trace_schema`]:
     ///
     /// - `timestamp`, `obj_id` and `obj_size` must be present. A missing
-    ///   `next_access_vtime` reads as `-1`, a missing `op` or `ttl` as `None`.
+    ///   `next_access_vtime` reads as `-1`, a missing `op`, `ttl`, `key_size`
+    ///   or `value_size` as `None`.
     /// - A column named in the schema must have the schema's Arrow type
-    ///   (`timestamp` may carry any timezone; `op` and `ttl` may have type
-    ///   `Null`, which reads as `None`). Otherwise `open` returns
+    ///   (`timestamp` may carry any timezone; the nullable columns may have
+    ///   type `Null`, which reads as `None`). Otherwise `open` returns
     ///   [`Error::InvalidFormat`] naming the column, the type found and the
     ///   type expected.
     /// - Columns that are not in the schema are ignored.
     /// - A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime`
     ///   makes the iterator return [`Error::InvalidFormat`] naming the column.
+    /// - A row that breaks the size rule (see [`TraceEntry::check_sizes`])
+    ///   makes the iterator return [`Error::InvalidFormat`].
+    ///
+    /// After an error the iterator returns `None`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let file = File::open(path)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
@@ -421,7 +512,11 @@ impl Iterator for TraceReader {
         let cols = self.current.as_ref()?;
         let i = self.row_idx;
         self.row_idx += 1;
-        Some(Ok(cols.entry(i)))
+        let entry = cols.entry(i);
+        if entry.is_err() {
+            self.failed = true;
+        }
+        Some(entry)
     }
 }
 // ---------------------------------------------------------------------------
@@ -439,6 +534,8 @@ pub struct TraceWriter {
     next_access_vtimes: Vec<i64>,
     ops: Vec<Option<u8>>,
     ttls: Vec<Option<i32>>,
+    key_sizes: Vec<Option<u32>>,
+    value_sizes: Vec<Option<u32>>,
     batch_size: usize,
 }
 
@@ -461,6 +558,8 @@ impl TraceWriter {
             next_access_vtimes: Vec::with_capacity(batch_size),
             ops: Vec::with_capacity(batch_size),
             ttls: Vec::with_capacity(batch_size),
+            key_sizes: Vec::with_capacity(batch_size),
+            value_sizes: Vec::with_capacity(batch_size),
             batch_size,
         })
     }
@@ -473,13 +572,19 @@ impl TraceWriter {
     }
 
     /// Append a single entry (buffered; flushed in batches).
+    ///
+    /// An entry that breaks the size rule ([`TraceEntry::check_sizes`]) is
+    /// refused with [`Error::InvalidFormat`] and nothing is buffered.
     pub fn write(&mut self, entry: &TraceEntry) -> Result<(), Error> {
+        entry.check_sizes()?;
         self.timestamps.push(entry.timestamp);
         self.obj_ids.push(entry.obj_id);
         self.obj_sizes.push(entry.obj_size);
         self.next_access_vtimes.push(entry.next_access_vtime);
         self.ops.push(entry.op);
         self.ttls.push(entry.ttl);
+        self.key_sizes.push(entry.key_size);
+        self.value_sizes.push(entry.value_size);
 
         if self.timestamps.len() >= self.batch_size {
             self.flush_batch()?;
@@ -504,6 +609,8 @@ impl TraceWriter {
             ))),
             Arc::new(UInt8Array::from(std::mem::take(&mut self.ops))),
             Arc::new(Int32Array::from(std::mem::take(&mut self.ttls))),
+            Arc::new(UInt32Array::from(std::mem::take(&mut self.key_sizes))),
+            Arc::new(UInt32Array::from(std::mem::take(&mut self.value_sizes))),
         ];
 
         let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
@@ -641,6 +748,8 @@ mod tests {
                 ("obj_size", sizes(), false),
                 ("op", null(), true),
                 ("ttl", null(), true),
+                ("key_size", null(), true),
+                ("value_size", null(), true),
             ],
         );
         let rows: Vec<TraceEntry> = TraceReader::open(&path)
@@ -649,6 +758,9 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.op.is_none() && r.ttl.is_none()));
+        assert!(rows
+            .iter()
+            .all(|r| r.key_size.is_none() && r.value_size.is_none()));
 
         write_columns(
             &path,
@@ -729,32 +841,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.parquet");
 
-        let entries = vec![
-            TraceEntry {
-                timestamp: 1,
-                obj_id: 100,
-                obj_size: 64,
-                next_access_vtime: 3,
-                op: Some(1),
-                ttl: Some(300),
-            },
-            TraceEntry {
-                timestamp: 2,
-                obj_id: 200,
-                obj_size: 128,
-                next_access_vtime: -1,
-                op: None,
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 3,
-                obj_id: 100,
-                obj_size: 64,
-                next_access_vtime: -1,
-                op: Some(9), // DELETE
-                ttl: None,
-            },
-        ];
+        let mut a = TraceEntry::new(1, 100, 64);
+        a.next_access_vtime = 3;
+        a.op = Some(1);
+        a.ttl = Some(300);
+        a.key_size = Some(10);
+        a.value_size = Some(54);
+        let mut b = TraceEntry::new(2, 200, 128);
+        b.value_size = Some(0);
+        let mut c = TraceEntry::new(3, 100, 64);
+        c.op = Some(9); // DELETE
+        c.key_size = Some(10);
+        let entries = vec![a, b, c];
 
         // Write
         let mut writer = TraceWriter::create(&path, 1024).unwrap();
@@ -776,6 +874,7 @@ mod tests {
             assert_eq!(orig.op, read.op);
             assert_eq!(orig.ttl, read.ttl);
         }
+        assert_eq!(read_entries, entries);
     }
 
     #[test]
@@ -785,14 +884,7 @@ mod tests {
 
         let mut writer = TraceWriter::create(&path, 1024).unwrap();
         writer
-            .write(&TraceEntry {
-                timestamp: 1_700_000_000_000_000_000,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: -1,
-                op: None,
-                ttl: None,
-            })
+            .write(&TraceEntry::new(1_700_000_000_000_000_000, 1, 64))
             .unwrap();
         writer.finish().unwrap();
 
@@ -815,7 +907,9 @@ mod tests {
                 "obj_size",
                 "next_access_vtime",
                 "op",
-                "ttl"
+                "ttl",
+                "key_size",
+                "value_size"
             ]
         );
 
@@ -860,6 +954,8 @@ mod tests {
                 Arc::new(Int64Array::from(vec![-1i64; ROWS])),
                 Arc::new(UInt8Array::from(vec![None::<u8>; ROWS])),
                 Arc::new(Int32Array::from(vec![None::<i32>; ROWS])),
+                Arc::new(UInt32Array::from(vec![None::<u32>; ROWS])),
+                Arc::new(UInt32Array::from(vec![None::<u32>; ROWS])),
             ],
         )
         .unwrap();
@@ -877,6 +973,151 @@ mod tests {
             n += 1;
         }
         assert_eq!(n as usize, ROWS);
+    }
+
+    #[test]
+    fn size_columns_of_the_wrong_type_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        for name in ["key_size", "value_size"] {
+            write_columns(
+                &path,
+                vec![
+                    ("timestamp", ts(1), false),
+                    ("obj_id", Arc::new(UInt64Array::from(vec![1])), false),
+                    ("obj_size", Arc::new(UInt32Array::from(vec![5])), false),
+                    (name, Arc::new(UInt64Array::from(vec![1])), true),
+                ],
+            );
+            let msg = open_err(&path);
+            assert!(
+                msg.contains(name) && msg.contains("UInt64") && msg.contains("UInt32"),
+                "{msg}"
+            );
+        }
+    }
+
+    /// A file written before `key_size` and `value_size` existed (the six
+    /// columns `op` and `ttl` included) reads them as `None`.
+    #[test]
+    fn six_column_file_reads_sizes_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.parquet");
+        write_columns(
+            &path,
+            vec![
+                ("timestamp", ts(1), false),
+                ("obj_id", Arc::new(UInt64Array::from(vec![42])), false),
+                ("obj_size", Arc::new(UInt32Array::from(vec![300])), false),
+                (
+                    "next_access_vtime",
+                    Arc::new(Int64Array::from(vec![-1])),
+                    false,
+                ),
+                ("op", Arc::new(UInt8Array::from(vec![Some(3)])), true),
+                ("ttl", Arc::new(Int32Array::from(vec![Some(60)])), true),
+            ],
+        );
+        let rows: Vec<TraceEntry> = TraceReader::open(&path)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut want = TraceEntry::new(1, 42, 300);
+        want.op = Some(3);
+        want.ttl = Some(60);
+        assert_eq!(rows, vec![want]);
+    }
+
+    /// (key_size, value_size, obj_size) that break the size rule: a sum
+    /// that differs, a part larger than `obj_size`, and a sum past u32.
+    const BAD_SIZES: [(Option<u32>, Option<u32>, u32); 5] = [
+        (Some(3), Some(4), 8),
+        (Some(9), None, 8),
+        (None, Some(9), 8),
+        (Some(u32::MAX), Some(1), 0),
+        (Some(u32::MAX), Some(u32::MAX), u32::MAX),
+    ];
+
+    #[test]
+    fn size_rule_holds_for_good_rows() {
+        for (k, v, o) in [
+            (Some(3), Some(5), 8),
+            (Some(0), Some(0), 0),
+            (Some(8), None, 8),
+            (None, Some(8), 8),
+            (Some(2), None, 8),
+            (None, Some(0), 8),
+            (None, None, 8),
+            (Some(u32::MAX), Some(0), u32::MAX),
+        ] {
+            let mut e = TraceEntry::new(0, 1, o);
+            e.key_size = k;
+            e.value_size = v;
+            assert!(e.check_sizes().is_ok(), "{k:?} {v:?} {o}");
+        }
+    }
+
+    #[test]
+    fn writer_refuses_a_row_that_breaks_the_size_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        for (k, v, o) in BAD_SIZES {
+            let mut w = TraceWriter::create(&path, 16).unwrap();
+            let mut e = TraceEntry::new(0, 77, o);
+            e.key_size = k;
+            e.value_size = v;
+            let msg = w.write(&e).unwrap_err().to_string();
+            let show = |x: Option<u32>| x.map_or("null".to_string(), |x| x.to_string());
+            for part in [
+                "obj_id 77".to_string(),
+                format!("key_size {}", show(k)),
+                format!("value_size {}", show(v)),
+                format!("obj_size {o}"),
+            ] {
+                assert!(msg.contains(&part), "{k:?} {v:?} {o}: {msg}");
+            }
+            w.finish().unwrap();
+            assert_eq!(TraceReader::open(&path).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn reader_refuses_a_row_that_breaks_the_size_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        for (k, v, o) in BAD_SIZES {
+            // Row 0 is good, row 1 breaks the rule, row 2 is good again.
+            write_columns(
+                &path,
+                vec![
+                    ("timestamp", ts(3), false),
+                    ("obj_id", Arc::new(UInt64Array::from(vec![1, 77, 2])), false),
+                    (
+                        "obj_size",
+                        Arc::new(UInt32Array::from(vec![1, o, 1])),
+                        false,
+                    ),
+                    (
+                        "key_size",
+                        Arc::new(UInt32Array::from(vec![None, k, None])),
+                        true,
+                    ),
+                    (
+                        "value_size",
+                        Arc::new(UInt32Array::from(vec![Some(1), v, None])),
+                        true,
+                    ),
+                ],
+            );
+            let mut r = TraceReader::open(&path).unwrap();
+            assert_eq!(r.next().unwrap().unwrap().obj_id, 1);
+            let msg = r.next().unwrap().unwrap_err().to_string();
+            assert!(
+                msg.contains("obj_id 77") && msg.contains(&format!("obj_size {o}")),
+                "{k:?} {v:?} {o}: {msg}"
+            );
+            assert!(r.next().is_none(), "the iterator stops after the error");
+        }
     }
 
     #[test]

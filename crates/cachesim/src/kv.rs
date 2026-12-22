@@ -133,15 +133,15 @@ pub fn expand_to_parquet(
             let req = req?;
             for o in mapper.objects(&req.chunks)? {
                 let next = *next_access.get(row).ok_or_else(changed)?;
-                writer.write(&TraceEntry {
-                    timestamp: req.timestamp,
-                    obj_id: o.obj_id,
-                    // Checked against max_object_size() above.
-                    obj_size: o.size as u32,
-                    next_access_vtime: next as i64,
-                    op: Some(Op::Get as u8),
-                    ttl: None,
-                })?;
+                // Checked against max_object_size() above.
+                let size = o.size as u32;
+                let mut entry = TraceEntry::new(req.timestamp, o.obj_id, size);
+                entry.next_access_vtime = next as i64;
+                entry.op = Some(Op::Get as u8);
+                // The object is bytes with no key: the store's key is
+                // the consumer's to make.
+                entry.value_size = Some(size);
+                writer.write(&entry)?;
                 row += 1;
             }
         }

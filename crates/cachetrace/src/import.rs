@@ -113,31 +113,32 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Parse a 24-byte oracleGeneral record (little-endian, packed).
 /// The on-wire timestamp is u32 seconds; we widen to i64 nanoseconds.
+/// `key_size` and `value_size` are null: the format records only `obj_size`.
 fn parse_oracle_general(buf: &[u8]) -> TraceEntry {
     let secs = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    TraceEntry {
-        timestamp: secs as i64 * NANOS_PER_SEC,
-        obj_id: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-        obj_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-        next_access_vtime: i64::from_le_bytes(buf[16..24].try_into().unwrap()),
-        op: None,
-        ttl: None,
-    }
+    let mut entry = TraceEntry::new(
+        secs as i64 * NANOS_PER_SEC,
+        u64::from_le_bytes(buf[4..12].try_into().unwrap()),
+        u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+    );
+    entry.next_access_vtime = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+    entry
 }
 
 /// Parse a 27-byte oracleGeneralOpNs record (little-endian, packed).
 /// The on-wire timestamp is u32 seconds; we widen to i64 nanoseconds.
+/// `key_size` and `value_size` are null: the format records only `obj_size`.
 fn parse_oracle_general_opns(buf: &[u8]) -> TraceEntry {
     let secs = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    TraceEntry {
-        timestamp: secs as i64 * NANOS_PER_SEC,
-        obj_id: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-        obj_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-        op: Some(buf[16]),
-        // bytes 17..19 = u16 namespace (not stored as a separate column)
-        next_access_vtime: i64::from_le_bytes(buf[19..27].try_into().unwrap()),
-        ttl: None,
-    }
+    let mut entry = TraceEntry::new(
+        secs as i64 * NANOS_PER_SEC,
+        u64::from_le_bytes(buf[4..12].try_into().unwrap()),
+        u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+    );
+    entry.op = Some(buf[16]);
+    // bytes 17..19 = u16 namespace (not stored as a separate column)
+    entry.next_access_vtime = i64::from_le_bytes(buf[19..27].try_into().unwrap());
+    entry
 }
 
 // ---------------------------------------------------------------------------
@@ -151,7 +152,13 @@ fn parse_oracle_general_opns(buf: &[u8]) -> TraceEntry {
 ///
 /// * `timestamp` (seconds) is widened to u64 nanoseconds.
 /// * `key` is hashed to a deterministic `u64` via ahash (fixed seed).
-/// * `obj_size` = `key_size + value_size`.
+/// * `obj_size` = `key_size + value_size`; a sum past `u32::MAX` is an
+///   error.
+/// * `key_size` is written as recorded.
+/// * `value_size` is written as recorded when it is not 0. The source records
+///   0 for a miss, so a 0 is written as `Some(0)` only for `set`, `add`,
+///   `replace`, `cas`, `append` and `prepend`, and as null for every other
+///   op.
 /// * `next_access_vtime` is set to `-1` (not available in CSV).
 /// * Files with a `.zst` extension are decompressed automatically.
 ///
@@ -237,14 +244,23 @@ fn parse_cache_trace_line(
         .checked_mul(NANOS_PER_SEC)
         .ok_or_else(|| bad_csv(&format!("timestamp '{ts_str}' is out of range")))?;
 
-    Ok(TraceEntry {
-        timestamp,
-        obj_id,
-        obj_size: key_size.saturating_add(value_size),
-        next_access_vtime: -1,
-        op: Some(op as u8),
-        ttl: if ttl > 0 { Some(ttl) } else { None },
-    })
+    let obj_size = key_size.checked_add(value_size).ok_or_else(|| {
+        bad_csv(&format!(
+            "key_size {key_size} + value_size {value_size} is larger than u32::MAX"
+        ))
+    })?;
+    // The source records value_size 0 for a miss, so a 0 is a known length
+    // only on an op that stores a value.
+    let stores = matches!(
+        op,
+        Op::Set | Op::Add | Op::Replace | Op::Cas | Op::Append | Op::Prepend
+    );
+    let mut entry = TraceEntry::new(timestamp, obj_id, obj_size);
+    entry.op = Some(op as u8);
+    entry.ttl = if ttl > 0 { Some(ttl) } else { None };
+    entry.key_size = Some(key_size);
+    entry.value_size = (value_size != 0 || stores).then_some(value_size);
+    Ok(entry)
 }
 
 fn bad_csv(msg: &str) -> Error {
@@ -273,10 +289,14 @@ const META_KV_HEADER: &str =
 ///   hashed via ahash (fixed seed).
 /// * `GET` and `GET_LEASE` become [`Op::Get`], `SET` and `SET_LEASE`
 ///   [`Op::Set`], `DELETE` [`Op::Delete`]; anything else [`Op::Invalid`].
-/// * `obj_size` = `key_size + size`. A GET miss and every DELETE record
-///   `size` 0. Any row with `size` 0, whatever its op, takes the key's size
-///   from its most recent row with a size, or, if it has none yet, from the
-///   first one after it. A key that never has a size keeps 0.
+/// * A GET miss and every DELETE record `size` 0. Any row with `size` 0,
+///   whatever its op, takes the key's size from its most recent row with a
+///   size, or, if it has none yet, from the first one after it.
+/// * `key_size` is written as recorded. `value_size` is the recorded or
+///   filled `size`, and null for a key that never has a size.
+/// * `obj_size` = `key_size + value_size`, or `key_size` alone when
+///   `value_size` is null. A sum past `u32::MAX` is an error.
+/// * All `op_count` copies of a row get the same values.
 /// * `ttl` 0 becomes null. `cache_hits`, `usecase` and `sub_usecase` are
 ///   dropped; `next_access_vtime` is `-1`.
 /// * Files with a `.zst` extension are decompressed automatically.
@@ -315,18 +335,26 @@ pub fn convert_meta_kv_to_parquet(
     for_each_meta_kv_row(path, &hash_state, |row| {
         let value_size = if row.value_size > 0 {
             sizes.insert(row.obj_id, row.value_size);
-            row.value_size
+            Some(row.value_size)
         } else {
-            sizes.get(&row.obj_id).copied().unwrap_or(0)
+            sizes.get(&row.obj_id).copied()
         };
-        let entry = TraceEntry {
-            timestamp: row.timestamp_ns,
-            obj_id: row.obj_id,
-            obj_size: row.key_size.saturating_add(value_size),
-            next_access_vtime: -1,
-            op: Some(row.op as u8),
-            ttl: row.ttl,
-        };
+        let obj_size = row
+            .key_size
+            .checked_add(value_size.unwrap_or(0))
+            .ok_or_else(|| {
+                bad_meta_kv(&format!(
+                    "key {:016x}: key_size {} + size {} is larger than u32::MAX",
+                    row.obj_id,
+                    row.key_size,
+                    value_size.unwrap_or(0)
+                ))
+            })?;
+        let mut entry = TraceEntry::new(row.timestamp_ns, row.obj_id, obj_size);
+        entry.op = Some(row.op as u8);
+        entry.ttl = row.ttl;
+        entry.key_size = Some(row.key_size);
+        entry.value_size = value_size;
         for _ in 0..row.op_count {
             writer.write(&entry)?;
         }
@@ -713,6 +741,9 @@ mod tests {
         let err =
             convert_meta_kv_to_parquet(&input, dir.path().join("no/t.parquet"), 16).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+        // An output whose parent is a file.
+        let err = convert_meta_kv_to_parquet(&input, input.join("t.parquet"), 16).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
     }
 
     #[test]

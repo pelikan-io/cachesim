@@ -113,7 +113,7 @@ fn annotate_to(
     let reader = TraceReader::open(input)?;
     // Row-group geometry from the footer: how many groups, how long each is,
     // and where each starts in virtual time.
-    // The footer is parsed once and reused for every row group.
+    // The metadata is loaded once here and reused for every row group.
     let reader_meta = ArrowReaderMetadata::load(&File::open(input)?, Default::default())?;
     check_columns(reader_meta.schema())?;
     let builder =
@@ -291,6 +291,14 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )),
                 Arc::new(Int32Array::from(vec![Some(60i32); n])),
+                // key_size 1 and value_size i on even rows, so obj_size i + 1
+                // keeps the size rule; odd rows have no value_size.
+                Arc::new(UInt32Array::from(vec![Some(1u32); n])),
+                Arc::new(UInt32Array::from(
+                    (0..n as u32)
+                        .map(|i| (i % 2 == 0).then_some(i))
+                        .collect::<Vec<_>>(),
+                )),
             ],
         )
         .unwrap();
@@ -398,6 +406,10 @@ mod tests {
             assert_eq!(a.op, b.op);
             assert_eq!(a.op, (i % 3 != 0).then_some(3));
             assert_eq!(a.ttl, Some(60));
+            assert_eq!(a.key_size, Some(1));
+            assert_eq!(a.key_size, b.key_size);
+            assert_eq!(a.value_size, (i % 2 == 0).then_some(i as u32));
+            assert_eq!(a.value_size, b.value_size);
         }
         let meta = TraceReader::open(&output).unwrap();
         assert_eq!(
