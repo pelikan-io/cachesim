@@ -179,6 +179,20 @@ impl Op {
 /// because `obj_size` may not include the key. A consumer that finds
 /// `value_size` null may use `obj_size` as an approximation of the value
 /// length, and should say that it does.
+///
+/// What writes the two fields:
+///
+/// - The cache-trace CSV importer: `key_size` as recorded; `value_size` as
+///   recorded when not 0, and for a 0, `Some(0)` on `set`, `add`, `replace`,
+///   `cas`, `append` and `prepend` and `None` on every other op, because
+///   the source records 0 for a miss.
+/// - The Meta key-value CSV importer: `key_size` as recorded; `value_size`
+///   recorded, or filled from another row of the key as `obj_size` is, and
+///   `None` for a key that never has a size.
+/// - Both CSV importers fail when key + value is larger than `u32::MAX`.
+/// - The libCacheSim binary importers and `cachesim gen`: `None` for both.
+/// - `cachesim kv expand`: `key_size` `None`, `value_size` = `obj_size`.
+/// - `cachesim annotate`: copied from the input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TraceEntry {

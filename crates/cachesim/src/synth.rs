@@ -243,6 +243,8 @@ impl GenSpec {
 /// complete. An existing regular file is refused unless `overwrite`. The
 /// output is opened before any rows are generated, so a bad path fails at
 /// once; a process killed while generating leaves the temporary file.
+///
+/// `key_size` and `value_size` are null.
 pub fn generate(
     spec: &GenSpec,
     output: impl AsRef<Path>,

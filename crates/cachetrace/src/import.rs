@@ -72,6 +72,10 @@ impl BinFormat {
 
 /// Stream-convert a libCacheSim binary trace file into Parquet.
 ///
+/// `obj_size` is copied with the source's meaning (key + value in the
+/// published Twitter files, the value alone in the published Meta key-value
+/// files); `key_size` and `value_size` are null.
+///
 /// Returns the number of records converted. An `output` that is the input
 /// file is an error.
 pub fn convert_bin_to_parquet(

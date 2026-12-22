@@ -50,6 +50,8 @@ pub struct ExpandSummary {
 /// snapshot, so its rows can carry two sizes (an artefact of the simplified
 /// hybrid sizing; LMCache uses one size). The count of such ids is
 /// [`ExpandSummary::multi_size_objects`] and `kvtrace.multi_size_objects`.
+/// The object has no key, so `key_size` is null and `value_size` equals
+/// `obj_size`.
 /// Whether a later write replaces a stored object depends on the store's
 /// write rule (SET or insert-if-absent; see the `kvtrace::objects` docs). A
 /// replay with the object-level engines fills on a miss and keeps the

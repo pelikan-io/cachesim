@@ -45,8 +45,8 @@ pub struct AnnotateStats {
 }
 
 /// Rewrite `input` to `output` with `next_access_vtime` computed from the
-/// request sequence. Every other column and the key-value metadata are copied
-/// unchanged.
+/// request sequence. Every other column (`key_size` and `value_size`
+/// included) and the key-value metadata are copied unchanged.
 ///
 /// Virtual time is the zero-based row index. A row's `next_access_vtime` is
 /// the index of the next row with the same `obj_id`, or `-1` if there is
