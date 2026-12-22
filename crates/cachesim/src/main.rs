@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use cachesim::annotate::annotate_next_access;
 use cachesim::kv::expand_to_parquet;
+use cachesim::kvtrace::bailian::{convert_bailian, BailianOptions};
 use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
 use cachesim::kvtrace::{sha256_hex, Geometry, ModelSizes, StateLayout, StateMode, DTYPE_NAMES};
@@ -194,13 +195,14 @@ enum KvCommand {
     // A KV simulation mode that replays request traces directly goes here.
 }
 
-/// Options for `-f mooncake`.
+/// Options for `-f mooncake` and `-f bailian`.
 #[derive(Args)]
-#[command(next_help_heading = "Mooncake options (-f mooncake)")]
+#[command(next_help_heading = "KV request trace options (-f mooncake, -f bailian)")]
 struct MooncakeArgs {
     // No clap default so that main() can tell whether it was given with
     // another format; options() applies the default.
-    /// Tokens per chunk; must divide the 512-token source block [default: 256].
+    /// Tokens per chunk [default: 256]. Mooncake: must divide the 512-token
+    /// source block. Bailian: a multiple of the 16-token source block.
     #[arg(long, value_name = "N")]
     chunk_tokens: Option<u64>,
 }
@@ -211,6 +213,14 @@ impl MooncakeArgs {
             chunk_tokens: self
                 .chunk_tokens
                 .unwrap_or(MooncakeOptions::default().chunk_tokens),
+        }
+    }
+
+    fn bailian_options(&self) -> BailianOptions {
+        BailianOptions {
+            chunk_tokens: self
+                .chunk_tokens
+                .unwrap_or(BailianOptions::default().chunk_tokens),
         }
     }
 }
@@ -343,8 +353,9 @@ fn moved_geometry_option(args: impl IntoIterator<Item = String>) -> Option<Strin
         GEOMETRY_OPTIONS.iter().find(|&&f| f == name)
     })?;
     Some(format!(
-        "{flag} is a `cachesim kv expand` option: `convert -f mooncake` now writes a \
-         model-independent request trace. Convert without model options, then run \
+        "{flag} is a `cachesim kv expand` option: `convert -f mooncake` and \
+         `convert -f bailian` write a model-independent request trace. Convert without \
+         model options, then run \
          `cachesim kv expand -i <request trace> -o <output> {flag} ...`"
     ))
 }
@@ -356,9 +367,9 @@ const VLLM_KERNEL_ALIGNMENT: u64 = 16;
 
 /// Check the geometry, then return a warning when a hybrid model's chunk
 /// length is not a multiple of the block size vLLM would use, which LMCache
-/// requires. `source_block_tokens` is the source's block length when the
-/// request trace records one (`kvtrace.source.block_tokens`; Mooncake: 512),
-/// since the converter's chunk length must divide it.
+/// requires. `source_block_tokens` is the block length of a source whose
+/// chunk lengths must divide it ([`divisor_source_block`]; Mooncake: 512),
+/// or `None`.
 fn chunk_size_warning(
     g: &Geometry,
     chunk_tokens: u64,
@@ -396,12 +407,24 @@ fn chunk_size_warning(
     Ok(Some(w))
 }
 
-/// Reject Mooncake options given with another input format.
+/// The source block a request trace's chunk length had to divide, from its
+/// metadata: `kvtrace.source.block_tokens`, except for a Bailian trace, whose
+/// chunk lengths are multiples of its 16-token block instead.
+fn divisor_source_block(meta: &std::collections::BTreeMap<String, String>) -> Option<u64> {
+    if meta.get("kvtrace.source.format").map(String::as_str) == Some("bailian") {
+        return None;
+    }
+    meta.get("kvtrace.source.block_tokens")?.parse().ok()
+}
+
+/// Reject chunk options given with a format that does not take them.
 fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Result<(), String> {
-    if matches!(format, InputFormatArg::Mooncake) || mooncake.chunk_tokens.is_none() {
+    if matches!(format, InputFormatArg::Mooncake | InputFormatArg::Bailian)
+        || mooncake.chunk_tokens.is_none()
+    {
         return Ok(());
     }
-    Err("--chunk-tokens applies only to -f mooncake".into())
+    Err("--chunk-tokens applies only to -f mooncake and -f bailian".into())
 }
 
 /// Refuse a request trace where an object-level trace is expected: its
@@ -588,6 +611,8 @@ enum InputFormatArg {
     MetaKv,
     /// Mooncake trace (JSON lines), to a KV-cache request trace
     Mooncake,
+    /// Qwen-Bailian usage trace (JSON lines), to a KV-cache request trace
+    Bailian,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -770,6 +795,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     return Ok(());
                 }
+                InputFormatArg::Bailian => {
+                    let opts = mooncake.bailian_options();
+                    let s = convert_bailian(&input, &output, &opts, 65_536)?;
+                    eprintln!(
+                        "  {} requests, {} full chunks of {} tokens ({} distinct), {} requests without a full chunk",
+                        s.requests, s.chunks, opts.chunk_tokens, s.distinct_chunks, s.requests_without_chunks
+                    );
+                    eprintln!(
+                        "  {} sessions, {} with more than one request, {} requests whose parent is not in the file",
+                        s.sessions, s.multi_request_sessions, s.parent_missing
+                    );
+                    eprintln!(
+                        "  input_length disagrees with hash_ids: {} beyond 16 x blocks, {} short of the last block",
+                        s.input_beyond_blocks, s.input_short_of_blocks
+                    );
+                    eprintln!(
+                        "Converted {} requests → {} (expand with `cachesim kv expand`)",
+                        s.requests,
+                        output.display()
+                    );
+                    return Ok(());
+                }
             };
             eprintln!("Converted {count} entries → {}", output.display());
         }
@@ -782,10 +829,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = geometry.geometry()?;
             eprintln!("Expanding request trace …");
             let reader = cachesim::kvtrace::RequestReader::open(&input)?;
-            let source_block_tokens = reader
-                .metadata()
-                .get("kvtrace.source.block_tokens")
-                .and_then(|v| v.parse::<u64>().ok());
+            let source_block_tokens = divisor_source_block(reader.metadata());
             let chunk_tokens = u64::from(reader.chunk_tokens());
             drop(reader);
             if let Some(w) = chunk_size_warning(&g, chunk_tokens, source_block_tokens)? {
@@ -946,6 +990,7 @@ mod tests {
         assert!(convert(&["-f", "cache-trace"]).is_ok());
         assert!(convert(&[]).is_ok());
         assert!(convert(&["-f", "mooncake", "--chunk-tokens", "128"]).is_ok());
+        assert!(convert(&["-f", "bailian", "--chunk-tokens", "128"]).is_ok());
         // Geometry options belong to `kv expand` now.
         for flags in [
             &["--tp", "8"][..],
@@ -1080,6 +1125,30 @@ mod tests {
     }
 
     #[test]
+    fn only_divisor_blocks_reach_the_warning() {
+        let meta = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let block = ("kvtrace.source.block_tokens", "512");
+        assert_eq!(
+            divisor_source_block(&meta(&[("kvtrace.source.format", "mooncake"), block])),
+            Some(512)
+        );
+        assert_eq!(divisor_source_block(&meta(&[block])), Some(512));
+        assert_eq!(
+            divisor_source_block(&meta(&[
+                ("kvtrace.source.format", "bailian"),
+                ("kvtrace.source.block_tokens", "16")
+            ])),
+            None
+        );
+        assert_eq!(divisor_source_block(&meta(&[])), None);
+    }
+
+    #[test]
     fn mooncake_defaults() {
         let cli = Cli::try_parse_from([
             "cachesim", "convert", "-i", "in", "-o", "out", "-f", "mooncake",
@@ -1089,6 +1158,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(mooncake.options().chunk_tokens, 256);
+        assert_eq!(mooncake.bailian_options().chunk_tokens, 256);
     }
 
     #[test]

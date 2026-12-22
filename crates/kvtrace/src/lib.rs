@@ -13,6 +13,8 @@
 //!   the ids a lookup probes at a chunk ([`ObjectMapper`]).
 //! * [`mooncake`]: conversion of the public Mooncake trace into the request
 //!   format.
+//! * [`bailian`]: conversion of the public Qwen-Bailian usage traces into the
+//!   request format, with sessions rebuilt from `parent_chat_id`.
 //! * `hf` (feature `hf-fetch`, on by default): fetch a model's `config.json`
 //!   from Hugging Face. Without the feature the crate has no HTTP client.
 //!
@@ -20,6 +22,7 @@
 //! (linear-attention) geometry is an approximation pending a follow-up; the
 //! known differences are listed in the [`objects`] module docs.
 
+pub mod bailian;
 pub mod format;
 pub mod geometry;
 #[cfg(feature = "hf-fetch")]
@@ -27,6 +30,7 @@ pub mod hf;
 pub mod mooncake;
 pub mod objects;
 pub mod output;
+mod source;
 
 pub use format::{Request, RequestReader, RequestWriter};
 pub use geometry::{
