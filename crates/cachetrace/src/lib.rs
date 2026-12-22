@@ -22,6 +22,7 @@
 //! crate's direct dependencies on `ahash` and `zstd`, but both are still
 //! built through `arrow` and `parquet`.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -195,6 +196,9 @@ pub fn trace_schema() -> Schema {
 /// this schema) that the working set stays in cache.
 const READ_BATCH_SIZE: usize = 65_536;
 
+/// Key the Arrow writer stores the serialized schema under.
+const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
+
 /// Reads trace entries from a Parquet file, one record batch at a time.
 ///
 /// The file is never loaded whole: only the current batch is resident, so a
@@ -204,6 +208,7 @@ const READ_BATCH_SIZE: usize = 65_536;
 pub struct TraceReader {
     batches: ParquetRecordBatchReader,
     total_entries: usize,
+    metadata: BTreeMap<String, String>,
     current: Option<Columns>,
     row_idx: usize,
     /// Set once a batch fails to decode; the iterator is exhausted afterwards
@@ -274,14 +279,32 @@ impl TraceReader {
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
         let total_entries = usize::try_from(builder.metadata().file_metadata().num_rows())
             .map_err(|_| Error::InvalidFormat("negative row count in footer".into()))?;
+        let metadata = builder
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .into_iter()
+            .flatten()
+            .filter(|kv| kv.key != ARROW_SCHEMA_KEY)
+            .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
+            .collect();
         let batches = builder.with_batch_size(READ_BATCH_SIZE).build()?;
         Ok(Self {
             batches,
             total_entries,
+            metadata,
             current: None,
             row_idx: 0,
             failed: false,
         })
+    }
+
+    /// The file's key-value metadata, without the `ARROW:schema` entry that
+    /// the Parquet writer adds itself. Pass the pairs to
+    /// [`TraceWriter::append_key_value_metadata`] to carry them to another
+    /// file.
+    pub fn key_value_metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
     }
 
     /// Total number of entries in the file, from the Parquet footer.

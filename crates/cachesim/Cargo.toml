@@ -27,6 +27,7 @@ rand = { version = "0.10", default-features = false }
 rand_chacha = "0.10"
 rand_distr = "0.6"
 segcache = { version = "0.4.4", default-features = false }
+tempfile.workspace = true
 thiserror.workspace = true
 
 [features]
@@ -34,5 +35,3 @@ default = ["hf-fetch"]
 # `--model <repo id>`: fetch a model config.json from Hugging Face.
 hf-fetch = ["kvtrace/hf-fetch"]
 
-[dev-dependencies]
-tempfile.workspace = true

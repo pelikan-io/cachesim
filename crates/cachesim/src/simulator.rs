@@ -302,6 +302,19 @@ pub fn simulate_cuckoo(
 /// Unlike [`simulate_segcache`], this does not use segcache — it uses an
 /// [`OracleCache`] backed by the `next_access_vtime` field in the trace.
 /// Segcache-specific knobs (segment size, hash power, TTL) do not apply.
+///
+/// Returns [`Error::InvalidFormat`] naming `cachesim annotate` when no row has
+/// a non-negative `next_access_vtime` and the trace requested an object that
+/// was still in the cache: a read that hit, or a write to a cached object.
+/// Both mean the object has a later request, so the all `-1` column is
+/// missing data and the oracle result would be meaningless. A trace in which
+/// no object is requested twice has `-1` in every row legitimately and
+/// simulates normally.
+///
+/// The check does not detect an unannotated trace whose repeated objects were
+/// all evicted before their next request: it saw no reuse. Tracking every id
+/// seen would detect it at the cost of memory proportional to the number of
+/// distinct objects.
 pub fn simulate_oracle(
     trace_path: impl AsRef<Path>,
     capacity: usize,
@@ -310,10 +323,15 @@ pub fn simulate_oracle(
     let reader = TraceReader::open(trace_path)?;
     let mut cache = OracleCache::new(capacity, policy);
     let mut result = SimResult::default();
+    // Whether any row has a next access, and whether any request found its
+    // object already cached (which proves the object has a later request).
+    let mut annotated = false;
+    let mut reuse_seen = false;
 
     for entry in reader {
         let entry = entry?;
         result.total_requests += 1;
+        annotated |= entry.next_access_vtime >= 0;
 
         if entry.obj_size == 0 {
             result.skipped += 1;
@@ -326,11 +344,13 @@ pub fn simulate_oracle(
             cache.remove(entry.obj_id);
             result.deletes += 1;
         } else if op.is_write() {
+            reuse_seen |= cache.contains(entry.obj_id);
             cache.insert(entry.obj_id, entry.obj_size, entry.next_access_vtime);
             result.inserts += 1;
         } else {
             // Read: lookup (updating oracle data on hit), demand-fetch on miss.
             if cache.lookup(entry.obj_id, entry.next_access_vtime) {
+                reuse_seen = true;
                 result.hits += 1;
             } else {
                 result.misses += 1;
@@ -338,6 +358,14 @@ pub fn simulate_oracle(
                 result.inserts += 1;
             }
         }
+    }
+
+    if reuse_seen && !annotated {
+        return Err(Error::InvalidFormat(
+            "trace has no next_access_vtime values (every row is -1) but requests an object more \
+             than once; run `cachesim annotate` on it first"
+                .into(),
+        ));
     }
 
     Ok(result)
@@ -604,6 +632,57 @@ mod tests {
     // -----------------------------------------------------------------------
     // Oracle tests
     // -----------------------------------------------------------------------
+
+    /// One row per id with every next access at -1, as a CSV conversion leaves it.
+    fn unannotated_rows(ids: &[u64], op: Option<Op>) -> Vec<TraceEntry> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, &id)| TraceEntry {
+                timestamp: i as i64,
+                obj_id: id,
+                obj_size: 8,
+                next_access_vtime: -1,
+                op: op.map(|o| o as u8),
+                ttl: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oracle_refuses_unannotated_trace_with_read_hit() {
+        let (_dir, path) = write_synthetic_trace(&unannotated_rows(&[1, 1], None));
+        let err = simulate_oracle(&path, 100, OraclePolicy::Belady).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidFormat(m) if m.contains("cachesim annotate")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn oracle_refuses_unannotated_trace_of_repeated_writes() {
+        // SETs never hit, so the read-hit count stays 0.
+        let (_dir, path) = write_synthetic_trace(&unannotated_rows(&[1, 1], Some(Op::Set)));
+        let err = simulate_oracle(&path, 100, OraclePolicy::Belady).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidFormat(m) if m.contains("cachesim annotate")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn oracle_accepts_trace_without_reuse() {
+        let (_dir, path) = write_synthetic_trace(&unannotated_rows(&[1, 2, 3], None));
+        let r = simulate_oracle(&path, 100, OraclePolicy::Belady).unwrap();
+        assert_eq!((r.hits, r.misses), (0, 3));
+    }
+
+    #[test]
+    fn oracle_accepts_annotated_trace_with_reuse() {
+        let mut rows = unannotated_rows(&[1, 1], Some(Op::Set));
+        rows[0].next_access_vtime = 1;
+        let (_dir, path) = write_synthetic_trace(&rows);
+        assert!(simulate_oracle(&path, 100, OraclePolicy::Belady).is_ok());
+    }
 
     #[test]
     fn belady_optimal_eviction() {
