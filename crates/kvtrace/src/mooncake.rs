@@ -58,16 +58,15 @@
 //! SHA-256 is recorded. Output handling (refusals, symlinks, the temporary
 //! file) is described on [`plan_output`].
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::format::{Request, RequestWriter};
-use crate::output::{describe_file_type, plan_output};
-use crate::{hex, utc_now_iso8601, Error};
+use crate::output::plan_output;
+use crate::source::{open_jsonl, HashingReader};
+use crate::{utc_now_iso8601, Error};
 
 /// Tokens per Mooncake `hash_ids` block.
 pub const SOURCE_BLOCK_TOKENS: u64 = 512;
@@ -237,20 +236,6 @@ pub struct MooncakeSummary {
     pub input_short_of_blocks: u64,
 }
 
-/// Reader that feeds every byte it returns into a SHA-256.
-struct HashingReader<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-}
-
 /// Convert a Mooncake trace (JSON lines) into a request trace. See the
 /// [module documentation](self).
 pub fn convert_mooncake(
@@ -262,43 +247,14 @@ pub fn convert_mooncake(
     opts.validate()?;
     let input = input.as_ref();
     let output = output.as_ref();
-    // Checked by path first because opening a directory fails on Windows.
-    let not_regular = |meta: &std::fs::Metadata| {
-        Error::InvalidFormat(format!(
-            "mooncake: {} is {}, not a regular file",
-            input.display(),
-            describe_file_type(meta)
-        ))
-    };
-    if let Ok(meta) = std::fs::metadata(input) {
-        if meta.is_dir() {
-            return Err(not_regular(&meta));
-        }
-    }
-    let file = File::open(input)?;
-    let input_meta = file.metadata()?;
-    if !input_meta.is_file() {
-        return Err(not_regular(&input_meta));
-    }
-    if input.extension().is_some_and(|e| {
-        let e = e.to_string_lossy().to_ascii_lowercase();
-        e == "zst" || e == "zstd" || e == "gz"
-    }) {
-        return Err(Error::InvalidFormat(format!(
-            "mooncake: {} looks compressed; decompress it first",
-            input.display()
-        )));
-    }
+    let (file, input_meta) = open_jsonl(input, "mooncake")?;
     let out = plan_output(input, &input_meta, output)?;
     let created = utc_now_iso8601();
     let chunk_tokens = u32::try_from(opts.chunk_tokens).expect("validated: at most 512");
 
     let write = || -> Result<MooncakeSummary, Error> {
         let mut writer = RequestWriter::create(out.target(), chunk_tokens, batch_size)?;
-        let mut reader = BufReader::new(HashingReader {
-            inner: file,
-            hasher: Sha256::new(),
-        });
+        let mut reader = BufReader::new(HashingReader::new(file));
         let mut summary = MooncakeSummary::default();
         let mut line = String::new();
         let mut lineno = 0;
@@ -333,7 +289,7 @@ pub fn convert_mooncake(
             }
             writer.write(&req)?;
         }
-        let sha256 = hex(&reader.into_inner().hasher.finalize());
+        let sha256 = reader.into_inner().sha256_hex();
         let file_name = input
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -397,6 +353,7 @@ pub fn convert_mooncake(
 mod tests {
     use super::*;
     use crate::format::RequestReader;
+    use std::fs::File;
 
     fn fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -550,14 +507,20 @@ mod tests {
         let err = convert_mooncake(dir.path(), &out, &opts, 4)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("is a directory"), "{err}");
+        assert!(
+            err.starts_with("Invalid format: mooncake:") && err.contains("is a directory"),
+            "{err}"
+        );
         for name in ["trace.jsonl.zst", "trace.jsonl.ZST", "trace.jsonl.Gz"] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"").unwrap();
             let err = convert_mooncake(&path, &out, &opts, 4)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("decompress"), "{name}: {err}");
+            assert!(
+                err.starts_with("Invalid format: mooncake:") && err.contains("decompress"),
+                "{name}: {err}"
+            );
         }
         assert!(!out.exists());
     }
