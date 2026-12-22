@@ -42,6 +42,7 @@ crates/kvtrace/src/geometry.rs   ModelSizes (config.json → sizes), Geometry, S
 crates/kvtrace/src/objects.rs    ObjectMapper: request chunks → KvObject (obj_id, size, rank, kind, chunk_index); lookup_ids. obj_id = chunk<<16 | slot<<12 | rank: slot 0 = the chunk's object (combined layout: KV and KV+state writes share it, so one id can have two sizes), slot 1 = separate state object
 crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chunks only, chunk_id)
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename
+crates/kvtrace/src/tiers.rs      Local tiers of one instance (docs/design/local-tiers.md): LruTier (insert-if-absent, pin set), GpuTier, TierCapacities (bytes → chunks, hybrid refused), LocalTiers::serve (steps 2-8) → Served; std only, no I/O
 crates/kvtrace/src/hf.rs         Hugging Face config.json fetch + cache (feature `hf-fetch`, default on)
 crates/kvtrace/tests/fixtures/   Mooncake trace, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
 crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Error, `pub use cachetrace as trace`, `pub use kvtrace`
