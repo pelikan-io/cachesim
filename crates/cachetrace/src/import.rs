@@ -504,6 +504,7 @@ mod tests {
         assert_eq!(parsed.next_access_vtime, next_vtime);
         assert!(parsed.op.is_none());
         assert!(parsed.ttl.is_none());
+        assert_eq!((parsed.key_size, parsed.value_size), (None, None));
     }
 
     #[test]
@@ -522,6 +523,7 @@ mod tests {
         assert_eq!(parsed.obj_size, 512);
         assert_eq!(parsed.op, Some(1));
         assert_eq!(parsed.next_access_vtime, -1);
+        assert_eq!((parsed.key_size, parsed.value_size), (None, None));
     }
 
     #[test]
@@ -563,6 +565,8 @@ mod tests {
 
         assert_eq!(entry.timestamp, 1_583_990_400 * NANOS_PER_SEC);
         assert_eq!(entry.obj_size, 22 + 304);
+        assert_eq!(entry.key_size, Some(22));
+        assert_eq!(entry.value_size, Some(304));
         assert_eq!(entry.op, Some(Op::Get as u8));
         assert_eq!(entry.ttl, None); // ttl=0 → None
         assert_eq!(entry.next_access_vtime, -1);
@@ -580,6 +584,35 @@ mod tests {
         assert_eq!(entry.obj_size, 10 + 512);
         assert_eq!(entry.op, Some(Op::Set as u8));
         assert_eq!(entry.ttl, Some(3600));
+    }
+
+    /// The source records value_size 0 for a miss: 0 is a length only on an
+    /// op that stores a value.
+    #[test]
+    fn cache_trace_value_size_zero_is_null_unless_the_op_stores() {
+        let state = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        let sizes = |op: &str| {
+            let e = parse_cache_trace_line(&format!("1,k,7,0,c,{op},0"), &state).unwrap();
+            assert_eq!(e.obj_size, 7, "{op}");
+            (e.key_size, e.value_size)
+        };
+        for op in ["get", "gets", "delete", "incr", "decr", "other"] {
+            assert_eq!(sizes(op), (Some(7), None), "{op}");
+        }
+        for op in ["set", "add", "replace", "cas", "append", "prepend"] {
+            assert_eq!(sizes(op), (Some(7), Some(0)), "{op}");
+        }
+    }
+
+    #[test]
+    fn cache_trace_sum_past_u32_is_an_error() {
+        let state = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        let line = format!("1,k,{},1,c,set,0", u32::MAX);
+        let err = parse_cache_trace_line(&line, &state).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
+        let line = format!("1,k,1,{},c,set,0", u32::MAX - 1);
+        let e = parse_cache_trace_line(&line, &state).unwrap();
+        assert_eq!(e.obj_size, u32::MAX);
     }
 
     #[test]
@@ -630,6 +663,8 @@ mod tests {
         assert_eq!(entries[0].op, Some(Op::Get as u8));
         assert_eq!(entries[1].op, Some(Op::Set as u8));
         assert_eq!(entries[1].ttl, Some(7200));
+        assert_eq!(entries[1].key_size, Some(15));
+        assert_eq!(entries[1].value_size, Some(500));
         assert_eq!(entries[2].op, Some(Op::Delete as u8));
     }
 
@@ -768,6 +803,35 @@ mod tests {
     }
 
     #[test]
+    fn meta_kv_sum_past_u32_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("trace.csv");
+        let out = dir.path().join("t.parquet");
+        // The second row's size is filled from the first, and its key_size
+        // pushes the sum past u32.
+        let max = u32::MAX;
+        std::fs::write(
+            &csv_path,
+            format!(
+                "{META_KV_HEADER}\n1,000000000000000a,1,SET,1,{},0,0,1,1\n\
+                 2,000000000000000a,2,GET,1,0,0,0,1,1\n",
+                max - 1
+            ),
+        )
+        .unwrap();
+        let err = convert_meta_kv_to_parquet(&csv_path, &out, 16).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
+
+        std::fs::write(
+            &csv_path,
+            format!("{META_KV_HEADER}\n1,000000000000000a,{max},SET,1,1,0,0,1,1\n"),
+        )
+        .unwrap();
+        let err = convert_meta_kv_to_parquet(&csv_path, &out, 16).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
+    }
+
+    #[test]
     fn meta_kv_rejects_another_header() {
         let dir = tempfile::tempdir().unwrap();
         let csv_path = dir.path().join("trace.csv");
@@ -804,8 +868,16 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        // (seconds, obj_id, obj_size, op, ttl)
-        type Row = (i64, u64, u32, Option<u8>, Option<i32>);
+        // (seconds, obj_id, obj_size, key_size, value_size, op, ttl)
+        type Row = (
+            i64,
+            u64,
+            u32,
+            Option<u32>,
+            Option<u32>,
+            Option<u8>,
+            Option<i32>,
+        );
         let got: Vec<Row> = entries
             .iter()
             .map(|e| {
@@ -813,6 +885,8 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
                     e.timestamp / NANOS_PER_SEC,
                     e.obj_id,
                     e.obj_size,
+                    e.key_size,
+                    e.value_size,
                     e.op,
                     e.ttl,
                 )
@@ -823,6 +897,7 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
             Some(Op::Set as u8),
             Some(Op::Delete as u8),
         );
+        let k8 = Some(8);
         let c = {
             let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
             h.write(b"c");
@@ -831,16 +906,20 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
         assert_eq!(
             got,
             vec![
-                (10, 0xa, 108, get, None),
-                (10, 0xa, 108, get, None),
-                (11, 0xa, 108, set, Some(3600)),
-                (12, 0xa, 108, get, None),
-                (13, 0xa, 208, set, None),
-                (13, 0xb, 8, del, None),
-                (14, 0xa, 208, get, None),
-                (14, 0xa, 208, get, None),
-                (14, 0xa, 208, get, None),
-                (14, c, 6, get, None),
+                // Filled from the first row after it with a size.
+                (10, 0xa, 108, k8, Some(100), get, None),
+                (10, 0xa, 108, k8, Some(100), get, None),
+                // Recorded.
+                (11, 0xa, 108, k8, Some(100), set, Some(3600)),
+                // Filled from the most recent row.
+                (12, 0xa, 108, k8, Some(100), get, None),
+                (13, 0xa, 208, k8, Some(200), set, None),
+                // Never known.
+                (13, 0xb, 8, k8, None, del, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, c, 6, Some(1), Some(5), get, None),
             ]
         );
         assert!(entries.iter().all(|e| e.next_access_vtime == -1));

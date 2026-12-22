@@ -381,8 +381,6 @@ mod tests {
     use super::*;
     use crate::trace::{TraceEntry, TraceWriter};
 
-    /// Helper: write a small synthetic trace to a temp Parquet file and return
-    /// the path.
     /// A row with no ttl and no key or value size.
     fn row(
         timestamp: i64,
@@ -397,6 +395,8 @@ mod tests {
         e
     }
 
+    /// Helper: write a small synthetic trace to a temp Parquet file and return
+    /// the path.
     fn write_synthetic_trace(entries: &[TraceEntry]) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.parquet");
@@ -482,6 +482,121 @@ mod tests {
         assert_eq!(result.inserts, 1); // SET inserts
         assert_eq!(result.hits, 1); // GET hits
         assert_eq!(result.misses, 0);
+    }
+
+    /// The engines charge `obj_size` and ignore `key_size` and
+    /// `value_size`: a trace gives the same results with the two columns as
+    /// without them.
+    #[test]
+    fn size_columns_do_not_change_results() {
+        use arrow::array::{
+            ArrayRef, Int32Array, Int64Array, TimestampNanosecondArray, UInt32Array, UInt64Array,
+            UInt8Array,
+        };
+        use arrow::datatypes::Schema;
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        // 3000 requests over 200 ids with sizes from 40 to 1039 bytes, mixed
+        // ops, next accesses filled in.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rows: Vec<TraceEntry> = (0..3000)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let id = x % 200;
+                let size = 40 + (id as u32 * 37) % 1000;
+                let op = [Op::Get, Op::Get, Op::Set, Op::Delete][(x >> 20) as usize % 4];
+                let mut e = row(i, id, size, -1, Some(op as u8));
+                e.key_size = Some(8 + (id as u32 % 30));
+                e.value_size = (op != Op::Get).then(|| size - e.key_size.unwrap());
+                e
+            })
+            .collect();
+        for i in 0..rows.len() {
+            rows[i].next_access_vtime = (i + 1..rows.len())
+                .find(|&j| rows[j].obj_id == rows[i].obj_id)
+                .map_or(-1, |j| j as i64);
+        }
+        let (dir, with) = write_synthetic_trace(&rows);
+
+        // The same rows in the six columns of a file made before the size
+        // columns existed.
+        let without = dir.path().join("without.parquet");
+        let schema = Arc::new(Schema::new(
+            crate::trace::trace_schema().fields()[..6].to_vec(),
+        ));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(
+                TimestampNanosecondArray::from(
+                    rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+                )
+                .with_timezone("UTC"),
+            ),
+            Arc::new(UInt64Array::from(
+                rows.iter().map(|r| r.obj_id).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt32Array::from(
+                rows.iter().map(|r| r.obj_size).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.next_access_vtime).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt8Array::from(
+                rows.iter().map(|r| r.op).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|r| r.ttl).collect::<Vec<_>>(),
+            )),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&without).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let read_back: Vec<TraceEntry> = crate::trace::TraceReader::open(&without)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(read_back.iter().all(|r| r.value_size.is_none()));
+
+        let key = |r: SimResult| {
+            (
+                r.total_requests,
+                r.hits,
+                r.misses,
+                r.inserts,
+                r.insert_failures,
+                r.deletes,
+                r.skipped,
+            )
+        };
+        let seg = SimConfig {
+            cache_size: 4 * 1024 * 1024,
+            segment_size: 1024 * 1024,
+            ..Default::default()
+        };
+        let a = key(simulate_segcache(&with, &seg).unwrap());
+        assert!(a.1 > 0 && a.2 > 0, "segcache: {a:?}");
+        assert_eq!(a, key(simulate_segcache(&without, &seg).unwrap()));
+        let cuckoo = CuckooConfig {
+            nitem: 1024,
+            item_size: 2048,
+            ..Default::default()
+        };
+        let a = key(simulate_cuckoo(&with, &cuckoo).unwrap());
+        assert!(a.1 > 0 && a.2 > 0, "cuckoo: {a:?}");
+        assert_eq!(a, key(simulate_cuckoo(&without, &cuckoo).unwrap()));
+        for policy in [OraclePolicy::Belady, OraclePolicy::BeladySize] {
+            let a = key(simulate_oracle(&with, 20_000, policy).unwrap());
+            assert!(a.1 > 0 && a.2 > 0, "oracle: {a:?}");
+            assert_eq!(a, key(simulate_oracle(&without, 20_000, policy).unwrap()));
+        }
     }
 
     // -----------------------------------------------------------------------

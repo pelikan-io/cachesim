@@ -402,6 +402,15 @@ mod tests {
         assert!(rows.iter().all(|r| r.op.is_none()));
     }
 
+    #[test]
+    fn key_and_value_sizes_are_null() {
+        let rows = rows(&spec(seq(0, 4, 1, 1), Some(Op::Set), &[64, 128]));
+        assert_eq!(rows.len(), 4);
+        assert!(rows
+            .iter()
+            .all(|r| r.key_size.is_none() && r.value_size.is_none()));
+    }
+
     fn zipf(seed: u64) -> GenSpec {
         spec(
             Pattern::Zipf {

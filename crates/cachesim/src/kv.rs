@@ -307,6 +307,12 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        // An object is bytes with no key: key_size is unknown and
+        // value_size is the object's size.
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.key_size, None, "row {i}");
+            assert_eq!(row.value_size, Some(row.obj_size), "row {i}");
+        }
         let reader = SerializedFileReader::new(std::fs::File::open(&out).unwrap()).unwrap();
         let meta = reader
             .metadata()
