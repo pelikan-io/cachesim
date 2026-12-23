@@ -31,3 +31,127 @@ fn convert_meta_kv_uses_the_meta_importer() {
         .collect();
     assert_eq!(ids, [0xa; 3]);
 }
+
+fn run(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cachesim"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Qwen3-Next-80B at TP 1 needs 544-token chunks (a multiple of its
+/// 544-token block); a Mooncake trace converted at 544 expands without a
+/// chunk-length warning, and one converted at 256 is told to use 544.
+#[test]
+fn kv_expand_warning_follows_the_mooncake_chunk_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let trace = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mooncake/trace.jsonl"
+    );
+    let cfg = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/models/qwen3-next-80b-a3b.json"
+    );
+    for (chunk, warned) in [("544", false), ("256", true)] {
+        let req = format!("req{chunk}.parquet");
+        let (ok, err) = run(
+            d,
+            &[
+                "convert",
+                "-f",
+                "mooncake",
+                "-i",
+                trace,
+                "-o",
+                &req,
+                "--chunk-tokens",
+                chunk,
+            ],
+        );
+        assert!(ok, "{err}");
+        let (ok, err) = run(
+            d,
+            &[
+                "kv",
+                "expand",
+                "-i",
+                &req,
+                "-o",
+                &format!("obj{chunk}.parquet"),
+                "--model-config",
+                cfg,
+                "--tp",
+                "1",
+            ],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(err.contains("warning: chunk_tokens"), warned, "{err}");
+        if warned {
+            assert!(
+                err.contains("is not a multiple of 544")
+                    && err.contains("convert -f mooncake --chunk-tokens 544"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn convert_mooncake_refuses_an_odd_chunk_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mooncake/trace.jsonl"
+    );
+    let (ok, err) = run(
+        dir.path(),
+        &[
+            "convert",
+            "-f",
+            "mooncake",
+            "-i",
+            trace,
+            "-o",
+            "o.parquet",
+            "--chunk-tokens",
+            "545",
+        ],
+    );
+    assert!(!ok && err.contains("even"), "{err}");
+}
+
+/// `kv tiers` refuses hybrid models, so a filtered file is refused for one.
+/// The error is about the geometry, with no chunk length advice before it.
+#[test]
+fn kv_expand_of_a_filtered_trace_gives_no_chunk_length_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let trace = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mooncake/trace.jsonl"
+    );
+    let cfg = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/models/qwen3-next-80b-a3b.json"
+    );
+    let convert = ["convert", "-f", "mooncake", "-i", trace, "-o", "r.parquet"];
+    let (ok, err) = run(d, &convert);
+    assert!(ok, "{err}");
+    let tiers = "kv tiers -i r.parquet -o f.parquet --kv-bytes-per-token 24576 \
+                 --gpu-capacity-tokens 0";
+    let (ok, err) = run(d, &tiers.split(' ').collect::<Vec<_>>());
+    assert!(ok, "{err}");
+    let expand = ["kv", "expand", "-i", "f.parquet", "-o", "o.parquet"];
+    let (ok, err) = run(d, &[&expand[..], &["--model-config", cfg]].concat());
+    assert!(!ok, "{err}");
+    assert!(err.contains("was filtered for"), "{err}");
+    assert!(!err.contains("warning: chunk_tokens"), "{err}");
+    assert!(!d.join("o.parquet").exists());
+}
