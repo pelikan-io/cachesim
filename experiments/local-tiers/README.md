@@ -382,13 +382,13 @@ a chunk that is some request's `c[0]` (or `c[1]`, not counting chunks that are
 also a `c[0]`) left the CPU tier; on conversation these are chunks 0 and 1,
 which every request starts with.
 
-With requests of at most 142 chunks, no conversation request writes more
-than 140 chunks, the shared prefix stays, and conversation gives 22,691 with
-and without the GPU. With 143-chunk requests the largest write is 141:
-`c[0]` stays but `c[1]` is evicted once, which halves the GPU-on figure.
-With 144-chunk requests the largest write is 142, the tier's size, `c[0]` is
-evicted once, and the figure halves again. Toolagent's GPU-on figure is low already
-at 100 chunks, where the largest write is 98: requests with its other
+With requests of at most 142 chunks, no conversation request writes more than
+140 chunks, the shared prefix stays, and conversation gives 22,691 with and
+without the GPU. With 143-chunk requests the largest write is 141: `c[0]`
+stays but `c[1]` is evicted once, which halves the GPU-on figure. With
+144-chunk requests the largest write is 142, the tier's size, `c[0]` is
+evicted once, and the figure halves again. Toolagent's GPU-on figure is low
+already at 100 chunks, where the largest write is 98: requests with its other
 prefixes write between two lookups of a given prefix, so the prefixes evict
 each other.
 
@@ -745,14 +745,15 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary`. With the traces already downloaded, the build and all
-stages took 13.5 minutes on a shared machine at load averages of 100 to
-160. A subset of stages runs with `run.sh DATA STAGE...`, given what each
-reads: every stage after `examples` needs `prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs of `gpu` and
-`instances`; `perinst` reads those of `instances`; and `summary` reads the
-tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The data directory
-is refused if it resolves to the repository or a path inside it, compared by
-inode as well as by name, so a path that differs only in letter case is
-refused too. Every `cachesim` command line is appended to `DATA/commands.log`.
-The tables are rewritten in `experiments/local-tiers/results/`; `git diff
-experiments/local-tiers/results` is empty when the numbers reproduce.
+sizes summary`. With the traces already downloaded, the build and all stages
+took 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
+of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage
+after `examples` needs `prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs
+of `gpu` and `instances`; `perinst` reads those of `instances`; and `summary`
+reads the tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The data
+directory is refused if it resolves to the repository or a path inside it,
+compared by inode as well as by name, so a path that differs only in letter
+case is refused too. Every `cachesim` command line is appended to
+`DATA/commands.log`. The tables are rewritten in
+`experiments/local-tiers/results/`; `git diff experiments/local-tiers/results`
+is empty when the numbers reproduce.
