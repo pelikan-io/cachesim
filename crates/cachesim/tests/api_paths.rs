@@ -14,14 +14,10 @@ fn write_and_simulate(dir: &std::path::Path) -> Result<SimResult, Error> {
     let path = dir.join("t.parquet");
     let mut w = TraceWriter::create(&path, 16)?;
     for i in 0..4u64 {
-        w.write(&TraceEntry {
-            timestamp: i as i64,
-            obj_id: i % 2,
-            obj_size: 10,
-            next_access_vtime: if i < 2 { i as i64 + 2 } else { -1 },
-            op: Some(Op::Get as u8),
-            ttl: None,
-        })?;
+        let mut e = TraceEntry::new(i as i64, i % 2, 10);
+        e.next_access_vtime = if i < 2 { i as i64 + 2 } else { -1 };
+        e.op = Some(Op::Get as u8);
+        w.write(&e)?;
     }
     w.finish()?;
     let rows: Vec<TraceEntry> = TraceReader::open(&path)?.collect::<Result<_, _>>()?;
@@ -34,7 +30,7 @@ fn trace_items_keep_their_cachesim_paths() {
     let dir = tempfile::tempdir().unwrap();
     let r = write_and_simulate(dir.path()).unwrap();
     assert_eq!((r.hits, r.misses), (2, 2));
-    assert_eq!(trace_schema().fields().len(), 6);
+    assert_eq!(trace_schema().fields().len(), 8);
     assert_eq!(BinFormat::OracleGeneral.record_size(), 24);
 
     // Importer errors convert to the cachesim variant of the same name.
@@ -64,15 +60,10 @@ fn writer_reader_and_op_items_keep_their_paths() {
     let mut w = TraceWriter::create(&path, 2).unwrap();
     w.append_key_value_metadata("api.key", "api-value");
     for i in 0..3u64 {
-        w.write(&TraceEntry {
-            timestamp: i as i64,
-            obj_id: i,
-            obj_size: 1,
-            next_access_vtime: -1,
-            op: Some(Op::Set as u8),
-            ttl: Some(5),
-        })
-        .unwrap();
+        let mut e = TraceEntry::new(i as i64, i, 1);
+        e.op = Some(Op::Set as u8);
+        e.ttl = Some(5);
+        w.write(&e).unwrap();
     }
     w.finish_synced().unwrap();
     let r = TraceReader::open(&path).unwrap();

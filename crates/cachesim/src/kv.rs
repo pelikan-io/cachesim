@@ -50,6 +50,8 @@ pub struct ExpandSummary {
 /// snapshot, so its rows can carry two sizes (an artefact of the simplified
 /// hybrid sizing; LMCache uses one size). The count of such ids is
 /// [`ExpandSummary::multi_size_objects`] and `kvtrace.multi_size_objects`.
+/// The object has no key, so `key_size` is null and `value_size` equals
+/// `obj_size`.
 /// Whether a later write replaces a stored object depends on the store's
 /// write rule (SET or insert-if-absent; see the `kvtrace::objects` docs). A
 /// replay with the object-level engines fills on a miss and keeps the
@@ -133,15 +135,15 @@ pub fn expand_to_parquet(
             let req = req?;
             for o in mapper.objects(&req.chunks)? {
                 let next = *next_access.get(row).ok_or_else(changed)?;
-                writer.write(&TraceEntry {
-                    timestamp: req.timestamp,
-                    obj_id: o.obj_id,
-                    // Checked against max_object_size() above.
-                    obj_size: o.size as u32,
-                    next_access_vtime: next as i64,
-                    op: Some(Op::Get as u8),
-                    ttl: None,
-                })?;
+                // Checked against max_object_size() above.
+                let size = o.size as u32;
+                let mut entry = TraceEntry::new(req.timestamp, o.obj_id, size);
+                entry.next_access_vtime = next as i64;
+                entry.op = Some(Op::Get as u8);
+                // The object is bytes with no key: the store's key is
+                // the consumer's to make.
+                entry.value_size = Some(size);
+                writer.write(&entry)?;
                 row += 1;
             }
         }
@@ -307,6 +309,12 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        // An object is bytes with no key: key_size is unknown and
+        // value_size is the object's size.
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.key_size, None, "row {i}");
+            assert_eq!(row.value_size, Some(row.obj_size), "row {i}");
+        }
         let reader = SerializedFileReader::new(std::fs::File::open(&out).unwrap()).unwrap();
         let meta = reader
             .metadata()

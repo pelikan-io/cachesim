@@ -243,6 +243,8 @@ impl GenSpec {
 /// complete. An existing regular file is refused unless `overwrite`. The
 /// output is opened before any rows are generated, so a bad path fails at
 /// once; a process killed while generating leaves the temporary file.
+///
+/// `key_size` and `value_size` are null.
 pub fn generate(
     spec: &GenSpec,
     output: impl AsRef<Path>,
@@ -286,15 +288,12 @@ pub fn generate(
                 u64::MAX => -1,
                 v => v as i64,
             });
-            writer.write(&TraceEntry {
-                // check() bounds (rows - 1) x interval_ns by i64::MAX.
-                timestamp: (i as u64 * spec.interval_ns) as i64,
-                obj_id: id,
-                obj_size: spec.size(id),
-                next_access_vtime: next,
-                op: spec.op.map(|op| op as u8),
-                ttl: None,
-            })?;
+            // check() bounds (rows - 1) x interval_ns by i64::MAX.
+            let mut entry =
+                TraceEntry::new((i as u64 * spec.interval_ns) as i64, id, spec.size(id));
+            entry.next_access_vtime = next;
+            entry.op = spec.op.map(|op| op as u8);
+            writer.write(&entry)?;
             rows += 1;
         }
         if out.temp.is_some() {
@@ -403,6 +402,15 @@ mod tests {
     fn no_op_writes_a_null_op_column() {
         let rows = rows(&spec(seq(0, 2, 1, 1), None, &[1]));
         assert!(rows.iter().all(|r| r.op.is_none()));
+    }
+
+    #[test]
+    fn key_and_value_sizes_are_null() {
+        let rows = rows(&spec(seq(0, 4, 1, 1), Some(Op::Set), &[64, 128]));
+        assert_eq!(rows.len(), 4);
+        assert!(rows
+            .iter()
+            .all(|r| r.key_size.is_none() && r.value_size.is_none()));
     }
 
     fn zipf(seed: u64) -> GenSpec {
