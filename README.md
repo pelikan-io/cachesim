@@ -322,12 +322,11 @@ block holding its last token. The trace shows sharing only in 512-token
 steps, so a chunk whose last token lies in a block that two requests do not
 share misses even when the tokens up to the chunk's end agree, and reuse is
 undercounted. No figure is given for these lengths. The converter also
-checks, while reading, that each chunk id has one predecessor and one
-position in the request, which is what makes an id name a whole prefix; it
-holds on the three public traces. It fails naming the line when an id
-appears with a different predecessor or position, and keeps one entry per
-distinct id in memory to do so. At a length that divides 512 nothing is
-checked.
+checks, while reading, that each block id has one predecessor and one
+position in `hash_ids`, so a block id determines the blocks before it; it
+holds on the three public traces. It keeps one entry per distinct block id
+and fails naming the line when an id appears with a different predecessor
+or position. At a length that divides 512 nothing is checked.
 
 The input must be an uncompressed regular file: directories, pipes and
 `.zst`/`.zstd`/`.gz` files (any letter case) are rejected; decompress first.
@@ -592,8 +591,9 @@ The hybrid sizing is a simplified model, not LMCache v0.5.5's layout:
   of the block size and names the smallest valid chunk; when the request
   trace came from Mooncake, the warning gives the `convert -f mooncake
   --chunk-tokens` value to use (544 for Qwen3-Next-80B at TP 1; the
-  converter accepts any even chunk length). It still sizes objects for the trace's chunk length, and an
-  invalid TP is reported as an error before any warning. At a valid chunk of k blocks, each
+  converter accepts any even chunk length). It still sizes objects for the
+  trace's chunk length, and an invalid TP is reported as an error before
+  any warning. At a valid chunk of k blocks, each
   recurrent object holds k pages per linear layer, each padded to the
   attention page size (`platforms/interface.py:1006-1009`); this model has
   one unpadded snapshot per object.

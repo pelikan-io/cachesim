@@ -33,13 +33,15 @@
 //! is refused; `C = 0` is refused too.
 //!
 //! The id names the whole prefix only if a block id determines the blocks
-//! before it. The public traces satisfy that: each id has one predecessor
-//! (the previous chunk's id in the request, none for the first chunk) and
-//! one position `j`. When `C` does not divide 512 the converter checks this
-//! while reading, keeping one entry per distinct id, and fails with the line
-//! number when an id appears with a different predecessor or position. When
-//! `C` divides 512 an id names its block and sub-chunk, and nothing is
-//! checked.
+//! before it. The public traces satisfy that: each block id has one
+//! predecessor (the previous entry of `hash_ids`, none for the first) and one
+//! position in `hash_ids`. When `C` does not divide 512 the converter checks
+//! this while reading, on every entry of every `hash_ids` (also blocks in
+//! which no chunk ends, and blocks after the last full chunk), keeping one
+//! entry per distinct block id. It fails with the line number and the words
+//! "block hash id" when an id appears with a different predecessor or
+//! position. When `C` divides 512 an id names its block and sub-chunk, and
+//! nothing is checked.
 //!
 //! Only full chunks are kept, matching LMCache's default
 //! `save_unfull_chunk = False`. Every block but the last holds 512 tokens.
@@ -112,8 +114,10 @@ pub const SOURCE_BLOCK_TOKENS: u64 = 512;
 const HASH_ID_BITS: u32 = 40;
 const SUB_CHUNK_BITS: u32 = 8;
 
-/// Chunk id of sub-chunk `sub` of the block with hash id `hash_id`:
-/// `hash_id << 8 | sub`. Errors if `hash_id` does not fit 40 bits or `sub` 8
+/// Chunk id `hash_id << 8 | sub`, where `hash_id` is the block holding the
+/// chunk's last token and `sub` is the offset of that token in the block
+/// divided by `gcd(chunk_tokens, 512)`; when `chunk_tokens` divides 512 it is
+/// the sub-chunk index. Errors if `hash_id` does not fit 40 bits or `sub` 8
 /// bits, so the id fits the 48 bits an object id has for it.
 pub fn chunk_id(hash_id: u64, sub: u64) -> Result<u64, Error> {
     if hash_id >= 1 << HASH_ID_BITS || sub >= 1 << SUB_CHUNK_BITS {
@@ -124,7 +128,7 @@ pub fn chunk_id(hash_id: u64, sub: u64) -> Result<u64, Error> {
     Ok(hash_id << SUB_CHUNK_BITS | sub)
 }
 
-/// Inverse of [`chunk_id`]: `(hash_id, sub)`.
+/// Inverse of [`chunk_id`]: `(hash_id, sub)`, with `sub` as defined there.
 pub fn chunk_id_fields(chunk: u64) -> (u64, u64) {
     (chunk >> SUB_CHUNK_BITS, chunk & ((1 << SUB_CHUNK_BITS) - 1))
 }
@@ -159,6 +163,11 @@ impl MooncakeOptions {
             return Err(Error::InvalidFormat(
                 "mooncake: chunk tokens must be at least 1".into(),
             ));
+        }
+        if c > u64::from(u32::MAX) {
+            return Err(Error::InvalidFormat(format!(
+                "mooncake: chunk tokens ({c}) exceed the chunk_tokens field's u32 range"
+            )));
         }
         let step = gcd(c, SOURCE_BLOCK_TOKENS);
         if SOURCE_BLOCK_TOKENS / step > 1 << SUB_CHUNK_BITS {
@@ -198,13 +207,13 @@ enum Agreement {
     Short,
 }
 
-/// One parsed line: the request (with `req_id` unset) and how its length
-/// agrees with its blocks.
+/// One parsed line: the request (with `req_id` unset), how its length agrees
+/// with its blocks, and its block hash ids.
 fn parse_request(
     line: &str,
     lineno: usize,
     chunk_tokens: u64,
-) -> Result<(Request, Agreement), Error> {
+) -> Result<(Request, Agreement, Vec<u64>), Error> {
     let err = |msg: String| Error::InvalidFormat(format!("mooncake line {lineno}: {msg}"));
     let r: MooncakeRecord = serde_json::from_str(line).map_err(|e| err(e.to_string()))?;
     if r.input_length < 0 {
@@ -261,6 +270,7 @@ fn parse_request(
     Ok((
         Request::new(timestamp, 0, input_tokens, output_tokens, chunks),
         agreement,
+        r.hash_ids,
     ))
 }
 
@@ -287,15 +297,15 @@ pub struct MooncakeSummary {
 /// Predecessor recorded for a request's first chunk.
 const NO_PREDECESSOR: u64 = u64::MAX;
 
-/// Record each chunk id's predecessor and position in `seen`, and fail naming
-/// `lineno` when an id was recorded with different ones.
+/// Record each block hash id's predecessor and position in `seen`, and fail
+/// naming `lineno` when an id was recorded with different ones.
 fn check_prefix_ids(
-    chunks: &[u64],
+    hash_ids: &[u64],
     seen: &mut HashMap<u64, (u64, u64)>,
     lineno: usize,
 ) -> Result<(), Error> {
     let mut prev = NO_PREDECESSOR;
-    for (j, &id) in chunks.iter().enumerate() {
+    for (j, &id) in hash_ids.iter().enumerate() {
         let here = (prev, j as u64);
         let first = *seen.entry(id).or_insert(here);
         if first != here {
@@ -307,8 +317,8 @@ fn check_prefix_ids(
                 }
             };
             return Err(Error::InvalidFormat(format!(
-                "mooncake line {lineno}: chunk id {id} has {} here and {} earlier, so it does \
-                 not name one prefix; this chunk length cannot be used on this trace",
+                "mooncake line {lineno}: block hash id {id} has {} here and {} earlier, so it does \
+                 not determine the blocks before it; this chunk length cannot be used on this trace",
                 describe(here),
                 describe(first)
             )));
@@ -332,7 +342,7 @@ pub fn convert_mooncake(
     let (file, input_meta) = open_jsonl(input, "mooncake")?;
     let out = plan_output(input, &input_meta, output)?;
     let created = utc_now_iso8601();
-    let chunk_tokens = u32::try_from(opts.chunk_tokens).expect("validated: at most 512");
+    let chunk_tokens = u32::try_from(opts.chunk_tokens).expect("validated: fits u32");
 
     let write = || -> Result<MooncakeSummary, Error> {
         let mut writer = RequestWriter::create(out.target(), chunk_tokens, batch_size)?;
@@ -341,7 +351,7 @@ pub fn convert_mooncake(
         let mut line = String::new();
         let mut lineno = 0;
         let mut prev_timestamp = None;
-        // Per chunk id: (predecessor id or NO_PREDECESSOR, position). Used only
+        // Per block hash id: (predecessor id or NO_PREDECESSOR, position). Used only
         // when the chunk length does not divide the source block.
         let check_prefixes = !SOURCE_BLOCK_TOKENS.is_multiple_of(opts.chunk_tokens);
         let mut seen: HashMap<u64, (u64, u64)> = HashMap::new();
@@ -354,7 +364,7 @@ pub fn convert_mooncake(
             if line.trim().is_empty() {
                 continue;
             }
-            let (mut req, agreement) = parse_request(&line, lineno, opts.chunk_tokens)?;
+            let (mut req, agreement, hash_ids) = parse_request(&line, lineno, opts.chunk_tokens)?;
             // The writer refuses this too; checking here names the line.
             if let Some(prev) = prev_timestamp.filter(|&p| req.timestamp < p) {
                 return Err(Error::InvalidFormat(format!(
@@ -364,7 +374,7 @@ pub fn convert_mooncake(
                 )));
             }
             if check_prefixes {
-                check_prefix_ids(&req.chunks, &mut seen, lineno)?;
+                check_prefix_ids(&hash_ids, &mut seen, lineno)?;
             }
             prev_timestamp = Some(req.timestamp);
             req.req_id = summary.requests;
@@ -471,7 +481,7 @@ mod tests {
 
     /// `(hash_id, sub)` of each chunk and the agreement case.
     fn chunks(input_length: i64, ids: &[u64], chunk_tokens: u64) -> (Vec<(u64, u64)>, Agreement) {
-        let (r, a) = parse_request(&line(input_length, ids), 1, chunk_tokens).unwrap();
+        let (r, a, _) = parse_request(&line(input_length, ids), 1, chunk_tokens).unwrap();
         (r.chunks.iter().map(|&c| chunk_id_fields(c)).collect(), a)
     }
 
@@ -561,7 +571,7 @@ mod tests {
             r#"{"timestamp": 9223372036854775807, "input_length": 1, "output_length": 0, "hash_ids": []}"#,
         );
         assert!(e.contains("timestamp"), "{e}");
-        let (r, _) = parse_request(
+        let (r, _, _) = parse_request(
             r#"{"timestamp": 7, "input_length": 4294967295, "output_length": 9, "hash_ids": [1]}"#,
             1,
             256,
@@ -596,7 +606,7 @@ mod tests {
                 for input in [
                     0, 1, 255, 256, 300, 511, 512, 513, 700, 1024, 1100, 2000, 2560,
                 ] {
-                    let (r, _) = parse_request(&line(input, &ids), 1, c).unwrap();
+                    let (r, _, _) = parse_request(&line(input, &ids), 1, c).unwrap();
                     assert_eq!(
                         r.chunks,
                         legacy_chunks(input, &ids, c),
@@ -673,12 +683,42 @@ mod tests {
         // first and (7, 0) in the second.
         let lines: [(i64, &[u64]); 2] = [(1536, &[1, 2, 3]), (1536, &[1, 7, 3])];
         let e = convert_lines(544, &lines).unwrap_err().to_string();
-        assert!(e.contains("line 2") && e.contains("predecessor"), "{e}");
+        assert!(
+            e.contains("line 2") && e.contains("block hash id") && e.contains("predecessor"),
+            "{e}"
+        );
         // At 256 an id names its block and sub-chunk, so the same lines pass.
         assert!(convert_lines(256, &lines).is_ok());
         // The same blocks with the same predecessors pass at 544.
         let same: [(i64, &[u64]); 2] = [(1536, &[1, 2, 3]), (1600, &[1, 2, 3, 9])];
         assert!(convert_lines(544, &same).is_ok());
+    }
+
+    #[test]
+    fn differing_block_without_a_chunk_end_is_refused() {
+        // At 544, [1,2] and [7,2] both give chunk (2, 0) with input 1024:
+        // block 0 holds no chunk end. Refused at line 2, accepted at 256.
+        let lines: [(i64, &[u64]); 2] = [(1024, &[1, 2]), (1024, &[7, 2])];
+        let e = convert_lines(544, &lines).unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("block hash id 2"), "{e}");
+        assert!(convert_lines(256, &lines).is_ok());
+        // At 1024 every other block is skipped.
+        let mid: [(i64, &[u64]); 2] = [(2048, &[1, 2, 3, 4]), (2048, &[1, 2, 9, 4])];
+        let e = convert_lines(1024, &mid).unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("block hash id 4"), "{e}");
+        assert!(convert_lines(256, &mid).is_ok());
+        // A block after the last full chunk is checked too: no chunk ends in it.
+        let tail: [(i64, &[u64]); 2] = [(1100, &[1, 2, 3]), (1100, &[8, 2, 3])];
+        assert!(convert_lines(544, &tail).is_err());
+    }
+
+    #[test]
+    fn repeated_block_id_in_one_request_is_refused() {
+        // [1,1,1,1]: id 1 has no predecessor at position 0 and itself at 1.
+        let lines: [(i64, &[u64]); 1] = [(2048, &[1, 1, 1, 1])];
+        let e = convert_lines(544, &lines).unwrap_err().to_string();
+        assert!(e.contains("line 1") && e.contains("block hash id 1"), "{e}");
+        assert!(convert_lines(256, &lines).is_ok());
     }
 
     #[test]
@@ -703,6 +743,8 @@ mod tests {
             (2, true),
             (256, true),
             (512, true),
+            (u64::from(u32::MAX) - 1, true),
+            (1 << 32, false),
         ] {
             let opts = MooncakeOptions { chunk_tokens: c };
             assert_eq!(opts.validate().is_ok(), ok, "chunk_tokens {c}");
