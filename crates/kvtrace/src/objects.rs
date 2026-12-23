@@ -34,8 +34,8 @@
 //! per-token KV. A snapshot is that state at one token position, which a
 //! later request needs to resume computing there; vLLM keeps one at the
 //! end of a scheduler step that ends on a block boundary. vLLM's null block
-//! is block 0 of its pool, which holds no request's data; a block table
-//! entry with no block points at it. The sizes and counts here are LMCache
+//! is block 0 of its pool, a placeholder that belongs to no request; a block
+//! table entry with no block points at it. The sizes and counts here are LMCache
 //! v0.5.5's multiprocess server with vLLM v0.31.0 (db9527a), worked out
 //! from their source; nobody has run LMCache to check them.
 //!
@@ -64,8 +64,10 @@
 //! Not modelled:
 //!
 //! * Other requests in a scheduler step. They share
-//!   `max_num_batched_tokens`, so a request's steps are shorter than alone
-//!   and its snapshots fall elsewhere; that depends on the whole batch.
+//!   `max_num_batched_tokens`, so a request's steps can be shorter than
+//!   alone and its snapshots fall elsewhere; that depends on the whole
+//!   batch. With the default budget a step is one block or none, so sharing
+//!   does not move the snapshots.
 //! * A hit in the remote store, unless the consumer passes it
 //!   ([`Prefill::hit_chunks`]): `kv expand` starts each prefill at the
 //!   request's first chunk given.
@@ -76,17 +78,19 @@
 //!   `177-251`). When a step ends inside a chunk, on a block boundary that
 //!   is not the chunk's end, and the step that completes the chunk does
 //!   not end at its end, that interior block is real and the last is null
-//!   (vLLM frees a state block when it schedules the second step after
-//!   the one that wrote it, `vllm/v1/core/single_type_kv_cache_manager.py:1647-1675`,
-//!   so the block is still real when the next step stores the chunk). LMCache
+//!   (LMCache's request tracker appends each block id when it is allocated
+//!   and keeps it when vLLM frees the block,
+//!   `lmcache/integration/vllm/lmcache_mp_metadata.py:132-143`). LMCache
 //!   then stores a state object copied from the null block, and its lookup
-//!   counts it as present. This needs two or more blocks per chunk and a
-//!   step of `floor(B / b)` blocks that does not divide the blocks per
-//!   chunk (`B` the step budget, `b` the block size): Qwen3-Next-80B at
-//!   TP 1 with 1,088-token chunks (2 blocks) and `B` = 8,192 (15 blocks)
-//!   has a step end in the middle of chunks 7 and 22 of a 30-chunk prompt.
-//!   With the default budget each step is one block, so every chunk's end
-//!   is a step end and it does not happen.
+//!   counts it as present. For one request alone whose prefill starts at a
+//!   chunk boundary, this needs a step of `floor(B / b)` blocks that does
+//!   not divide the blocks per chunk (`B` the step budget, `b` the block
+//!   size): Qwen3-Next-80B at TP 1 with 1,088-token chunks (2 blocks) and
+//!   `B` = 8,192 (15 blocks) has a step end in the middle of the chunks at
+//!   indexes 7 and 22 (from 0) of a 30-chunk prompt. In a shared batch, or
+//!   after a hit in vLLM's local cache that ends inside a chunk, any step
+//!   of two or more blocks can cause it. With the default budget no step is
+//!   longer than one block and it does not happen.
 //! * Chunks completed by generated tokens. LMCache also stores a chunk that
 //!   decode fills (`lmcache/integration/vllm/lmcache_mp_metadata.py:188-280`),
 //!   and decode leaves a snapshot at each block boundary it crosses. The
@@ -185,8 +189,9 @@
 //! not this module's:
 //!
 //! * A chunk counts as present only if every storing rank's object is
-//!   present: the usable prefix is the minimum over ranks. MLA models have
-//!   one storing rank (the first), so only rank 0 is looked up.
+//!   present, so without recurrent state the usable prefix is the minimum
+//!   over ranks. MLA models have one storing rank (the first), so only
+//!   rank 0 is looked up.
 //! * For a model without recurrent state, the whole present prefix is
 //!   usable.
 //! * For a hybrid model, a prefix is usable only through the last present
@@ -197,8 +202,12 @@
 //!   object stored there carries a snapshot depends on the write that stored
 //!   it, so the consumer must remember it ([`KvObject::kind`],
 //!   [`ObjectKind::carries_state`]). Separate: the KV id and the state id;
-//!   the chunk is resumable when the state id is present, which is
-//!   LMCache's rule for a one-chunk window (`lmcache/v1/distributed/bitmap_ops/fold.py:1-31`).
+//!   a prefix of `n` chunks is usable when the KV ids of chunks 1 to `n`
+//!   and the state id of chunk `n` are present on every storing rank, and
+//!   the hit is the largest such `n`. That is LMCache's rule
+//!   (`lmcache/v1/distributed/bitmap_ops/fold.py:1-31`, `79-91`), and not
+//!   the minimum of the ranks' own usable prefixes: with the state at chunk
+//!   5 on one rank and only at chunk 3 on another, there is no hit.
 //!   With the combined layout LMCache's lookup treats the one object group
 //!   as full attention and does not check for a snapshot
 //!   (`kv_layer_groups.py:602-639`, `get_attn_desc`), so its hit can end at
@@ -411,7 +420,9 @@ impl ObjectMapper {
         // block_tokens >= 1 because chunk_tokens is.
         let budget = match geometry.max_num_batched_tokens {
             Some(b) => b,
-            None => block_tokens.checked_mul(2).ok_or_else(overflow)? - 1,
+            None if has_state => block_tokens.checked_mul(2).ok_or_else(overflow)? - 1,
+            // Unused without recurrent state.
+            None => block_tokens,
         };
         if has_state && geometry.state_mode == StateMode::Steps && budget < block_tokens {
             return Err(Error::InvalidFormat(format!(
@@ -453,7 +464,7 @@ impl ObjectMapper {
 
     /// The step budget [`StateMode::Steps`] places snapshots with, for a
     /// model with recurrent state in that mode: [`Geometry::max_num_batched_tokens`],
-    /// or LMCache's recipe `2 × block - 1` when it is `None`. `None`
+    /// or `2 × block - 1` when it is `None`. `None`
     /// without recurrent state or in another mode.
     pub fn max_num_batched_tokens(&self) -> Option<u64> {
         (self.has_state && self.state_mode == StateMode::Steps).then_some(self.budget)
@@ -1222,9 +1233,10 @@ mod tests {
         // The same chunks as a suffix after 1 local chunk: prompt positions
         // shift by one chunk, steps from 256 again.
         assert_eq!(snapshots(&m, &six[1..], p(1, 0, 0)), [1, 3, 4]);
-        // A 300-token tail holds a whole block: the last boundary is at
-        // 1792, inside the partial chunk, so the last full chunk (1536) has
-        // a snapshot only because a step ends there.
+        // The prompt runs 300 tokens past the chunks listed, as for a
+        // request counted in `input_beyond_blocks`: the last boundary is at
+        // 1792, past the last chunk listed, so that chunk (ending at 1536)
+        // has a snapshot only because a step ends there.
         assert_eq!(snapshots(&m, &six, p(0, 0, 1836)), [1, 3, 5]);
         assert_eq!(snapshots(&m, &six[..5], p(0, 0, 1536)), [1, 3]);
         // A 1000-token budget rounds down to 3 blocks (768): steps end at

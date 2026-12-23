@@ -405,7 +405,7 @@ pub enum StateLayout {
     /// page holds a snapshot ([`ObjectKind::KvWithState`](crate::ObjectKind::KvWithState)
     /// when it does, [`ObjectKind::Kv`](crate::ObjectKind::Kv) when it does
     /// not; one size either way). Where it does not, the pages are copied
-    /// from vLLM's null block (block 0, which holds no request's data).
+    /// from vLLM's null block (block 0, which belongs to no request).
     /// LMCache's lookup does not check for a snapshot with this layout, so
     /// a hit can end at a chunk whose pages came from the null block, and
     /// vLLM resumes from those bytes.
@@ -495,14 +495,15 @@ pub struct Geometry {
     /// computes, which decides where [`StateMode::Steps`] puts snapshots.
     /// Unused without recurrent state.
     ///
-    /// `None` (the default) takes LMCache's recipe for hybrid models,
-    /// `2 × block - 1` with `block` the vLLM block size
-    /// ([`HybridLayout::block_tokens`]; 1,087 for Qwen3-Next-80B at TP 1):
-    /// LMCache v0.5.5 `docs/source/recipes/qwen3_5.rst:54-58`, `92-97` and
-    /// `kimi_linear.rst:54-58`. Each step then advances one block, so every
-    /// block boundary gets a snapshot. A deployment that does not follow
-    /// the recipe runs with vLLM v0.31's server default, which is the value
-    /// to set for it: for the OpenAI-compatible server, 16,384 on a GPU of
+    /// `None` (the default) is `2 × block - 1` with `block` the vLLM block
+    /// size ([`HybridLayout::block_tokens`]; 1,087 for Qwen3-Next-80B at
+    /// TP 1), the value LMCache v0.5.5 recommends in its recipes for
+    /// Qwen3.5, 3.6 and 3.8 (`docs/source/recipes/qwen3_5.rst:92-104`) and
+    /// Kimi-Linear (`kimi_linear.rst:71-73`). Each step then advances one
+    /// block, so every block boundary gets a snapshot, as it does with any
+    /// budget from `block` to `2 × block - 1`. A deployment that sets no
+    /// budget runs with vLLM v0.31's server default, which is the value to
+    /// set for it: for the OpenAI-compatible server, 16,384 on a GPU of
     /// at least 160 GiB, 8,192 on one of at least 70 GiB that is not an
     /// A100, and 2,048 otherwise (`vllm/engine/arg_utils.py:2858-2887`).
     /// [`ObjectMapper::max_num_batched_tokens`](crate::ObjectMapper::max_num_batched_tokens)

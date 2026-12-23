@@ -565,8 +565,8 @@ Objects (defaults follow LMCache v0.5.5):
 A hybrid model's linear-attention layers keep a recurrent state per
 sequence instead of per-token KV. A snapshot is that state at one token
 position, which a later request needs to resume computing from there.
-vLLM's null block is block 0 of its block pool; it holds no request's data,
-and a block-table entry with no block points at it.
+vLLM's null block is block 0 of its block pool, a placeholder that belongs to
+no request; a block-table entry with no block points at it.
 
 Sizes and counts follow LMCache v0.5.5's multiprocess server
 (`LMCacheMPConnector`, the only LMCache connector vLLM accepts for these
@@ -619,7 +619,9 @@ source. Nobody has run LMCache to check them.
   write of an id has one size. Its lookup does not check for a snapshot
   (`kv_layer_groups.py:602-639`), so a hit can end at a chunk whose
   recurrent pages were copied from the null block, and vLLM then resumes
-  from those bytes. A consumer that requires a snapshot (the reuse rule
+  from those bytes. What they are is undefined: LMCache's retrieve loads
+  every chunk of a hit (`lmcache_driven_transfer.py:1432-1435`), which can
+  write earlier chunks' recurrent pages into the null block. A consumer that requires a snapshot (the reuse rule
   below) reports fewer hits than LMCache would.
 - `--state-mode steps` (default): vLLM keeps the state at the end of each
   scheduler step that ends on a block boundary (`vllm/config/cache.py:190-198`),
@@ -637,18 +639,19 @@ source. Nobody has run LMCache to check them.
   `per-request` puts one snapshot at each request's last chunk and
   `per-chunk` one at every chunk (an upper bound); neither is what vLLM's
   align mode does.
-- `--max-num-batched-tokens` defaults to LMCache's recipe for hybrid
-  models, `2 × block - 1` (1,087 for Qwen3-Next-80B at TP 1; LMCache v0.5.5
-  `docs/source/recipes/qwen3_5.rst:54-58`, `92-97`, and `kimi_linear.rst:54-58`).
-  Each step then advances one block, so every chunk through the prompt's
-  last block boundary holds a snapshot. A deployment that does not follow
-  the recipe runs with vLLM's server default; pass it: 16384 on GPUs of
+- `--max-num-batched-tokens` defaults to `2 × block - 1` (1,087 for
+  Qwen3-Next-80B at TP 1), the value LMCache v0.5.5 recommends in its
+  recipes for Qwen3.5, 3.6 and 3.8 (`docs/source/recipes/qwen3_5.rst:92-104`)
+  and Kimi-Linear (`kimi_linear.rst:71-73`). Its general guide for hybrid
+  models uses `block` (`docs/source/mp/hybrid_models.rst:231-252`), which
+  places the same snapshots: each step advances one block, so every chunk
+  through the prompt's last block boundary holds one. A deployment that sets
+  no budget runs with vLLM's server default; pass it: 16384 on GPUs of
   160 GiB or more, 8192 on GPUs of 70 GiB or more that are not A100s, and
   2048 otherwise (`vllm/engine/arg_utils.py:2858-2887`). Qwen3-Next-80B's
   bfloat16 weights take about 149 GiB, so one GPU that holds it at TP 1 is
-  in the 160 GiB class. The budget
-  used is recorded as `kvtrace.max_num_batched_tokens` (`none` outside
-  `steps`). A budget below one block is an error, as in LMCache
+  in the 160 GiB class. The budget used is recorded as
+  `kvtrace.max_num_batched_tokens` (`none` outside `steps`). A budget below one block is an error, as in LMCache
   (`lmcache/integration/vllm/lmcache_mp_connector.py:332-340`).
 
 Worked example, Qwen3-Next-80B at TP 1 with 544-token chunks: KV 544 ×
@@ -661,9 +664,10 @@ page is 2,032 × 544 = 1,105,408 bytes and 36 layers hold 39,794,688. With
 Not modelled:
 
 - Other requests in the same scheduler step. They share
-  `max_num_batched_tokens`, so a request's steps are shorter than alone and
-  its snapshots fall elsewhere; that depends on the whole batch, not on the
-  request.
+  `max_num_batched_tokens`, so a request's steps can be shorter than alone
+  and its snapshots fall elsewhere; that depends on the whole batch, not on
+  the request. With the default budget a step is one block or none, so
+  sharing does not move the snapshots.
 - A hit in the remote store: `kv expand` starts each request's prefill at
   its first chunk in the file. A replayer that finds a hit passes it as
   `Prefill::hit_chunks` to `ObjectMapper::objects_with`, which places the
@@ -676,11 +680,14 @@ Not modelled:
   the chunk's end, and the next step completes the chunk without ending at
   its end, the interior block is real and the last is null, so LMCache
   stores a state object copied from the null block and its lookup counts it
-  as present. This needs a step of `floor(budget / block)` blocks that does
+  as present. For one request alone whose prefill starts at a chunk
+  boundary, this needs a step of `floor(budget / block)` blocks that does
   not divide the blocks per chunk: Qwen3-Next-80B at TP 1, 1,088-token
-  chunks and a budget of 8192 (15 blocks) gives such objects at chunks 7
-  and 22 of a 30-chunk prompt. With the default budget every step is one
-  block and it does not happen.
+  chunks and a budget of 8192 (15 blocks) gives such objects at chunk
+  indexes 7 and 22 (from 0) of a 30-chunk prompt. In a shared batch, or
+  after a hit in vLLM's local cache that ends inside a chunk, any step of
+  two or more blocks can cause it. With the default budget no step is longer
+  than one block and it does not happen.
 - Chunks completed by generated tokens. LMCache also stores a chunk that
   decode fills (`lmcache/integration/vllm/lmcache_mp_metadata.py:188-280`),
   and decode leaves a snapshot at each block boundary. Request traces hold
@@ -766,8 +773,8 @@ The rows are the objects each request writes: every chunk of its prefix.
 Which stored objects a later request can reuse is up to the consumer:
 
 - A chunk counts as present only if every storing rank's object is present,
-  so the usable prefix is the minimum over ranks. MLA models have one
-  storing rank (the first).
+  so without recurrent state the usable prefix is the minimum over ranks.
+  MLA models have one storing rank (the first).
 - For a model without recurrent state, the whole present prefix is usable.
 - For a hybrid model, a prefix is usable only through the last present
   chunk whose stored object carries state: the linear-attention layers need
@@ -775,8 +782,11 @@ Which stored objects a later request can reuse is up to the consumer:
   gives the ids to probe at a chunk: with `combined` the one id, and the
   consumer must remember whether the write that stored it carried state
   (`KvObject::kind`, `ObjectKind::carries_state()`); with `separate` the KV
-  id and the state id, and the chunk is resumable when the state id is
-  present.
+  id and the state id. With `separate`, a prefix of n chunks is usable when
+  the KV ids of chunks 1 to n and the state id of chunk n are present on
+  every storing rank, and the hit is the largest such n. That is not the
+  minimum of the ranks' own usable prefixes: with the state at chunk 5 on
+  one rank and only at chunk 3 on another, there is no hit.
 - Chunks that are present but not resumable: under SET they are not
   rewritten (they are inside the lookup's prefix hit); under
   insert-if-absent only absent keys are written, so the separate layout can
@@ -1036,7 +1046,7 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   per sequence, from a Hugging Face `config.json` (`from_config_file()`,
   `from_config_bytes()`, `from_config()`) or given directly (`explicit()`).
 - **`Geometry`** — sizes, TP degree, state mode and layout, step budget
-  (`max_num_batched_tokens`, `None` for LMCache's recipe), and provenance
+  (`max_num_batched_tokens`, `None` for `2 × block - 1`), and provenance
   fields; `#[non_exhaustive]`, so build it with `Geometry::new(sizes)` and
   assign fields. `sharding()` checks the TP degree against the model and
   returns the per-rank **`Sharding`**; **`hybrid_layout(chunk_tokens)`**
@@ -1313,7 +1323,7 @@ is required):
     --state-layout <LAYOUT>      separate | combined [default: separate]
     --max-num-batched-tokens <TOKENS>
                                  vLLM's step budget, for --state-mode steps
-                                 [default: 2 x vLLM's block - 1, LMCache's recipe]
+                                 [default: 2 x vLLM's block - 1]
 ```
 
 ### `kv tiers` options

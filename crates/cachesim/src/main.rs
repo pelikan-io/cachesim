@@ -430,11 +430,12 @@ struct GeometryArgs {
     state_layout: Option<StateLayoutArg>,
 
     /// Hybrid models with --state-mode steps: vLLM's max_num_batched_tokens,
-    /// the most tokens one scheduler step computes. The default is LMCache's
-    /// recipe, 2 x block - 1 with block vLLM's block size (1087 for
-    /// Qwen3-Next-80B at tp 1), which snapshots every block. For a deployment
-    /// on vLLM's server default pass 8192 (GPUs of 70 GiB or more, not
-    /// A100), 16384 (160 GiB or more) or 2048 (others).
+    /// the most tokens one scheduler step computes. The default is
+    /// 2 x block - 1 with block vLLM's block size (1087 for Qwen3-Next-80B at
+    /// tp 1), which snapshots every block; LMCache's Qwen3.5 and Kimi-Linear
+    /// recipes recommend it. For a deployment on vLLM's server default pass
+    /// 8192 (GPUs of 70 GiB or more, not A100), 16384 (160 GiB or more) or
+    /// 2048 (others).
     #[arg(long, value_name = "TOKENS")]
     max_num_batched_tokens: Option<u64>,
 }
