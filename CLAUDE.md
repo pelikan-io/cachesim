@@ -42,7 +42,7 @@ crates/cachetrace/src/import.rs  libCacheSim binary, cache-trace CSV and Meta ke
 crates/kvtrace/src/format.rs     Request trace schema (versions 1 and 2), Request, RequestReader/Writer, TiersMetadata, TiersGeometry, kvtrace.* metadata keys
 crates/kvtrace/src/geometry.rs   ModelSizes (config.json → sizes), Geometry (#[non_exhaustive]; max_num_batched_tokens None = LMCache's 2 × block - 1, resolved by ObjectMapper), Sharding (TP checks), StateMode (steps default for hybrid, per-request otherwise), StateLayout (separate default for hybrid, combined otherwise), Geometry::hybrid_layout (vLLM block size, recurrent page bytes per chunk object; chunk not a whole number of blocks is an error)
 crates/kvtrace/src/objects.rs    ObjectMapper: request chunks → KvObject (obj_id, size, rank, kind, chunk_index); lookup_ids. obj_id = chunk<<16 | slot<<12 | rank: slot 0 = the chunk's object (combined layout: KV and recurrent pages, one size whether or not it holds a snapshot), slot 1 = separate state object, written at snapshot chunks. `objects_with(chunks, Prefill)` places snapshots at scheduler-step ends (`StateMode::Steps`, budget `Geometry::max_num_batched_tokens`)
-crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chunks only, chunk_id)
+crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chunks only, any even chunk length, chunk_id)
 crates/kvtrace/src/bailian.rs    Qwen-Bailian JSON lines → request trace (dense prefix-keyed chunk ids, session_id from parent_chat_id)
 crates/kvtrace/src/source.rs     Converter input checks (regular, uncompressed) and the hashing reader
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename

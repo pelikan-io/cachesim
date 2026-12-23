@@ -82,11 +82,10 @@ pub fn expand_to_parquet(
     let output = output.as_ref();
     let reader = RequestReader::open(input)?;
     let chunk_tokens = reader.chunk_tokens();
-    let mapper = ObjectMapper::new(geometry, u64::from(chunk_tokens))?;
     if let Some(tiers) = reader.tiers() {
         let g = &tiers.geometry;
         if !g.sizes_match(geometry)? {
-            let shard = mapper.sharding();
+            let shard = geometry.sharding()?;
             let describe = |ranks, kv, tp, mla, state, mode: StateMode, layout: StateLayout| {
                 format!(
                     "{ranks} objects per chunk of {kv} KV bytes per token each (tp {tp}, mla \
@@ -120,6 +119,7 @@ pub fn expand_to_parquet(
             )));
         }
     }
+    let mapper = ObjectMapper::new(geometry, u64::from(chunk_tokens))?;
     let max = mapper.max_object_size();
     if max > u64::from(u32::MAX) {
         return Err(Error::InvalidFormat(format!(

@@ -348,8 +348,9 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
 struct MooncakeArgs {
     // No clap default so that main() can tell whether it was given with
     // another format; options() applies the default.
-    /// Tokens per chunk [default: 256]. Mooncake: must divide the 512-token
-    /// source block. Bailian: a multiple of the 16-token source block.
+    /// Tokens per chunk [default: 256]. Mooncake: even (a multiple of 2; it
+    /// need not divide the 512-token source block). Bailian: a multiple of the
+    /// 16-token source block.
     #[arg(long, value_name = "N")]
     chunk_tokens: Option<u64>,
 }
@@ -528,48 +529,45 @@ fn moved_geometry_option(args: impl IntoIterator<Item = String>) -> Option<Strin
     ))
 }
 
-/// Check the geometry for chunks of `chunk_tokens`. For a hybrid model whose
-/// chunk length is not a whole number of vLLM blocks, which LMCache refuses
-/// ([`Geometry::hybrid_layout`]), the error also says whether any chunk
-/// length of the source can be: `source_block_tokens` is the block length
-/// of a source whose chunk lengths must divide it ([`divisor_source_block`];
-/// Mooncake: 512), or `None`.
+/// Check the geometry for chunks of `chunk_tokens`. A hybrid model needs a
+/// whole number of vLLM blocks, as LMCache does ([`Geometry::hybrid_layout`]).
+/// `from_mooncake` is true for a trace from `convert -f mooncake`, which
+/// accepts any even chunk length, so the error can name one.
 fn check_chunk_size(
     g: &Geometry,
     chunk_tokens: u64,
-    source_block_tokens: Option<u64>,
+    from_mooncake: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     g.sharding()?;
     let Err(e) = g.hybrid_layout(chunk_tokens) else {
         return Ok(());
     };
     let mut msg = e.to_string();
-    if let (Some(src), Some(block)) = (
-        source_block_tokens,
-        g.vllm_block_size(VLLM_KERNEL_ALIGNMENT),
-    ) {
-        // The converter's chunk length divides the source block; a divisor
-        // that is a multiple of `block` exists only if `block` divides `src`.
-        if !src.is_multiple_of(block) {
-            msg.push_str(&format!(
-                ". The source's chunk lengths must divide its {src}-token blocks, and none of \
-                 them is a multiple of {block}, so no chunk length from this source is valid \
-                 for this model at tp {}",
-                g.tp
-            ));
-        }
+    if let (true, Some(block)) = (from_mooncake, g.vllm_block_size(VLLM_KERNEL_ALIGNMENT)) {
+        // The converter needs an even chunk length.
+        let valid = mooncake_chunk_tokens(block);
+        msg.push_str(&format!(
+            ". `cachesim convert -f mooncake --chunk-tokens {valid}` writes a trace at a valid \
+             chunk length"
+        ));
     }
     Err(msg.into())
 }
 
-/// The source block a request trace's chunk length had to divide, from its
-/// metadata: `kvtrace.source.block_tokens`, except for a Bailian trace, whose
-/// chunk lengths are multiples of its 16-token block instead.
-fn divisor_source_block(meta: &std::collections::BTreeMap<String, String>) -> Option<u64> {
-    if meta.get("kvtrace.source.format").map(String::as_str) == Some("bailian") {
-        return None;
+/// The smallest chunk length `convert -f mooncake` accepts that is a multiple
+/// of `block`: it must be even.
+fn mooncake_chunk_tokens(block: u64) -> u64 {
+    if block.is_multiple_of(2) {
+        block
+    } else {
+        block * 2
     }
-    meta.get("kvtrace.source.block_tokens")?.parse().ok()
+}
+
+/// Whether a request trace came from `convert -f mooncake`, from its
+/// `kvtrace.source.format` metadata.
+fn from_mooncake(meta: &std::collections::BTreeMap<String, String>) -> bool {
+    meta.get("kvtrace.source.format").map(String::as_str) == Some("mooncake")
 }
 
 /// Reject chunk options given with a format that does not take them.
@@ -1233,10 +1231,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = geometry.geometry()?;
             eprintln!("Expanding request trace …");
             let reader = cachesim::kvtrace::RequestReader::open(&input)?;
-            let source_block_tokens = divisor_source_block(reader.metadata());
+            let from_mooncake = from_mooncake(reader.metadata());
             let chunk_tokens = u64::from(reader.chunk_tokens());
+            // `expand_to_parquet` compares the geometry with the one a file
+            // from `kv tiers` was filtered for, and that is never a hybrid's.
+            let filtered = reader.version() == 2;
             drop(reader);
-            check_chunk_size(&g, chunk_tokens, source_block_tokens)?;
+            if !filtered {
+                check_chunk_size(&g, chunk_tokens, from_mooncake)?;
+            }
             eprintln!(
                 "  KV bytes/token: {}, state bytes/sequence: {}, tp: {}, mla: {}",
                 g.sizes.kv_bytes_per_token, g.sizes.state_bytes_per_sequence, g.tp, g.sizes.mla
@@ -1530,27 +1533,23 @@ mod tests {
         let mut g = expand_args(&["--model-config", cfg, "--tp", "8"])
             .geometry()
             .unwrap();
-        let err =
-            |g: &Geometry, chunk, src| check_chunk_size(g, chunk, src).unwrap_err().to_string();
-        let e = err(&g, 256, None);
+        let err = |g: &Geometry, chunk, mc| check_chunk_size(g, chunk, mc).unwrap_err().to_string();
+        let e = err(&g, 256, false);
         assert!(
             e.contains("chunk_tokens 256 is not a multiple of 400")
                 && e.contains("smallest valid chunk is 400 tokens")
-                && !e.contains("no chunk length"),
+                && !e.contains("convert -f mooncake"),
             "{e}"
         );
-        // From a Mooncake trace (512-token blocks) no chunk length can be a
-        // multiple of 400.
-        let e = err(&g, 256, Some(512));
-        assert!(
-            e.contains("no chunk length from this source is valid for this model at tp 8"),
-            "{e}"
-        );
-        assert!(check_chunk_size(&g, 800, None).is_ok());
+        // From a Mooncake trace the error names a chunk length the converter
+        // accepts: 400 is even.
+        let e = err(&g, 256, true);
+        assert!(e.contains("convert -f mooncake --chunk-tokens 400"), "{e}");
+        assert!(check_chunk_size(&g, 800, false).is_ok());
         g.tp = 1;
-        let e = err(&g, 256, Some(512));
-        assert!(e.contains("784") && e.contains("no chunk length"), "{e}");
-        // A block that divides the source block: valid Mooncake chunks exist.
+        let e = err(&g, 256, true);
+        assert!(e.contains("--chunk-tokens 784"), "{e}");
+        // An even block is named as is.
         let mut h = cachesim::kvtrace::ModelSizes::explicit(10, 1000);
         h.linear_attention_layers = Some(1);
         h.hybrid_pages = Some(cachesim::kvtrace::geometry::HybridPages {
@@ -1564,41 +1563,39 @@ mod tests {
         });
         let small = Geometry::new(h);
         assert_eq!(small.vllm_block_size(VLLM_KERNEL_ALIGNMENT), Some(64));
-        let e = err(&small, 48, Some(512));
-        assert!(!e.contains("no chunk length"), "{e}");
+        let e = err(&small, 48, true);
+        assert!(e.contains("--chunk-tokens 64"), "{e}");
         // An invalid tp is reported as such.
         g.tp = 3;
-        let e = err(&g, 256, Some(512));
-        assert!(e.contains("KV heads"), "{e}");
+        let e = err(&g, 256, true);
+        assert!(
+            e.contains("KV heads") && !e.contains("--chunk-tokens"),
+            "{e}"
+        );
         // Dense: any chunk length.
         let g = expand_args(&["--kv-bytes-per-token", "10"])
             .geometry()
             .unwrap();
-        assert!(check_chunk_size(&g, 256, Some(512)).is_ok());
+        assert!(check_chunk_size(&g, 256, true).is_ok());
     }
 
     #[test]
-    fn only_divisor_blocks_reach_the_chunk_error() {
-        let meta = |pairs: &[(&str, &str)]| {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
+    fn mooncake_chunk_length_is_even() {
+        assert_eq!(mooncake_chunk_tokens(544), 544);
+        assert_eq!(mooncake_chunk_tokens(5), 10);
+    }
+
+    #[test]
+    fn only_mooncake_traces_name_a_converter_length() {
+        let meta = |format: Option<&str>| {
+            format
+                .map(|f| ("kvtrace.source.format".to_string(), f.to_string()))
+                .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
-        let block = ("kvtrace.source.block_tokens", "512");
-        assert_eq!(
-            divisor_source_block(&meta(&[("kvtrace.source.format", "mooncake"), block])),
-            Some(512)
-        );
-        assert_eq!(divisor_source_block(&meta(&[block])), Some(512));
-        assert_eq!(
-            divisor_source_block(&meta(&[
-                ("kvtrace.source.format", "bailian"),
-                ("kvtrace.source.block_tokens", "16")
-            ])),
-            None
-        );
-        assert_eq!(divisor_source_block(&meta(&[])), None);
+        assert!(from_mooncake(&meta(Some("mooncake"))));
+        assert!(!from_mooncake(&meta(Some("bailian"))));
+        assert!(!from_mooncake(&meta(None)));
     }
 
     #[test]
