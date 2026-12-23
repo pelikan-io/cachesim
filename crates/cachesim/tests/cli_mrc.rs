@@ -24,7 +24,7 @@ fn mrc_refuses_unusable_sizes_before_simulating() {
         String::from_utf8_lossy(&made.stderr)
     );
     for (sizes, engine, message) in [
-        ("2M,512K", "segcache", "--segment-size"),
+        ("2M,1536K", "segcache", "--segment-size"),
         ("2M,0", "segcache", "--segment-size"),
         ("1M,63", "cuckoo", "--item-size"),
         ("1M,99999999999G", "oracle", "too large"),

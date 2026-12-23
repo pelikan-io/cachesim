@@ -1029,8 +1029,10 @@ The CSV may not be the trace file. It is written to a temporary file and
 replaces `--csv` only when every size has finished, so a failed sweep leaves
 an existing file as it was.
 
-A size the engine cannot use is refused before the first simulation: segcache
-needs a multiple of `--segment-size`, and cuckoo needs room for one item.
+Before the first simulation, `mrc` refuses a segcache size that is not a
+nonzero multiple of `--segment-size`, and a cuckoo size smaller than
+`--item-size`. Other engine errors, such as too many segments, stop the sweep
+at the size that causes them.
 
 With segcache's default `--hash-power 16` the hash table holds at most 65,536
 objects. Once it is full, inserts fail and a larger cache raises the hit rate
@@ -1057,7 +1059,7 @@ Shared options (before the engine subcommand):
 ```
 -p, --policy <POLICY>      Eviction policy [default: fifo]
 -s, --segment-size <N>     Segment size in bytes [default: 1048576]
-    --hash-power <N>       Hash table buckets = 2^N [default: 16]
+    --hash-power <N>       Hash table holds at most 2^N objects [default: 16]
     --default-ttl <SECS>   Default TTL, 0 = none [default: 0]
     --max-obj-size <N>     Skip objects larger than N bytes [default: 1048576]
     --admission-ratio <F>  S3-FIFO admission-pool ratio [default: 0.10]

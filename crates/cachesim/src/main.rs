@@ -516,7 +516,7 @@ enum Engine {
         #[arg(short, long, default_value_t = 1_048_576)]
         segment_size: i32,
 
-        /// Hash table power (table has 2^N buckets).
+        /// Hash table power (the table holds at most 2^N objects).
         #[arg(long, default_value_t = 16)]
         hash_power: u8,
 
