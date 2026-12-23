@@ -90,3 +90,37 @@ fn mrc_warns_once_per_sweep() {
         assert_eq!(text(&run.stdout).lines().count(), 4, "{depth}");
     }
 }
+
+/// A cache of 2^63 bytes holds 2^57 items of 64 bytes: more than the builder
+/// can allocate, which it panics on.
+const HUGE: &str = "9223372036854775808";
+
+#[test]
+fn simulate_refuses_a_cache_larger_than_an_allocation() {
+    let dir = trace();
+    let run = cachesim(
+        dir.path(),
+        &format!("simulate -t t.parquet -c {HUGE} cuckoo"),
+    );
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--item-size"), "{stderr}");
+    assert!(!stderr.contains("holds no item"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(run.stdout.is_empty());
+}
+
+#[test]
+fn mrc_refuses_a_cache_larger_than_an_allocation_before_any_run() {
+    let dir = trace();
+    let run = cachesim(
+        dir.path(),
+        &format!("mrc -t t.parquet -s 256K,{HUGE} cuckoo"),
+    );
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--item-size"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(run.stdout.is_empty(), "{}", text(&run.stdout));
+    assert!(!stderr.contains("hit rate"), "{stderr}");
+}

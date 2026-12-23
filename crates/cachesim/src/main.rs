@@ -16,8 +16,8 @@ use cachesim::kvtrace::{
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
     check_cuckoo_config, check_segcache_heap, default_hash_power, simulate_cuckoo, simulate_oracle,
-    simulate_segcache, CuckooConfig, SimConfig, SimResult, DEFAULT_MAX_DISPLACE,
-    MAX_QUIET_DISPLACE,
+    simulate_segcache, CuckooConfig, SimConfig, SimResult, CUCKOO_DEFAULT_MAX_DISPLACE,
+    CUCKOO_MAX_QUIET_DISPLACE,
 };
 use cachesim::synth::{generate, GenSpec, Pattern};
 use cachesim::trace::{
@@ -687,8 +687,9 @@ enum Engine {
 
         /// Maximum displacement depth before eviction. On a full cache each
         /// level makes an insert about 3 times slower; a depth above 6 prints
-        /// a warning that the run may not finish.
-        #[arg(long, default_value_t = DEFAULT_MAX_DISPLACE)]
+        /// a warning that the run may not finish, and a very large depth can
+        /// overflow the stack.
+        #[arg(long, default_value_t = CUCKOO_DEFAULT_MAX_DISPLACE)]
         max_displace: usize,
 
         /// Maximum TTL the cache will accept (seconds).
@@ -1015,24 +1016,31 @@ fn check_size(engine: &Engine, cache_size: usize) -> Result<(), String> {
             .map_err(|m| format!("{m} (--segment-size)")),
         Engine::Cuckoo { item_size, .. } => {
             check_cuckoo_config(1, *item_size).map_err(|e| format!("{e} (--item-size)"))?;
-            check_cuckoo_config(cache_size / item_size, *item_size).map_err(|_| {
-                format!("cache size {cache_size} holds no item of --item-size {item_size}")
-            })
+            if cache_size < *item_size {
+                return Err(format!(
+                    "cache size {cache_size} holds no item of --item-size {item_size}"
+                ));
+            }
+            check_cuckoo_config(cache_size / item_size, *item_size)
+                .map_err(|e| format!("{e} (--item-size)"))
         }
         _ => Ok(()),
     }
 }
 
 /// The warning `simulate` and `mrc` print once before they run a cuckoo
-/// cache with a `--max-displace` above [`MAX_QUIET_DISPLACE`], else `None`.
+/// cache with a `--max-displace` above [`CUCKOO_MAX_QUIET_DISPLACE`], else `None`.
 fn deep_displace_warning(engine: &Engine) -> Option<String> {
     match engine {
-        Engine::Cuckoo { max_displace, .. } if *max_displace > MAX_QUIET_DISPLACE => Some(format!(
-            "warning: --max-displace {max_displace} may not finish. On a full cache an insert \
-             searches up to 3 other slots per level, depth first, so each level above \
-             {MAX_QUIET_DISPLACE} makes the run about 3 times slower; the default is \
-             {DEFAULT_MAX_DISPLACE}."
-        )),
+        Engine::Cuckoo { max_displace, .. } if *max_displace > CUCKOO_MAX_QUIET_DISPLACE => {
+            Some(format!(
+                "warning: --max-displace {max_displace} may not finish. When all of an insert's \
+             slots are occupied it searches up to 3 other slots per level, depth first, so on a \
+             full cache each level above \
+             {CUCKOO_MAX_QUIET_DISPLACE} makes the run about 3 times slower; the default is \
+             {CUCKOO_DEFAULT_MAX_DISPLACE}."
+            ))
+        }
         _ => None,
     }
 }

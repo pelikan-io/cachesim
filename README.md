@@ -1011,9 +1011,10 @@ theoretical upper bounds when evaluating online policies.
   object size.
 - **`check_cuckoo_config()`** — whether cuckoo-cache can build a cache of
   `nitem` slots of `item_size` bytes (at least one slot, an item size above
-  the 6-byte header, no overflow of the storage size); `simulate_cuckoo()`
-  checks it first and returns an `InvalidInput` I/O error instead of the
-  builder's panic.
+  the 6-byte header, a total size of at most `isize::MAX` bytes);
+  `simulate_cuckoo()` opens the trace, then checks it before it builds the
+  cache, and returns an `InvalidInput` I/O error instead of the builder's
+  panic. It does not check that the memory is available.
 - **`SimResult`** — aggregate counters (hits, misses, inserts, insert failures,
   deletes, skipped) with `hit_rate()` / `miss_rate()`. `hash_table_full` is
   the part of `insert_failures` where segcache's hash table had no free slot
@@ -1273,7 +1274,8 @@ an existing file as it was.
 
 Before the first simulation, `mrc` refuses a segcache size that is not a
 nonzero multiple of `--segment-size` or has more than 262,142 segments, and a
-cuckoo size smaller than `--item-size` or an `--item-size` of 6 or less.
+cuckoo size smaller than `--item-size`, larger than `isize::MAX` bytes of
+item slots, or an `--item-size` of 6 or less.
 Other engine errors stop the sweep at the size that causes them. A
 `--max-displace` above 6 prints one warning before the sweep (see
 [`cuckoo` engine](#cuckoo-engine)).
@@ -1370,12 +1372,14 @@ fails to insert (counted as an insert failure). `simulate` and `mrc` refuse an
 `--item-size` of 6 or less, and a cache size that holds no item, with an error
 that names `--item-size`.
 
-An insert into a full cache tries to free one of the key's four candidate
-slots by moving its occupant to one of the occupant's other three slots,
+When all of an insert's four candidate slots are occupied (which can happen
+in a cache with free slots), it tries to free one by moving its occupant to
+one of the occupant's up to three other slots (fewer when hashes collide),
 searching depth first up to `--max-displace` levels; when that fails it
-evicts a candidate. Each level costs about 3 times the one before, and a
-depth above 6 prints a warning on stderr that the run may not finish. No
-upper limit is enforced. The default, 2, is cuckoo-cache's own. On the trace
+evicts a candidate. On a full cache each level costs about 3 times the one
+before, and a depth above 6 prints a warning on stderr that the run may not
+finish. No upper limit is enforced, and a very large depth can also overflow
+the stack. The default, 2, is cuckoo-cache's own. On the trace
 from `cachesim gen zipf --keys 20000 --theta 0.9 --requests 200000 --seed 1
 --op get --size 40` (one run per depth; random eviction varies between runs):
 
