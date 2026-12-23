@@ -40,18 +40,17 @@ every request). No vLLM, LMCache or remote store was run.
 - A1 is the design's approximation that a request takes no time. With the GPU
   on, giving requests a prefill and decode time (the prefill+decode and slow
   settings of Part 5) brings CPU hits back in the model on conversation and
-  toolagent
-  (synthetic's did not collapse with the GPU on). The model holds a request's
-  CPU pins until the request ends, and in-flight requests reserve GPU slots
-  and push the shared prefix out of the GPU. On conversation the held pins alone account for it:
-  with a GPU that never evicts, the values change by at most 0.6%. On
-  toolagent with one instance, at prefill+decode the GPU alone gives 118,105
-  of the 144,498 chunks, and at slow neither alone gives more than 37,719 of
-  263,486. LMCache releases the pins before the store, and vLLM refuses a
-  request that does not fit (both read in the source, not run), so those rows
-  overstate the effect. At every setting the assumed prefill rate is below
-  the trace's input rate per instance, so no A1 row estimates a deployment
-  (Part 5).
+  toolagent (synthetic's did not collapse with the GPU on). The model holds a
+  request's CPU pins until the request ends, and in-flight requests reserve
+  GPU slots and push the shared prefix out of the GPU. On conversation the
+  held pins alone account for it: with a GPU that never evicts, the values
+  change by at most 0.6%. On toolagent with one instance, at prefill+decode
+  the GPU alone gives 118,105 of the 144,498 chunks, and at slow neither alone
+  gives more than 37,719 of 263,486. LMCache releases the pins before the
+  store, and vLLM refuses a request that does not fit (both read in the
+  source, not run), so the rows with held pins overstate the effect. At every
+  setting the assumed prefill rate is below the trace's input rate per
+  instance, so no A1 row estimates a deployment (Part 5).
 - A5 is the design's approximation that the remote is unbounded. A smaller
   remote turns GETs into PUTs. At 1% of the distinct chunks (122.4 GiB),
   conversation's GET falls from 188,507 to 7,102 and PUT rises from 348,284 to
@@ -594,13 +593,17 @@ the held pins alone give about the same value (11,638 against 11,046). At
 slow each cause alone gives at most about 14% of the value with both on one
 instance (37,719 of 263,486) and at most 36% on four (28,718 of 80,404).
 
-Both causes come from choices in `model_ext.py` that differ from the engines
-as read in the source: LMCache releases the CPU pins before the store, and
-vLLM refuses a request that does not fit and caches blocks when it schedules
-them. The
-conversation and toolagent GPU-on rows at prefill+decode and slow, and
-toolagent's one-instance row at prefill, therefore overstate the effect of
-duration. The conversation rows with pins not held (102 and 118 at
+Two choices in `model_ext.py` differ from the engines as read in the source.
+It holds the CPU pins until the request ends; LMCache releases them before the
+store. It lets the GPU go over capacity and caches chunks at completion; vLLM
+refuses a request that does not fit and caches blocks when it schedules them.
+With the pins released and requests waiting for GPU space
+(`a1-concurrency.md`), `local_chunks` is lower than in the pins-held rows on
+conversation and toolagent at prefill+decode and slow, and on toolagent with
+one instance at prefill. Those pins-held rows therefore overstate the effect
+of duration in this model. On toolagent, three pins-not-held rows are lower
+than with waiting: one instance at prefill+decode and slow, and four instances
+at slow. The conversation rows with pins not held (102 and 118 at
 prefill+decode) are closer to what the source reading implies; there the
 never-evicting GPU gives the same values, so the GPU overcommit does not
 affect them.
@@ -730,8 +733,8 @@ a cluster serving them would send to its remote.
   chunks to the CPU, or a deployment's GPU evicts the shared prefix, the CPU
   tier serves again. In Part 5 the CPU hits return with the GPU on when CPU
   pins are held through decode, and on toolagent also when in-flight requests
-  push the shared prefix out of the GPU. In Part 6 some return when the remote is small and an EXISTS
-  does not refresh recency.
+  push the shared prefix out of the GPU. In Part 6 some return when the remote
+  is small and an EXISTS does not refresh recency.
 - The CPU figures at 5 GiB, with the GPU on or off and on all three traces,
   include requests whose loads, by the source reading, LMCache could not
   complete (Part 3); the model streams those loads.

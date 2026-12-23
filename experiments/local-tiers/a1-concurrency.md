@@ -99,12 +99,13 @@ All passed, checked by `run_conc.controls`:
 
 What the controls do not test: at zero duration each request completes before
 the next arrives, so control 2 never makes a request wait; it checks that the
-shared lookup code reproduces the command. At W=1 with one instance
-nothing else runs, so control 3 never holds a request for GPU space. Control
-4 carries information only in the H100 arms with a duration; the GPU-off and
-zero-duration arms cannot overcommit. No control tests FIFO order, the start
-times of queued requests, slot counts above 1, or that switch 2 never holds a
-request that would fit; those rest on reading `model_conc.py`.
+shared lookup code reproduces the command. At W=1 with one instance nothing
+else runs, so control 3 never holds a request for GPU space. Control 4 carries
+information only in the H100 arms with a duration; the GPU-off and
+zero-duration arms cannot overcommit. Control 3 tests FIFO order at W=1 only.
+No control tests FIFO order at larger `W`, the start times of queued requests,
+the slot limit above 1, or that switch 2 never holds a request that would fit;
+those rest on reading `model_conc.py`.
 
 ### Noise floor
 
@@ -277,11 +278,11 @@ model.
   (W=16 to 32 at prefill+decode). It also rises from W=8 to 16 at slow, where
   both arms are overloaded (0.159% to 1.915%). These arms therefore do not
   separate width from overload.
-- Why switch 2 raises the one-instance toolagent deviation is not
-  established. Prediction 3 assumed that the shared prefix leaves the GPU only
-  when the GPU is overcommitted. At prefill+decode and unbounded `W`, the first
-  chunk is in the GPU at 18,578 of 23,608 starts with switch 2 on and at 16,279
-  with it off, against 23,582 at zero duration (`first_in_gpu` in
+- Why switch 2 raises the one-instance toolagent deviation is not established.
+  Prediction 3 expected the deviation to fall by at least half without
+  overcommit. At prefill+decode and unbounded `W`, the first chunk is in the
+  GPU at 18,578 of 23,608 starts with switch 2 on and at 16,279 with it off,
+  against 23,582 at zero duration (`first_in_gpu` in
   `results/a1-concurrency.csv`). The prefix is therefore also evicted from a
   GPU that stays within its capacity.
 - For toolagent with one H100 instance, switch 2 at unbounded `W` is itself a
@@ -338,11 +339,13 @@ Answer to the question, for pins not held:
   `local_chunks`, the GPU-off arms move by −23.2% to +15.2% (K2d). The remote
   counts move by at most the amounts in the last item above.
 - On toolagent with the H100, |deviation| is at most 0.319% at W ≤ 8 (K3).
-- With one instance at prefill+decode and slow it is at least 1.5% from W=16
-  (K4a), and 15.413% to 16.844% at unbounded `W` with switch 2 on (K9a). With
-  four instances at slow it is 2.078% to 5.655% from W=16 (K4c).
-- At prefill+decode and slow, switch 2 makes the toolagent deviation larger at
-  W=32 and unbounded, except with four instances at prefill+decode (K5).
+- On toolagent with one H100 instance, at prefill+decode and slow, deviation is
+  at least 1.5% from W=16 (K4a), and 15.413% to 16.844% at unbounded `W` with
+  switch 2 on (K9a). With four H100 instances at slow it is 2.078% to 5.655%
+  from W=16 (K4c).
+- On toolagent with the H100 at prefill+decode and slow, switch 2 makes the
+  deviation larger at W=32 and unbounded, except with four instances at
+  prefill+decode (K5).
 - Remote counts on toolagent with the H100 change by −27.98% to +0.03%
   (first-round EXISTS), −0.30% to +21.90% (GET) and 0.00% to +1.59% (PUT)
   (K7t).
@@ -354,10 +357,11 @@ Predictions 1, 2, 4b and 5 held; 3 and 4a were refuted.
 - `results/a1.csv` (Part 5) is reproduced exactly by switch 2 off at
   unbounded `W` (control 1); the 15.083% and 4.806% in prediction 3 are those
   rows.
-- Part 5's model overcommits the GPU in the toolagent one-instance rows with a
-  duration. With switch 2 on there is no overcommit, and the CPU hits still
-  return: 0.52% at prefill, 16.844% at prefill+decode and 15.413% at slow, at
-  unbounded `W`. Overcommit is therefore not needed for them in this model.
+- Part 5's model overcommits the GPU in the toolagent rows with one H100
+  instance and a duration. With switch 2 on there is no overcommit, and the
+  CPU hits still return: at unbounded `W` the deviation is 0.52% at prefill,
+  16.844% at prefill+decode and 15.413% at slow. Overcommit is therefore not
+  needed for them in this model.
 
 ## Limits
 
