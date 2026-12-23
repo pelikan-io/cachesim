@@ -40,6 +40,17 @@ fi
 case "$DATA/" in
   "$ROOT"/*) echo "DATA_DIR must be outside the repository: $DATA" >&2; exit 1 ;;
 esac
+# On a case-insensitive file system the string test above misses a path that
+# differs from ROOT only in letter case, so also compare every existing
+# ancestor of DATA_DIR with ROOT by device and inode.
+p="$DATA"
+while :; do
+  if [ -e "$p" ] && [ "$p" -ef "$ROOT" ]; then
+    echo "DATA_DIR must be outside the repository: $DATA" >&2; exit 1
+  fi
+  [ "$p" = "/" ] && break
+  p="$(dirname "$p")"
+done
 
 mkdir -p "$DATA/mooncake"
 while read -r sha name; do

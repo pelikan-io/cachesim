@@ -524,30 +524,56 @@ def diag(ctx):
     common.write_csv(os.path.join(RESULTS, "diag-gpu-cpu.csv"), rows, list(rows[0]))
 
 
-SIZES_MAX_CHUNKS = [100, 142, 143, 200, None]
+SIZES_MAX_CHUNKS = [100, 142, 143, 144, 200, None]
 
 
 def sizes(ctx):
     """One instance, CPU 5 GiB (142 chunks), GPU off and H100, on the trace
     restricted to requests of at most N chunks. Run through tiers_model
-    (which equals the command on every run above), not the command."""
+    (which equals the command on every run above), not the command.
+
+    max_cpu_write is the most chunks one request writes into the CPU tier
+    (its loads, c[max(Lc, G)..L + r), plus its stores, c[L + r..n)).
+    first_chunk_evictions is the number of requests during which a chunk that
+    is c[0] of some request in the restricted trace leaves the CPU tier;
+    second_chunk_evictions the same for c[1], not counting chunks that are
+    also some request's c[0]."""
     rows = []
     for t in TRACES:
         a, _ = common.read(ctx.trace(t))
         for N in SIZES_MAX_CHUNKS:
             keep = [i for i, c in enumerate(a["chunks"]) if N is None or len(c) <= N]
+            firsts = {a["chunks"][i][0] for i in keep if a["chunks"][i]}
+            seconds = {a["chunks"][i][1] for i in keep if len(a["chunks"][i]) > 1} - firsts
             for gname in ["off", "h100"]:
                 gtok = GPUS.get(gname, 0)
                 m = tm.Model("round-robin", 1, 0, common.CHUNK_TOKENS, gtok // 256,
                              5 * common.GIB // common.CHUNK_BYTES, 0)
-                local = 0
+                gpu, cpu, _ = m.inst[0]
+                local = max_write = ev0 = ev1 = 0
                 for i in keep:
-                    _, L, _, _ = m.serve(a["chunks"][i], a["input_tokens"][i], a["session_id"][i])
+                    c, T = a["chunks"][i], a["input_tokens"][i]
+                    n = len(c)
+                    G = min(gpu.prefix(c), n, max(T - 1, 0) // common.CHUNK_TOKENS)
+                    Lc = cpu.prefix(c)
+                    r = 0
+                    while Lc + r < n and c[Lc + r] in m.remote:
+                        r += 1
+                    loads = Lc + r - max(Lc, G) if Lc + r > G else 0
+                    max_write = max(max_write, loads + n - Lc - r)
+                    in0 = firsts & cpu.d.keys()
+                    in1 = seconds & cpu.d.keys()
+                    _, L, _, _ = m.serve(c, T, a["session_id"][i])
+                    assert L == Lc
                     local += L
+                    ev0 += bool(in0 - cpu.d.keys())
+                    ev1 += bool(in1 - cpu.d.keys())
                 rows.append(dict(trace=t, max_request_chunks=N if N is not None else "all",
                                  gpu=gname, cpu_gib=5, requests=len(keep),
                                  chunks_in=sum(len(a["chunks"][i]) for i in keep),
-                                 local_chunks=local, overflow_requests=m.overflow))
+                                 local_chunks=local, overflow_requests=m.overflow,
+                                 max_cpu_write=max_write, first_chunk_evictions=ev0,
+                                 second_chunk_evictions=ev1))
     common.write_csv(os.path.join(RESULTS, "request-size.csv"), rows, list(rows[0]))
 
 
