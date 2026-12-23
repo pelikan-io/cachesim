@@ -314,7 +314,8 @@ the CPU only chunks from `max(Lc, G)` on, and step 6 only chunks the remote
 lacks; `c[0]` is in the remote after the first request. So while the GPU holds
 `c[0]`, nothing writes it back into the CPU tier after an eviction. It is
 written back when a request arrives and the GPU no longer holds it, which is
-rare here (26 of 23,608 toolagent requests). `c[0]` is evicted when about as
+rare here (the GPU lacks it at 26 of 23,608 toolagent requests, 4 of them the
+first use of a first chunk). `c[0]` is evicted when about as
 many chunks as the tier holds are written into it, or refreshed by hits on
 other prefixes, between two lookups of `c[0]`. A later chunk of the shared
 prefix can be evicted by a smaller burst (`c[1]` at a largest write of 141
@@ -490,8 +491,8 @@ LMCache releases them before the request's first store
 (`vllm_v1_adapter.py:1137-1139`, by the source reading). The diagnostic
 settings marked "pins not held" release them at arrival, as at zero duration.
 Second, it adds a request's chunks to the GPU only at completion and lets the
-GPU hold more than its capacity. vLLM caches blocks when it schedules them,
-refuses a request that does not fit, and never evicts blocks in use
+GPU hold more than its capacity. vLLM caches blocks when it schedules them
+and refuses a request that does not fit
 (`v1/core/kv_cache_manager.py:534-536`, `:608-612`, by the same reading).
 
 The zero setting reproduced the command exactly (every request's `chunks`,
