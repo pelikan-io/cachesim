@@ -517,9 +517,9 @@ pub const MAX_TP: u64 = 1 << crate::objects::RANK_BITS;
 
 impl Geometry {
     /// Geometry with the defaults: TP 1 and, for a model with recurrent
-    /// state, [`StateMode::Steps`], [`StateLayout::Separate`] and LMCache's
-    /// recipe step budget ([`max_num_batched_tokens`](Self::max_num_batched_tokens)
-    /// `None`). A model without recurrent state gets
+    /// state, [`StateMode::Steps`], [`StateLayout::Separate`] and a step
+    /// budget of `2 × block - 1`
+    /// ([`max_num_batched_tokens`](Self::max_num_batched_tokens) `None`). A model without recurrent state gets
     /// [`StateMode::PerRequest`] and [`StateLayout::Combined`], which have no
     /// effect on its objects and are what its
     /// `kvtrace.tiers.geometry.state_mode` and `state_layout` record.
@@ -1235,8 +1235,8 @@ mod tests {
         assert!(g.sharding().is_err());
     }
 
-    /// Hybrid models default to the separate layout and LMCache's recipe
-    /// budget; models without recurrent state keep the combined layout.
+    /// Hybrid models default to the separate layout and a step budget of
+    /// `2 × block - 1`; models without recurrent state keep the combined layout.
     #[test]
     fn defaults_follow_the_model() {
         let g = Geometry::new(

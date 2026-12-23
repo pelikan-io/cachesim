@@ -1643,7 +1643,7 @@ mod tests {
         assert_eq!(g.state_layout, StateLayout::Combined);
         assert_eq!(g.model_name.as_deref(), Some("m"));
         // A hybrid model defaults to scheduler steps, the separate layout and
-        // LMCache's recipe budget (resolved by ObjectMapper).
+        // a step budget of 2 x block - 1 (resolved by ObjectMapper).
         let g = expand_args(&["--kv-bytes-per-token", "10", "--state-bytes", "1000"])
             .geometry()
             .unwrap();

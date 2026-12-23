@@ -613,16 +613,17 @@ source. Nobody has run LMCache to check them.
   store a state object that holds the null block's bytes; see "Not
   modelled".
 - `--state-layout combined` is the server's flag default
-  (`lmcache/v1/multiprocess/config.py:401-407`): every chunk object holds
-  the chunk's KV and its recurrent pages, whether or not they hold a
-  snapshot (where they do not, LMCache copies the null block), so every
-  write of an id has one size. Its lookup does not check for a snapshot
-  (`kv_layer_groups.py:602-639`), so a hit can end at a chunk whose
-  recurrent pages were copied from the null block, and vLLM then resumes
-  from those bytes. What they are is undefined: LMCache's retrieve loads
-  every chunk of a hit (`lmcache_driven_transfer.py:1432-1435`), which can
-  write earlier chunks' recurrent pages into the null block. A consumer that requires a snapshot (the reuse rule
-  below) reports fewer hits than LMCache would.
+  (`lmcache/v1/multiprocess/config.py:401-407`): every chunk object holds the
+  chunk's KV and its recurrent pages, whether or not they hold a snapshot
+  (where they do not, LMCache copies the null block), so every write of an id
+  has one size. Its lookup does not check for a snapshot
+  (`kv_layer_groups.py:602-639`), so a hit can end at a chunk whose recurrent
+  pages were copied from the null block, and vLLM then resumes from those
+  bytes. What they are is undefined: with this layout LMCache's retrieve loads
+  every chunk of the hit that vLLM's local cache does not already cover
+  (`lmcache_driven_transfer.py:1434-1437`), which can write earlier chunks'
+  recurrent pages into the null block. A consumer that requires a snapshot (the
+  reuse rule below) reports fewer hits than LMCache would.
 - `--state-mode steps` (default): vLLM keeps the state at the end of each
   scheduler step that ends on a block boundary (`vllm/config/cache.py:190-198`),
   and LMCache stores each step's completed chunks after the step, so a chunk
@@ -640,18 +641,18 @@ source. Nobody has run LMCache to check them.
   `per-chunk` one at every chunk (an upper bound); neither is what vLLM's
   align mode does.
 - `--max-num-batched-tokens` defaults to `2 × block - 1` (1,087 for
-  Qwen3-Next-80B at TP 1), the value LMCache v0.5.5 recommends in its
-  recipes for Qwen3.5, 3.6 and 3.8 (`docs/source/recipes/qwen3_5.rst:92-104`)
-  and Kimi-Linear (`kimi_linear.rst:71-73`). Its general guide for hybrid
-  models uses `block` (`docs/source/mp/hybrid_models.rst:231-252`), which
-  places the same snapshots: each step advances one block, so every chunk
-  through the prompt's last block boundary holds one. A deployment that sets
-  no budget runs with vLLM's server default; pass it: 16384 on GPUs of
-  160 GiB or more, 8192 on GPUs of 70 GiB or more that are not A100s, and
-  2048 otherwise (`vllm/engine/arg_utils.py:2858-2887`). Qwen3-Next-80B's
-  bfloat16 weights take about 149 GiB, so one GPU that holds it at TP 1 is
-  in the 160 GiB class. The budget used is recorded as
-  `kvtrace.max_num_batched_tokens` (`none` outside `steps`). A budget below one block is an error, as in LMCache
+  Qwen3-Next-80B at TP 1), the value LMCache v0.5.5 recommends in its recipes
+  for Qwen3.5, 3.6 and 3.8 (`docs/source/recipes/qwen3_5.rst:92-104`) and
+  Kimi-Linear (`kimi_linear.rst:71-73`). Its general guide for hybrid models
+  uses `block` (`docs/source/mp/hybrid_models.rst:231-252`), which places the
+  same snapshots: each step advances one block, so every chunk through the
+  prompt's last block boundary holds one. A deployment that sets no budget runs
+  with vLLM's server default; pass it: 16384 on GPUs of 160 GiB or more, 8192
+  on GPUs of 70 GiB or more that are not A100s, and 2048 otherwise
+  (`vllm/engine/arg_utils.py:2858-2887`). Qwen3-Next-80B's bfloat16 weights
+  take about 149 GiB, so one GPU that holds it at TP 1 is in the 160 GiB class.
+  The budget used is recorded as `kvtrace.max_num_batched_tokens` (`none`
+  outside `steps`). A budget below one block is an error, as in LMCache
   (`lmcache/integration/vllm/lmcache_mp_connector.py:332-340`).
 
 Worked example, Qwen3-Next-80B at TP 1 with 544-token chunks: KV 544 ×
@@ -666,8 +667,8 @@ Not modelled:
 - Other requests in the same scheduler step. They share
   `max_num_batched_tokens`, so a request's steps can be shorter than alone
   and its snapshots fall elsewhere; that depends on the whole batch, not on
-  the request. With the default budget a step is one block or none, so
-  sharing does not move the snapshots.
+  the request. With the default budget a step is one block, the tail after
+  the last block boundary, or none, so sharing does not move the snapshots.
 - A hit in the remote store: `kv expand` starts each request's prefill at
   its first chunk in the file. A replayer that finds a hit passes it as
   `Prefill::hit_chunks` to `ObjectMapper::objects_with`, which places the
@@ -776,16 +777,16 @@ Which stored objects a later request can reuse is up to the consumer:
   so without recurrent state the usable prefix is the minimum over ranks.
   MLA models have one storing rank (the first).
 - For a model without recurrent state, the whole present prefix is usable.
-- For a hybrid model, a prefix is usable only through the last present
-  chunk whose stored object carries state: the linear-attention layers need
-  the state where computation resumes. kvtrace's `ObjectMapper::lookup_ids`
-  gives the ids to probe at a chunk: with `combined` the one id, and the
-  consumer must remember whether the write that stored it carried state
-  (`KvObject::kind`, `ObjectKind::carries_state()`); with `separate` the KV
-  id and the state id. With `separate`, a prefix of n chunks is usable when
-  the KV ids of chunks 1 to n and the state id of chunk n are present on
+- For a hybrid model, a prefix is usable only through the last present chunk
+  whose stored object carries state: the linear-attention layers need the state
+  where computation resumes. kvtrace's `ObjectMapper::lookup_ids` gives the ids
+  to probe at a chunk: with `combined` the one id, and the consumer must
+  remember whether the write that stored it carried state (`KvObject::kind`,
+  `ObjectKind::carries_state()`); with `separate` the KV id and the state id.
+  With `separate`, a prefix of n chunks is usable when the KV ids of its first
+  n chunks and the state id of the n-th (`chunk_index` n - 1) are present on
   every storing rank, and the hit is the largest such n. That is not the
-  minimum of the ranks' own usable prefixes: with the state at chunk 5 on
+  minimum of the ranks' own usable prefixes: with the state only at chunk 5 on
   one rank and only at chunk 3 on another, there is no hit.
 - Chunks that are present but not resumable: under SET they are not
   rewritten (they are inside the lookup's prefix hit); under
@@ -1052,19 +1053,19 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   returns the per-rank **`Sharding`**; **`hybrid_layout(chunk_tokens)`**
   gives a hybrid model's **`HybridLayout`** (vLLM's block size and the
   recurrent pages a rank stores per chunk).
-- **`ObjectMapper`** (`objects`) — built from a `Geometry` and a chunk
-  length; `objects(&chunks)` yields each **`KvObject`** of a request (`obj_id`,
-  `size`, `rank`, `kind`, `chunk_index`; for a version 2 request,
-  `chunk_index` counts from the start of the suffix, and the prompt position
-  is `local_chunks + chunk_index`) in prefix order: the objects the
-  request writes. For a hybrid model in `steps` mode use
-  **`objects_with(&chunks, prefill)`**: a **`Prefill`** (`first_chunk`,
-  `hit_chunks`, `prompt_tokens`; `Prefill::of(&request)` for a request with
-  no hit) places the chunks in the prompt, which decides where snapshots
-  fall; `objects` assumes the prompt is exactly the chunks, with no hit.
-  `max_num_batched_tokens()` gives the step budget used. **`lookup_ids(chunk, rank)`** gives the ids a lookup
-  probes. **`obj_id()`**, **`obj_id_fields()`**, `SLOT_CHUNK`/`SLOT_STATE`
-  and **`ObjectKind::key_slot()`** describe the id layout;
+- **`ObjectMapper`** (`objects`) — built from a `Geometry` and a chunk length;
+  `objects(&chunks)` yields each **`KvObject`** of a request (`obj_id`, `size`,
+  `rank`, `kind`, `chunk_index`; for a version 2 request, `chunk_index` counts
+  from the start of the suffix, and the prompt position is `local_chunks +
+  chunk_index`) in prefix order: the objects the request writes. For a hybrid
+  model in `steps` mode use **`objects_with(&chunks, prefill)`**: a
+  **`Prefill`** (`first_chunk`, `hit_chunks`, `prompt_tokens`;
+  `Prefill::of(&request)` for a request with no hit) places the chunks in the
+  prompt, which decides where snapshots fall; `objects` assumes the prompt is
+  exactly the chunks, with no hit. `max_num_batched_tokens()` gives the step
+  budget used. **`lookup_ids(chunk, rank)`** gives the ids a lookup probes.
+  **`obj_id()`**, **`obj_id_fields()`**, `SLOT_CHUNK`/`SLOT_STATE` and
+  **`ObjectKind::key_slot()`** describe the id layout;
   **`ObjectKind::carries_state()`** marks the writes where a hybrid model's
   prefix can resume.
 - **`mooncake::convert_mooncake()`** — Mooncake JSON lines to a request

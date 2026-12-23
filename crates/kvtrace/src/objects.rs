@@ -66,8 +66,8 @@
 //! * Other requests in a scheduler step. They share
 //!   `max_num_batched_tokens`, so a request's steps can be shorter than
 //!   alone and its snapshots fall elsewhere; that depends on the whole
-//!   batch. With the default budget a step is one block or none, so sharing
-//!   does not move the snapshots.
+//!   batch. With the default budget a step is one block, the tail after the
+//!   last block boundary, or none, so sharing does not move the snapshots.
 //! * A hit in the remote store, unless the consumer passes it
 //!   ([`Prefill::hit_chunks`]): `kv expand` starts each prefill at the
 //!   request's first chunk given.
@@ -195,23 +195,23 @@
 //! * For a model without recurrent state, the whole present prefix is
 //!   usable.
 //! * For a hybrid model, a prefix is usable only through the last present
-//!   chunk whose stored object carries a snapshot: the linear-attention
-//!   layers need the state where computation resumes, so a prefix that ends
-//!   at a chunk without one cannot be resumed from. [`ObjectMapper::lookup_ids`]
+//!   chunk whose stored object carries a snapshot: the linear-attention layers
+//!   need the state where computation resumes, so a prefix that ends at a
+//!   chunk without one cannot be resumed from. [`ObjectMapper::lookup_ids`]
 //!   gives the ids to probe at a chunk. Combined: the one id; whether the
 //!   object stored there carries a snapshot depends on the write that stored
 //!   it, so the consumer must remember it ([`KvObject::kind`],
-//!   [`ObjectKind::carries_state`]). Separate: the KV id and the state id;
-//!   a prefix of `n` chunks is usable when the KV ids of chunks 1 to `n`
-//!   and the state id of chunk `n` are present on every storing rank, and
-//!   the hit is the largest such `n`. That is LMCache's rule
-//!   (`lmcache/v1/distributed/bitmap_ops/fold.py:1-31`, `79-91`), and not
-//!   the minimum of the ranks' own usable prefixes: with the state at chunk
-//!   5 on one rank and only at chunk 3 on another, there is no hit.
-//!   With the combined layout LMCache's lookup treats the one object group
-//!   as full attention and does not check for a snapshot
-//!   (`kv_layer_groups.py:602-639`, `get_attn_desc`), so its hit can end at
-//!   a chunk whose pages are the null block.
+//!   [`ObjectKind::carries_state`]). Separate: the KV id and the state id; a
+//!   prefix of `n` chunks is usable when the KV ids of its first `n` chunks
+//!   and the state id of the `n`-th (`chunk_index` `n - 1`) are present on
+//!   every storing rank, and the hit is the largest such `n`. That is
+//!   LMCache's rule (`lmcache/v1/distributed/bitmap_ops/fold.py:1-31`,
+//!   `79-91`), and not the minimum of the ranks' own usable prefixes: with the
+//!   state only at chunk 5 on one rank and only at chunk 3 on another, there
+//!   is no hit. With the combined layout LMCache's lookup treats the one
+//!   object group as full attention and does not check for a snapshot
+//!   (`kv_layer_groups.py:602-639`, `get_attn_desc`), so its hit can end at a
+//!   chunk whose pages are the null block.
 //!
 //! Under [`StateMode::PerRequest`] a request's snapshot sits on its own last
 //! chunk, so a later request with a longer prompt can resume through that
@@ -499,7 +499,7 @@ impl ObjectMapper {
     /// can resume at the chunk only if its stored object carries state: with
     /// the combined layout the consumer knows that from the write that
     /// stored [`LookupIds::object`]; with the separate layout
-    /// [`LookupIds::state`] must be present. See the
+    /// [`LookupIds::state`] must be present on every storing rank. See the
     /// [module docs](self#reuse).
     ///
     /// Errors if `chunk` does not fit 48 bits or `rank` is not a storing
@@ -562,8 +562,9 @@ impl ObjectMapper {
     /// boundaries. This takes the step budget as the request's own: with
     /// other requests in the batch, a step gets what is left of
     /// `max_num_batched_tokens` after them (`scheduler.py:680-683`), so its
-    /// steps are shorter and fall elsewhere, which a request alone does not
-    /// determine. The stop for fine-grained prefix hits is off by default.
+    /// steps can be shorter and fall elsewhere, which a request alone does
+    /// not determine. With the default budget sharing does not move the
+    /// snapshots. The stop for fine-grained prefix hits is off by default.
     /// The shared-prefix junction stop is on, rounded down to a block
     /// (`scheduler.py:496-507`), and depends on vLLM's local cache, so it is
     /// not modelled.
