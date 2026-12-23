@@ -486,14 +486,17 @@ options, rounded down. A capacity that is not 0 but holds less than one
 chunk is refused. The derived chunk capacities are printed and recorded
 in the output (`kvtrace.tiers.*_chunks`).
 
-The model treats every request as taking no time: each is served
-completely, in arrival order, before the next on its instance, and nothing
-is pinned between requests (`kvtrace.tiers.duration = zero`). The remote
-holds every chunk ever stored. Zero duration overstates local hits
-(approximation A1); the unbounded remote understates them, because a chunk
-a finite remote evicted would be stored again into the local tiers (A5).
-The design document lists these and the other approximations (A1 to A10)
-with the direction of their error.
+The model treats every request as taking no time: each is served completely,
+in arrival order, before the next on its instance, and nothing is pinned
+between requests (`kvtrace.tiers.duration = zero`). The remote holds every
+chunk ever stored. Zero duration can move local hits and remote traffic
+either way (approximation A1). The unbounded remote overstates GETs and the
+EXISTS requests of LMCache's lookup (the first of two possible rounds), and
+understates PUTs, because a finite remote evicts chunks, which are then
+stored again (A5). On the public Mooncake traces,
+[`experiments/local-tiers`](experiments/local-tiers/README.md) measures both
+in a model. The design document lists these and the other approximations (A1
+to A10) with the direction of their error.
 
 Refused, with no output written: an input that is already version 2,
 hybrid geometry (the model covers LMCache's in-process connector, which
