@@ -1,10 +1,11 @@
 # Local cache tiers in front of the remote KV store
 
-Status: partly implemented. `crates/kvtrace/src/tiers.rs` has the tiers and
-steps 2 to 8 for one instance, `crates/kvtrace/src/format.rs` has format
-version 2, and `kv expand` checks its geometry against a version 2 file's. The
-routers, the filter driver and the CLI are not implemented. Tracks GitHub
-issue #16.
+Status: implemented except the validation run (T7). `crates/kvtrace/src/tiers.rs`
+has the tiers, steps 2 to 8 for one instance, the shared remote and
+`Cluster` (steps 1 to 8); `crates/kvtrace/src/router.rs` has the routers;
+`crates/kvtrace/src/filter.rs` has the file driver, which `cachesim kv tiers`
+runs; `crates/kvtrace/src/format.rs` has format version 2; and `kv expand`
+checks its geometry against a version 2 file's. Tracks GitHub issue #16.
 
 `convert -f mooncake` followed by `kv expand` sends every request's full-chunk
 prefix to the remote store. A serving engine first serves what it can from

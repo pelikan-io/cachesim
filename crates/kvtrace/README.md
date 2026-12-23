@@ -13,8 +13,13 @@ KV-cache traces for LLM serving, used by
   `ObjectMapper::objects` yields each KV-cache object's id, size, rank, kind
   and chunk index, in prefix order. A load generator and the simulator get
   the same keys and sizes from it.
-- A converter from the public Mooncake trace (FAST '25) to the request
-  format.
+- Converters from the public Mooncake trace (FAST '25) and the
+  Qwen-Bailian usage traces to the request format.
+- A model of a serving engine's local cache tiers (vLLM's GPU prefix cache,
+  LMCache's CPU and disk backends) for one or more instances that share a
+  remote store, with round-robin, session and prefix routers, and
+  `filter_to_parquet`, which writes the requests as they reach the remote
+  store (format version 2).
 
 The `hf-fetch` feature (on by default) adds `hf::fetch_config`, which
 downloads a model's `config.json` from Hugging Face. With
