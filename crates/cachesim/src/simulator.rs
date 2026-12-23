@@ -779,9 +779,9 @@ mod tests {
         // Each engine uses a policy that gives the same result on every run.
         // segcache's default fifo ranks segments by creation time on a clock
         // with one-second resolution, so a run that crosses a second boundary
-        // evicts in a different order. util ranks by live bytes; with 8
-        // segments it reranks on every eviction, so its once-a-second rerank
-        // timer never changes the order.
+        // can evict in a different order. util ranks by live bytes; with 8
+        // segments it reranks on every eviction, so its time-based rerank
+        // never changes the order.
         let seg = SimConfig {
             cache_size: 128 * 1024,
             segment_size: 16 * 1024,
