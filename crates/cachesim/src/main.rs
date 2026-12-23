@@ -516,13 +516,10 @@ const VLLM_KERNEL_ALIGNMENT: u64 = 16;
 /// length is not a multiple of the block size vLLM would use, which LMCache
 /// requires. `from_mooncake` is true for a trace from `convert -f mooncake`,
 /// which accepts any even chunk length, so the warning can name one.
-/// `filtered` is true for a trace written by `kv tiers`, which has to be
-/// filtered again after conversion.
 fn chunk_size_warning(
     g: &Geometry,
     chunk_tokens: u64,
     from_mooncake: bool,
-    filtered: bool,
 ) -> Result<Option<String>, cachesim::Error> {
     // An invalid tp is an error, reported before any warning.
     g.sharding()?;
@@ -546,9 +543,6 @@ fn chunk_size_warning(
             " `cachesim convert -f mooncake --chunk-tokens {valid}` writes a trace at a valid \
              chunk length."
         ));
-        if filtered {
-            w.push_str(" Run `cachesim kv tiers` again on the converted trace.");
-        }
     }
     w.push_str(&format!(
         " Objects are sized for {chunk_tokens}-token chunks anyway."
@@ -570,12 +564,6 @@ fn mooncake_chunk_tokens(block: u64) -> u64 {
 /// `kvtrace.source.format` metadata.
 fn from_mooncake(meta: &std::collections::BTreeMap<String, String>) -> bool {
     meta.get("kvtrace.source.format").map(String::as_str) == Some("mooncake")
-}
-
-/// Whether a request trace was written by `kv tiers`, from its
-/// `kvtrace.tiers.*` metadata.
-fn is_filtered(meta: &std::collections::BTreeMap<String, String>) -> bool {
-    meta.keys().any(|k| k.starts_with("kvtrace.tiers."))
 }
 
 /// Reject chunk options given with a format that does not take them.
@@ -1235,11 +1223,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Expanding request trace …");
             let reader = cachesim::kvtrace::RequestReader::open(&input)?;
             let from_mooncake = from_mooncake(reader.metadata());
-            let filtered = is_filtered(reader.metadata());
             let chunk_tokens = u64::from(reader.chunk_tokens());
+            // `kv tiers` refuses hybrid models, so `expand_to_parquet`
+            // refuses one for a filtered file, whatever its chunk length.
+            let filtered = reader.version() == 2;
             drop(reader);
-            if let Some(w) = chunk_size_warning(&g, chunk_tokens, from_mooncake, filtered)? {
-                eprintln!("{w}");
+            if let Some(w) = chunk_size_warning(&g, chunk_tokens, from_mooncake)? {
+                if !filtered {
+                    eprintln!("{w}");
+                }
             }
             eprintln!(
                 "  KV bytes/token: {}, state bytes/sequence: {}, tp: {}, mla: {}",
@@ -1534,7 +1526,7 @@ mod tests {
         let mut g = expand_args(&["--model-config", cfg, "--tp", "8"])
             .geometry()
             .unwrap();
-        let w = chunk_size_warning(&g, 256, false, false).unwrap().unwrap();
+        let w = chunk_size_warning(&g, 256, false).unwrap().unwrap();
         assert!(
             w.contains("chunk_tokens 256 is not a multiple of 400")
                 && w.contains("smallest valid chunk is 400 tokens")
@@ -1543,19 +1535,14 @@ mod tests {
         );
         // From a Mooncake trace the warning names a chunk length the
         // converter accepts: 400 is even.
-        let w = chunk_size_warning(&g, 256, true, false).unwrap().unwrap();
+        let w = chunk_size_warning(&g, 256, true).unwrap().unwrap();
         assert!(
             w.contains("convert -f mooncake --chunk-tokens 400") && !w.contains("no chunk length"),
             "{w}"
         );
-        assert!(chunk_size_warning(&g, 800, false, false).unwrap().is_none());
-        // A filtered trace must be filtered again after conversion.
-        let w = chunk_size_warning(&g, 256, true, true).unwrap().unwrap();
-        assert!(w.contains("`cachesim kv tiers` again"), "{w}");
-        let plain = chunk_size_warning(&g, 256, true, false).unwrap().unwrap();
-        assert!(!plain.contains("kv tiers"), "{plain}");
+        assert!(chunk_size_warning(&g, 800, false).unwrap().is_none());
         g.tp = 1;
-        let w = chunk_size_warning(&g, 256, true, false).unwrap().unwrap();
+        let w = chunk_size_warning(&g, 256, true).unwrap().unwrap();
         assert!(w.contains("--chunk-tokens 784"), "{w}");
         // An even block is named as is.
         let mut h = cachesim::kvtrace::ModelSizes::explicit(10, 1000);
@@ -1570,32 +1557,17 @@ mod tests {
         });
         let small = Geometry::new(h);
         assert_eq!(small.vllm_block_size(VLLM_KERNEL_ALIGNMENT), Some(64));
-        let w = chunk_size_warning(&small, 48, true, false)
-            .unwrap()
-            .unwrap();
+        let w = chunk_size_warning(&small, 48, true).unwrap().unwrap();
         assert!(w.contains("--chunk-tokens 64"), "{w}");
         // An invalid tp is an error, not a warning.
         g.tp = 3;
-        let err = chunk_size_warning(&g, 256, true, false)
-            .unwrap_err()
-            .to_string();
+        let err = chunk_size_warning(&g, 256, true).unwrap_err().to_string();
         assert!(err.contains("KV heads"), "{err}");
         // Dense: no warning.
         let g = expand_args(&["--kv-bytes-per-token", "10"])
             .geometry()
             .unwrap();
-        assert!(chunk_size_warning(&g, 256, true, false).unwrap().is_none());
-    }
-
-    #[test]
-    fn filtered_traces_are_recognised_by_their_tiers_keys() {
-        let meta = |k: &str| {
-            [(k.to_string(), "1".to_string())]
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        assert!(is_filtered(&meta("kvtrace.tiers.gpu_chunks")));
-        assert!(!is_filtered(&meta("kvtrace.source.format")));
+        assert!(chunk_size_warning(&g, 256, true).unwrap().is_none());
     }
 
     #[test]

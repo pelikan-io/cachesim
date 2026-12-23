@@ -294,7 +294,7 @@ pub struct MooncakeSummary {
     pub input_short_of_blocks: u64,
 }
 
-/// Predecessor recorded for a request's first chunk.
+/// Predecessor recorded for a request's first block.
 const NO_PREDECESSOR: u64 = u64::MAX;
 
 /// Record each block hash id's predecessor and position in `seen`, and fail
@@ -707,9 +707,11 @@ mod tests {
         let e = convert_lines(1024, &mid).unwrap_err().to_string();
         assert!(e.contains("line 2") && e.contains("block hash id 4"), "{e}");
         assert!(convert_lines(256, &mid).is_ok());
-        // A block after the last full chunk is checked too: no chunk ends in it.
-        let tail: [(i64, &[u64]); 2] = [(1100, &[1, 2, 3]), (1100, &[8, 2, 3])];
-        assert!(convert_lines(544, &tail).is_err());
+        // Block 2 is after the last full chunk: 1087 tokens hold one chunk of
+        // 544, which ends in block 1.
+        let tail: [(i64, &[u64]); 2] = [(1087, &[1, 2, 3]), (1087, &[1, 4, 3])];
+        let e = convert_lines(544, &tail).unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("block hash id 3"), "{e}");
     }
 
     #[test]

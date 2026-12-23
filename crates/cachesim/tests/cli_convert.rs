@@ -126,3 +126,32 @@ fn convert_mooncake_refuses_an_odd_chunk_length() {
     );
     assert!(!ok && err.contains("even"), "{err}");
 }
+
+/// `kv tiers` refuses hybrid models, so a filtered file is refused for one.
+/// The error is about the geometry, with no chunk length advice before it.
+#[test]
+fn kv_expand_of_a_filtered_trace_gives_no_chunk_length_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let trace = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mooncake/trace.jsonl"
+    );
+    let cfg = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/models/qwen3-next-80b-a3b.json"
+    );
+    let convert = ["convert", "-f", "mooncake", "-i", trace, "-o", "r.parquet"];
+    let (ok, err) = run(d, &convert);
+    assert!(ok, "{err}");
+    let tiers = "kv tiers -i r.parquet -o f.parquet --kv-bytes-per-token 24576 \
+                 --gpu-capacity-tokens 0";
+    let (ok, err) = run(d, &tiers.split(' ').collect::<Vec<_>>());
+    assert!(ok, "{err}");
+    let expand = ["kv", "expand", "-i", "f.parquet", "-o", "o.parquet"];
+    let (ok, err) = run(d, &[&expand[..], &["--model-config", cfg]].concat());
+    assert!(!ok, "{err}");
+    assert!(err.contains("was filtered for"), "{err}");
+    assert!(!err.contains("warning: chunk_tokens"), "{err}");
+    assert!(!d.join("o.parquet").exists());
+}
