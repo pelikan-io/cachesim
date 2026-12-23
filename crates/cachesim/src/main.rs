@@ -538,11 +538,7 @@ fn chunk_size_warning(
     );
     if from_mooncake {
         // The converter needs an even chunk length.
-        let valid = if block.is_multiple_of(2) {
-            block
-        } else {
-            block * 2
-        };
+        let valid = mooncake_chunk_tokens(block);
         w.push_str(&format!(
             " `cachesim convert -f mooncake --chunk-tokens {valid}` writes a trace at a valid \
              chunk length."
@@ -552,6 +548,16 @@ fn chunk_size_warning(
         " Objects are sized for {chunk_tokens}-token chunks anyway."
     ));
     Ok(Some(w))
+}
+
+/// The smallest chunk length `convert -f mooncake` accepts that is a multiple
+/// of `block`: it must be even.
+fn mooncake_chunk_tokens(block: u64) -> u64 {
+    if block.is_multiple_of(2) {
+        block
+    } else {
+        block * 2
+    }
 }
 
 /// Whether a request trace came from `convert -f mooncake`, from its
@@ -1557,6 +1563,12 @@ mod tests {
             .geometry()
             .unwrap();
         assert!(chunk_size_warning(&g, 256, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn mooncake_chunk_length_is_even() {
+        assert_eq!(mooncake_chunk_tokens(544), 544);
+        assert_eq!(mooncake_chunk_tokens(5), 10);
     }
 
     #[test]
