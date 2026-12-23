@@ -283,9 +283,15 @@ A Mooncake trace (FAST '25) is JSON lines, one request per line:
 ```
 
 `timestamp` is in milliseconds. Each `hash_ids` entry names one 512-token
-prompt block; equal ids mean equal prefix content. Each block is split into
-`512 / --chunk-tokens` chunks (default 256 tokens, as in LMCache v0.5.5), and
-chunk `c` of block `h` has id `h << 8 | c`. Only full chunks are kept, as
+prompt block; equal ids mean equal prefix content. The prompt is cut into
+chunks of `--chunk-tokens` tokens (default 256, as in LMCache v0.5.5),
+whether or not the length divides 512. For a request whose blocks hold `T`
+tokens in total (below), chunk `j` exists when `(j + 1) * C <= T`, with `C`
+the chunk length. Its last token is `e = (j + 1) * C - 1` and its id is
+`h[e / 512] << 8 | (e % 512) / gcd(C, 512)`, where `h` is the request's
+`hash_ids`; for a `C` that divides 512 that is `h << 8 | c` for sub-chunk `c`
+of block `h`. An odd `C` is refused, because the id has room for 256 offsets
+per block. Only full chunks are kept, as
 LMCache does by default (`save_unfull_chunk = False`). Every block but the
 last holds 512 tokens; the last holds `input_length - 512 * (n - 1)`, clamped
 to 1..512, because `input_length` and `hash_ids` can disagree:
@@ -310,6 +316,18 @@ At 256 tokens per chunk only sub-chunk 0 of such a block is full, and the
 later full-chunk reads affected are: conversation 14,844 of 559,542 (2.7%),
 toolagent 21,254 of 782,217 (2.7%), synthetic 3,001 of 237,347 (1.3%).
 Smaller chunks give more affected sub-chunks per block.
+
+At a length that does not divide 512 (such as 544) a chunk is keyed on the
+block holding its last token. The trace shows sharing only in 512-token
+steps, so a chunk whose last token lies in a block that two requests do not
+share misses even when the tokens up to the chunk's end agree, and reuse is
+undercounted. No figure is given for these lengths. The converter also
+checks, while reading, that each chunk id has one predecessor and one
+position in the request, which is what makes an id name a whole prefix; it
+holds on the three public traces. It fails naming the line when an id
+appears with a different predecessor or position, and keeps one entry per
+distinct id in memory to do so. At a length that divides 512 nothing is
+checked.
 
 The input must be an uncompressed regular file: directories, pipes and
 `.zst`/`.zstd`/`.gz` files (any letter case) are rejected; decompress first.
@@ -572,10 +590,9 @@ The hybrid sizing is a simplified model, not LMCache v0.5.5's layout:
   Qwen3.8-27B at TP 8 (784 at TP 1), so 256-token chunks are not valid for
   them. `kv expand` warns on stderr when `chunk_tokens` is not a multiple
   of the block size and names the smallest valid chunk; when the request
-  trace came from Mooncake, whose chunk lengths must divide 512, and no
-  such length is a multiple of the block size (true for all four values
-  above), the warning says no Mooncake chunk length is valid for the model
-  at that TP. It still sizes objects for the trace's chunk length, and an
+  trace came from Mooncake, the warning gives the `convert -f mooncake
+  --chunk-tokens` value to use (544 for Qwen3-Next-80B at TP 1; the
+  converter accepts any even chunk length). It still sizes objects for the trace's chunk length, and an
   invalid TP is reported as an error before any warning. At a valid chunk of k blocks, each
   recurrent object holds k pages per linear layer, each padded to the
   attention page size (`platforms/interface.py:1006-1009`); this model has
@@ -1144,7 +1161,7 @@ The output may not be the input file.
 Request trace option (`-f mooncake`, `-f bailian`):
 
 ```
-    --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: divides 512,
+    --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: even,
                                  Bailian: a multiple of 16
 ```
 
