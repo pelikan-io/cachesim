@@ -386,8 +386,8 @@ With requests of at most 142 chunks, no conversation request writes more
 than 140 chunks, the shared prefix stays, and conversation gives 22,691 with
 and without the GPU. With 143-chunk requests the largest write is 141:
 `c[0]` stays but `c[1]` is evicted once, which halves the GPU-on figure.
-With 144-chunk requests one write of 142 chunks, the tier's size, evicts
-`c[0]`, and the figure halves again. Toolagent's GPU-on figure is low already
+With 144-chunk requests the largest write is 142, the tier's size, `c[0]` is
+evicted once, and the figure halves again. Toolagent's GPU-on figure is low already
 at 100 chunks, where the largest write is 98: requests with its other
 prefixes write between two lookups of a given prefix, so the prefixes evict
 each other.
