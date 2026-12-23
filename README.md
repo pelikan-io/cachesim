@@ -1293,9 +1293,29 @@ power and whether it was derived or given. A size with failed inserts prints a
 warning on stderr with the count, its share of all inserts and the cause; the
 warning is not part of the table or the CSV.
 
-Segcache with `fifo` or `random` eviction, and cuckoo, give slightly different
-hit counts from run to run when the cache is smaller than the working set. The
-oracle gives the same result every time.
+Segcache and cuckoo can give different hit counts from run to run on the same
+trace and options once they evict or expire objects. Eviction can happen in a
+cache larger than the working set: overwritten objects take segcache space
+until their segment is evicted, and cuckoo evicts when it cannot free one of
+an object's four slots.
+
+- Segcache `fifo` and `cte` rank segments by creation time, read from a clock
+  with one-second resolution. Segments created in the same second tie, so the
+  eviction order depends on where the run's second boundaries fall.
+- Segcache `s3-fifo` uses the same clock to find the oldest segment of a pool.
+  Its results can vary when it evicts from the main pool, or when the trace
+  has several TTLs.
+- Segcache `random` and cuckoo `random` (the cuckoo default) draw from a
+  generator seeded from system entropy. So does segcache `random-fifo`, but it
+  draws only the TTL bucket, so the draw matters only with more than one TTL.
+- Segcache `util` ranks segments by live bytes. With more than 8 segments it
+  does not rerank on every eviction, and it also reranks when at least two
+  seconds have passed on that clock, so its results can vary.
+
+Without TTLs, segcache `none` and `random-fifo` and cuckoo `expire` give the
+same result every time. TTL expiry in both engines uses wall time, so a run
+with TTLs, from the trace or `--default-ttl`, can vary under any policy. The
+oracle ignores TTLs and gives the same result every time.
 
 ### Simulate options
 
