@@ -424,12 +424,13 @@ impl TiersMetadata {
             )));
         }
         let state_mode = match req("geometry.state_mode")?.as_str() {
+            "steps" => StateMode::Steps,
             "per-request" => StateMode::PerRequest,
             "per-chunk" => StateMode::PerChunk,
             v => {
                 return Err(Error::InvalidFormat(format!(
-                    "kvtrace: {KEY_TIERS_PREFIX}geometry.state_mode {v:?} is not per-request \
-                     or per-chunk"
+                    "kvtrace: {KEY_TIERS_PREFIX}geometry.state_mode {v:?} is not steps, \
+                     per-request or per-chunk"
                 )))
             }
         };

@@ -265,6 +265,37 @@ pub struct LookupIds {
     pub state: Option<u64>,
 }
 
+/// Where a request's prefill starts and how long its prompt is, for
+/// [`StateMode::Steps`]; see [`ObjectMapper::objects_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Prefill {
+    /// Prompt position (in chunks) of the first chunk given: 0 for a version
+    /// 1 request, [`Request::local_chunks`](crate::Request::local_chunks)
+    /// for a version 2 one.
+    pub first_chunk: u64,
+    /// Chunks at the start of those given that the request finds in a cache
+    /// and does not compute. Its prefill starts after them, and they carry
+    /// no snapshot from this request.
+    pub hit_chunks: u64,
+    /// Prompt length in tokens ([`Request::input_tokens`](crate::Request::input_tokens)).
+    /// A value below the tokens of the full chunks counts as those.
+    pub prompt_tokens: u64,
+}
+
+impl Prefill {
+    /// A request's prefill as `kv expand` writes it: from its first chunk
+    /// given, with no hit. A version 2 file's local tiers' hit precedes its
+    /// chunks, so its prefill starts at prompt chunk
+    /// [`Request::local_chunks`](crate::Request::local_chunks).
+    pub fn of(request: &crate::Request) -> Self {
+        Self {
+            first_chunk: u64::from(request.local_chunks),
+            hit_chunks: 0,
+            prompt_tokens: u64::from(request.input_tokens),
+        }
+    }
+}
+
 /// Maps a request's chunks to objects for one geometry and chunk length.
 #[derive(Debug, Clone)]
 pub struct ObjectMapper {
@@ -272,36 +303,64 @@ pub struct ObjectMapper {
     state_mode: StateMode,
     state_layout: StateLayout,
     has_state: bool,
+    chunk_tokens: u64,
+    /// vLLM block size of a hybrid model ([`crate::HybridLayout::block_tokens`]);
+    /// `chunk_tokens` without recurrent state.
+    block_tokens: u64,
+    /// Tokens one scheduler step advances a prefill by: the step budget
+    /// rounded down to whole blocks.
+    step_tokens: u64,
     kv_size: u64,
-    kv_with_state_size: u64,
+    /// Recurrent pages one rank stores per chunk ([`crate::HybridLayout::state_bytes`]);
+    /// 0 without recurrent state.
+    state_size: u64,
 }
 
 impl ObjectMapper {
-    /// Check the geometry ([`Geometry::sharding`]) and compute the object
-    /// sizes for chunks of `chunk_tokens` tokens. A size that overflows `u64`
-    /// is an error.
+    /// Check the geometry ([`Geometry::sharding`], [`Geometry::hybrid_layout`])
+    /// and compute the object sizes for chunks of `chunk_tokens` tokens.
+    ///
+    /// Errors: `chunk_tokens` is 0; a size overflows `u64`; for a hybrid
+    /// model, `chunk_tokens` is not a multiple of vLLM's block size
+    /// (LMCache refuses it); with [`StateMode::Steps`], the step budget
+    /// [`Geometry::max_num_batched_tokens`] is below one block (LMCache's
+    /// connector refuses it, `lmcache/integration/vllm/lmcache_mp_connector.py:332-341`,
+    /// because a step must advance a whole block).
     pub fn new(geometry: &Geometry, chunk_tokens: u64) -> Result<Self, Error> {
         if chunk_tokens == 0 {
             return Err(Error::InvalidFormat("kvtrace: chunk_tokens is 0".into()));
         }
         let sharding = geometry.sharding()?;
-        let has_state = geometry.sizes.state_bytes_per_sequence > 0;
         let kv_size = sharding
             .kv_per_token
             .checked_mul(chunk_tokens)
             .ok_or_else(overflow)?;
-        let kv_with_state_size = if has_state {
-            kv_size.checked_add(sharding.state).ok_or_else(overflow)?
-        } else {
-            kv_size
+        let layout = geometry.hybrid_layout(chunk_tokens)?;
+        let (block_tokens, state_size) = match layout {
+            Some(l) => (l.block_tokens, l.state_bytes),
+            None => (chunk_tokens, 0),
         };
+        let has_state = layout.is_some();
+        let budget = geometry.max_num_batched_tokens;
+        if has_state && geometry.state_mode == StateMode::Steps && budget < block_tokens {
+            return Err(Error::InvalidFormat(format!(
+                "kvtrace: max_num_batched_tokens {budget} is below the {block_tokens}-token \
+                 block; LMCache requires every prefill step to advance at least one block"
+            )));
+        }
+        if has_state && kv_size.checked_add(state_size).is_none() {
+            return Err(overflow());
+        }
         Ok(Self {
             sharding,
             state_mode: geometry.state_mode,
             state_layout: geometry.state_layout,
             has_state,
+            chunk_tokens,
+            block_tokens,
+            step_tokens: budget / block_tokens * block_tokens,
             kv_size,
-            kv_with_state_size,
+            state_size,
         })
     }
 
@@ -315,12 +374,33 @@ impl ObjectMapper {
         self.has_state
     }
 
+    /// vLLM's block size for a hybrid model, `None` without recurrent state.
+    pub fn block_tokens(&self) -> Option<u64> {
+        self.has_state.then_some(self.block_tokens)
+    }
+
+    /// Bytes of recurrent pages one rank stores per chunk (in the chunk's
+    /// object with the combined layout, in the state object with the
+    /// separate one); 0 without recurrent state.
+    pub fn state_size(&self) -> u64 {
+        self.state_size
+    }
+
+    /// The size of a chunk's own object (slot 0) for one rank: its KV, plus
+    /// the recurrent pages with the combined layout. Every write of it has
+    /// this size.
+    pub fn chunk_object_size(&self) -> u64 {
+        match (self.has_state, self.state_layout) {
+            (true, StateLayout::Combined) => self.kv_size + self.state_size,
+            _ => self.kv_size,
+        }
+    }
+
     /// The largest object this mapper can produce, in bytes.
     pub fn max_object_size(&self) -> u64 {
         match (self.has_state, self.state_layout) {
-            (false, _) => self.kv_size,
-            (true, StateLayout::Combined) => self.kv_with_state_size,
-            (true, StateLayout::Separate) => self.kv_size.max(self.sharding.state),
+            (true, StateLayout::Separate) => self.kv_size.max(self.state_size),
+            _ => self.chunk_object_size(),
         }
     }
 
@@ -347,9 +427,52 @@ impl ObjectMapper {
     }
 
     /// The objects a request whose full chunks are `chunks` writes, in prefix
-    /// order. Errors if a chunk id does not fit 48 bits or there are more
-    /// than `u32::MAX` chunks (a chunk index is a `u32`).
+    /// order, for a prompt of exactly those chunks computed from the first:
+    /// [`objects_with`](Self::objects_with) with a default [`Prefill`].
     pub fn objects<'a>(&'a self, chunks: &'a [u64]) -> Result<Objects<'a>, Error> {
+        self.objects_with(chunks, Prefill::default())
+    }
+
+    /// The objects a request whose full chunks are `chunks` writes, in prefix
+    /// order. `prefill` places the chunks in the prompt; only
+    /// [`StateMode::Steps`] reads it. Errors if a chunk id does not fit 48
+    /// bits or there are more than `u32::MAX` chunks (a chunk index is a
+    /// `u32`).
+    ///
+    /// # Snapshots with [`StateMode::Steps`]
+    ///
+    /// vLLM v0.31's align mode keeps a request's recurrent state at the end
+    /// of each scheduler step that ends on a block boundary
+    /// (`vllm/config/cache.py:190-198`), and LMCache stores the chunks a
+    /// step completed after the step (`lmcache/integration/vllm/lmcache_mp_metadata.py:188`
+    /// `GetStoreMetadata`), keeping each chunk's last block
+    /// ([`Geometry::hybrid_layout`]). So a chunk carries a snapshot exactly
+    /// when a step ends at its last token. For one request alone,
+    /// `Scheduler._mamba_block_aligned_split` (`vllm/v1/core/sched/scheduler.py:414-527`)
+    /// gives these steps, with `b` the block size, `B` the step budget and
+    /// `P` the prompt length:
+    ///
+    /// * A step computes up to `B` tokens; one that does not finish the
+    ///   prefill ends at a block boundary, so steps advance by
+    ///   `floor(B / b) × b` tokens from where the prefill starts (after the
+    ///   hit; a hit is whole chunks, so whole blocks).
+    /// * No step runs past `floor(P / b) × b`, the last block boundary in
+    ///   the prompt, so one step ends there; the last step ends at `P`,
+    ///   which is not cached unless it is a block boundary.
+    ///
+    /// The chunks that carry a snapshot are those whose end is one of these
+    /// boundaries. This takes the step budget as the request's own: with
+    /// other requests in the batch, a step gets what is left of
+    /// `max_num_batched_tokens` after them (`scheduler.py:680-683`), so its
+    /// steps are shorter and fall elsewhere, which a request alone does not
+    /// determine. The stops for fine-grained prefix hits and shared-prefix
+    /// junctions (`scheduler.py:483-523`) are off by default and not
+    /// modelled.
+    pub fn objects_with<'a>(
+        &'a self,
+        chunks: &'a [u64],
+        prefill: Prefill,
+    ) -> Result<Objects<'a>, Error> {
         if chunks.len() > u32::MAX as usize {
             return Err(Error::InvalidFormat(format!(
                 "kvtrace: a request has {} chunks, more than u32::MAX",
@@ -361,9 +484,28 @@ impl ObjectMapper {
                 "kvtrace: chunk id {c} does not fit the {CHUNK_ID_BITS} bits of an obj_id"
             )));
         }
+        let c = self.chunk_tokens;
+        let b = self.block_tokens;
+        let full_end = prefill
+            .first_chunk
+            .checked_add(chunks.len() as u64)
+            .and_then(|n| n.checked_mul(c))
+            .ok_or_else(overflow)?;
+        let prompt = prefill.prompt_tokens.max(full_end);
+        let start = prefill
+            .first_chunk
+            .checked_add(prefill.hit_chunks)
+            .and_then(|n| n.checked_mul(c))
+            .ok_or_else(overflow)?;
         Ok(Objects {
             mapper: self,
             chunks,
+            steps: Steps {
+                first_chunk: prefill.first_chunk,
+                hit_chunks: prefill.hit_chunks,
+                start,
+                last_boundary: prompt / b * b,
+            },
             chunk: 0,
             step: 0,
         })
@@ -371,19 +513,43 @@ impl ObjectMapper {
 
     /// `(kind, size)` of chunk `i`'s rank objects, and whether a separate
     /// state object follows them.
-    fn chunk_plan(&self, i: usize, n: usize) -> (ObjectKind, u64, bool) {
+    fn chunk_plan(&self, i: usize, n: usize, steps: &Steps) -> (ObjectKind, u64, bool) {
         let snap = self.has_state
             && match self.state_mode {
                 StateMode::PerChunk => true,
                 StateMode::PerRequest => i + 1 == n,
+                StateMode::Steps => steps.snapshot_at(i as u64, self),
             };
+        let size = self.chunk_object_size();
         match (snap, self.state_layout) {
-            (true, StateLayout::Combined) => {
-                (ObjectKind::KvWithState, self.kv_with_state_size, false)
-            }
-            (true, StateLayout::Separate) => (ObjectKind::Kv, self.kv_size, true),
-            (false, _) => (ObjectKind::Kv, self.kv_size, false),
+            (true, StateLayout::Combined) => (ObjectKind::KvWithState, size, false),
+            (true, StateLayout::Separate) => (ObjectKind::Kv, size, true),
+            (false, _) => (ObjectKind::Kv, size, false),
         }
+    }
+}
+
+/// Where a request's scheduler steps end, for [`StateMode::Steps`].
+#[derive(Debug, Clone, Copy)]
+struct Steps {
+    first_chunk: u64,
+    hit_chunks: u64,
+    /// Prompt position (tokens) where the prefill starts.
+    start: u64,
+    /// The last block boundary in the prompt.
+    last_boundary: u64,
+}
+
+impl Steps {
+    /// Whether a step ends at the end of chunk `i` of those given.
+    fn snapshot_at(&self, i: u64, m: &ObjectMapper) -> bool {
+        if i < self.hit_chunks {
+            return false;
+        }
+        // Cannot overflow: objects_with() checked the end of the last chunk.
+        let end = (self.first_chunk + i + 1) * m.chunk_tokens;
+        end == self.last_boundary
+            || (end < self.last_boundary && (end - self.start).is_multiple_of(m.step_tokens))
     }
 }
 
@@ -392,6 +558,7 @@ impl ObjectMapper {
 pub struct Objects<'a> {
     mapper: &'a ObjectMapper,
     chunks: &'a [u64],
+    steps: Steps,
     /// Index of the current chunk.
     chunk: usize,
     /// Position within the chunk: ranks `0..ranks` are its main objects,
@@ -406,7 +573,9 @@ impl Iterator for Objects<'_> {
         let ranks = self.mapper.sharding.ranks;
         loop {
             let &chunk = self.chunks.get(self.chunk)?;
-            let (kind, size, separate) = self.mapper.chunk_plan(self.chunk, self.chunks.len());
+            let (kind, size, separate) =
+                self.mapper
+                    .chunk_plan(self.chunk, self.chunks.len(), &self.steps);
             let per_chunk = if separate { 2 * ranks } else { ranks };
             if self.step >= per_chunk {
                 self.chunk += 1;
@@ -416,21 +585,17 @@ impl Iterator for Objects<'_> {
             let (kind, size, rank) = if self.step < ranks {
                 (kind, size, self.step)
             } else {
-                (
-                    ObjectKind::State,
-                    self.mapper.sharding.state,
-                    self.step - ranks,
-                )
+                (ObjectKind::State, self.mapper.state_size, self.step - ranks)
             };
             self.step += 1;
             return Some(KvObject {
-                // Chunk ids and ranks were range-checked by objects() and
+                // Chunk ids and ranks were range-checked by objects_with() and
                 // Geometry::sharding().
                 obj_id: pack(chunk, kind.key_slot(), rank),
                 size,
                 rank,
                 kind,
-                // objects() checked that the chunk count fits u32.
+                // objects_with() checked that the chunk count fits u32.
                 chunk_index: self.chunk as u32,
             });
         }
@@ -486,8 +651,9 @@ mod tests {
     }
 
     /// The chunks that carry state, by chunk index, are where a hybrid
-    /// prefix can resume: the last chunk under per-request state, every chunk
-    /// under per-chunk state, in either layout.
+    /// prefix can resume: the last chunk under per-request state and under
+    /// steps for a prompt shorter than one step, every chunk under per-chunk
+    /// state, in either layout.
     #[test]
     fn resumable_chunks_follow_the_state_mode() {
         let resumable = |mode, layout| -> Vec<u32> {
@@ -505,6 +671,7 @@ mod tests {
             idx
         };
         for layout in [StateLayout::Combined, StateLayout::Separate] {
+            assert_eq!(resumable(StateMode::Steps, layout), [2]);
             assert_eq!(resumable(StateMode::PerRequest, layout), [2]);
             assert_eq!(resumable(StateMode::PerChunk, layout), [0, 1, 2]);
         }
@@ -569,14 +736,17 @@ mod tests {
         };
         use ObjectKind::{Kv, KvWithState, State};
 
-        // per-request, combined: the last chunk carries the state.
+        // per-request, combined: the last chunk carries the state, and
+        // every chunk object holds its pages whether or not they hold a
+        // snapshot, so all are one size.
+        g.state_mode = StateMode::PerRequest;
         assert_eq!(
             rows(&g),
             [
-                (3, Kv, 0, 1280, 0),
-                (3, Kv, 1, 1280, 0),
-                (4, Kv, 0, 1280, 1),
-                (4, Kv, 1, 1280, 1),
+                (3, Kv, 0, 1780, 0),
+                (3, Kv, 1, 1780, 0),
+                (4, Kv, 0, 1780, 1),
+                (4, Kv, 1, 1780, 1),
                 (5, KvWithState, 0, 1780, 2),
                 (5, KvWithState, 1, 1780, 2),
             ]
@@ -744,7 +914,7 @@ mod tests {
     /// With B = [1, 2, 4], only per-chunk state lets it resume (at index 1).
     #[test]
     fn extending_request_reuses_the_prefix() {
-        for mode in [StateMode::PerRequest, StateMode::PerChunk] {
+        for mode in [StateMode::Steps, StateMode::PerRequest, StateMode::PerChunk] {
             for layout in [StateLayout::Combined, StateLayout::Separate] {
                 let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
                 g.tp = 2;
@@ -757,7 +927,9 @@ mod tests {
                 assert_eq!(resume_through(&store, &m, &[1, 2, 3, 4]), Some(2), "{case}");
                 let diverging = resume_through(&store, &m, &[1, 2, 4]);
                 match mode {
-                    StateMode::PerRequest => assert_eq!(diverging, None, "{case}"),
+                    StateMode::Steps | StateMode::PerRequest => {
+                        assert_eq!(diverging, None, "{case}")
+                    }
                     StateMode::PerChunk => assert_eq!(diverging, Some(1), "{case}"),
                 }
                 // Under insert-if-absent B's fill adds only chunk 4, so A's
@@ -898,15 +1070,101 @@ mod tests {
         assert!(m.lookup_ids(1, 1).is_err());
     }
 
-    /// With the combined layout, one id is written with and without state.
+    /// Explicit hybrid sizes: a chunk is one block, and every chunk object
+    /// holds the state bytes with the combined layout.
     #[test]
-    fn combined_layout_writes_one_id_at_two_sizes() {
+    fn combined_layout_writes_each_id_at_one_size() {
         let g = Geometry::new(ModelSizes::explicit(10, 1000));
         let m = ObjectMapper::new(&g, 256).unwrap();
         let a: Vec<KvObject> = m.objects(&[1, 2, 3]).unwrap().collect();
         let b: Vec<KvObject> = m.objects(&[1, 2, 3, 4]).unwrap().collect();
         assert_eq!(a[2].obj_id, b[2].obj_id);
         assert_eq!((a[2].kind, a[2].size), (ObjectKind::KvWithState, 3560));
-        assert_eq!((b[2].kind, b[2].size), (ObjectKind::Kv, 2560));
+        assert_eq!((b[2].kind, b[2].size), (ObjectKind::Kv, 3560));
+        assert_eq!(m.block_tokens(), Some(256));
+        assert_eq!(m.state_size(), 1000);
+    }
+
+    /// `(chunk index, kind)` of the objects that carry a snapshot, once per
+    /// chunk.
+    fn snapshots(m: &ObjectMapper, chunks: &[u64], prefill: Prefill) -> Vec<u32> {
+        let mut idx: Vec<u32> = m
+            .objects_with(chunks, prefill)
+            .unwrap()
+            .filter(|o| o.kind.carries_state())
+            .map(|o| o.chunk_index)
+            .collect();
+        idx.dedup();
+        idx
+    }
+
+    /// Scheduler steps with explicit sizes (block = chunk = 256 tokens) and
+    /// a 512-token budget: steps of 2 chunks from where the prefill starts,
+    /// and one at the last block boundary of the prompt.
+    #[test]
+    fn steps_place_snapshots_at_step_ends() {
+        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        g.max_num_batched_tokens = 512;
+        let m = ObjectMapper::new(&g, 256).unwrap();
+        let six = [1, 2, 3, 4, 5, 6];
+        let p = |first_chunk, hit_chunks, prompt_tokens| Prefill {
+            first_chunk,
+            hit_chunks,
+            prompt_tokens,
+        };
+        // 1536 tokens from 0: steps end at 512, 1024, 1536.
+        assert_eq!(snapshots(&m, &six, p(0, 0, 0)), [1, 3, 5]);
+        // A one-chunk hit: steps from 256 end at 768, 1280 and the last
+        // boundary 1536; the hit chunk carries none.
+        assert_eq!(snapshots(&m, &six, p(0, 1, 0)), [2, 4, 5]);
+        // The same chunks as a suffix after 1 local chunk: prompt positions
+        // shift by one chunk, steps from 256 again.
+        assert_eq!(snapshots(&m, &six[1..], p(1, 0, 0)), [1, 3, 4]);
+        // A 300-token tail holds a whole block: the last boundary is at
+        // 1792, inside the partial chunk, so the last full chunk (1536) has
+        // a snapshot only because a step ends there.
+        assert_eq!(snapshots(&m, &six, p(0, 0, 1836)), [1, 3, 5]);
+        assert_eq!(snapshots(&m, &six[..5], p(0, 0, 1536)), [1, 3]);
+        // A 1000-token budget rounds down to 3 blocks (768): steps end at
+        // 768 and 1536.
+        g.max_num_batched_tokens = 1000;
+        let m = ObjectMapper::new(&g, 256).unwrap();
+        assert_eq!(snapshots(&m, &six, p(0, 0, 0)), [2, 5]);
+        // The budget does not matter to the other modes.
+        g.state_mode = StateMode::PerRequest;
+        let m = ObjectMapper::new(&g, 256).unwrap();
+        assert_eq!(snapshots(&m, &six, p(0, 1, 2000)), [5]);
+    }
+
+    /// LMCache refuses a step budget below one block.
+    #[test]
+    fn step_budget_below_a_block_is_an_error() {
+        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        g.max_num_batched_tokens = 255;
+        let err = ObjectMapper::new(&g, 256).unwrap_err().to_string();
+        assert!(err.contains("max_num_batched_tokens 255"), "{err}");
+        // Not checked for the other modes, nor without state.
+        g.state_mode = StateMode::PerChunk;
+        assert!(ObjectMapper::new(&g, 256).is_ok());
+        let mut g = Geometry::new(ModelSizes::explicit(10, 0));
+        g.max_num_batched_tokens = 1;
+        assert!(ObjectMapper::new(&g, 256).is_ok());
+    }
+
+    /// With the separate layout a state object is written only at a chunk
+    /// with a snapshot, at the recurrent pages' size.
+    #[test]
+    fn separate_state_objects_only_at_snapshots() {
+        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        g.max_num_batched_tokens = 512;
+        g.state_layout = StateLayout::Separate;
+        let m = ObjectMapper::new(&g, 256).unwrap();
+        let state: Vec<(u32, u64)> = m
+            .objects(&[1, 2, 3, 4, 5])
+            .unwrap()
+            .filter(|o| o.kind == ObjectKind::State)
+            .map(|o| (o.chunk_index, o.size))
+            .collect();
+        assert_eq!(state, [(1, 1000), (3, 1000), (4, 1000)]);
     }
 }
