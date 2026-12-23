@@ -1276,9 +1276,20 @@ power and whether it was derived or given. A size with failed inserts prints a
 warning on stderr with the count, its share of all inserts and the cause; the
 warning is not part of the table or the CSV.
 
-Segcache with `fifo` or `random` eviction, and cuckoo, give slightly different
-hit counts from run to run when the cache is smaller than the working set. The
-oracle gives the same result every time.
+When the cache is smaller than the working set, segcache and cuckoo can give
+different hit counts from run to run on the same trace and options:
+
+- Segcache `fifo` and `cte` rank segments by creation time, read from a clock
+  with one-second resolution. Segments created in the same second tie, so the
+  eviction order depends on where the run's second boundaries fall.
+- Segcache `random` and `random-fifo`, and cuckoo `random` (the cuckoo
+  default), draw from a generator seeded from system entropy.
+- Segcache `util` ranks segments by live bytes but reranks on a one-second
+  timer, so it can vary when the cache has more than 8 segments.
+
+Segcache `none`, and cuckoo `expire` on a trace without TTLs, give the same
+result every time. So does the oracle. TTL expiry in both engines uses wall
+time, so any trace with TTLs can also vary.
 
 ### Simulate options
 
