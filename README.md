@@ -233,8 +233,8 @@ misses.
 KV-cache traces have two levels:
 
 1. A request trace (crate `kvtrace`): one row per inference request, listing
-   the ids of the request's full prefix chunks. It does not depend on a
-   model.
+   the ids of the request's full prefix chunks (in a version 2 file, the
+   ones after the local tiers' hit). It does not depend on a model.
 2. An object-level trace in the format above: one row per KV-cache object a
    request writes, sized for one model geometry (sizes, tensor parallelism,
    recurrent-state placement), as an LLM serving engine with an external KV
@@ -357,8 +357,26 @@ requests is its own session.
 | `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines) |
 | `input_tokens`  | `UInt32`               | no       | Prompt length as the source gives it                |
 | `output_tokens` | `UInt32`               | no       | Generated tokens                                    |
-| `chunks`        | `List<UInt64>`         | no       | Full prefix chunk ids, in prefix order; each < 2^48 |
+| `chunks`        | `List<UInt64>`         | no       | Full prefix chunk ids, in prefix order; each < 2^48. Version 2: a suffix of the prompt's chunks |
 | `session_id`    | `UInt64`               | yes      | Session id, for sources that need reconstruction    |
+| `local_chunks`  | `UInt32`               | no       | Version 2 only: prompt chunks the local tiers served, before `chunks` |
+| `gpu_skip_chunks` | `UInt32`             | no       | Version 2 only: chunks at the start of `chunks` the GPU holds |
+| `instance`      | `UInt32`               | no       | Version 2 only: engine instance the request was routed to |
+
+The converters write version 1. Version 2 is for a trace filtered through
+the local cache tiers (`docs/design/local-tiers.md`): `chunks` holds the
+chunks after the first `local_chunks` of the prompt (element `i` is prompt
+chunk `local_chunks + i`; an empty list means the local tiers served every
+full chunk), `input_tokens` still counts the whole prompt, and the three
+extra columns are present. `gpu_skip_chunks` is at most the length of
+`chunks` and `instance` is below `kvtrace.tiers.instances`; the writer and
+the reader check both. The reader accepts versions 1 and 2, sets the three
+fields to 0 for version 1, and refuses any other version, a version 2 file
+missing one of the three columns or the `kvtrace.tiers.*` keys, a tier
+column that is not `UInt32`, and a null in one. The version 1 writer
+refuses a request with a nonzero tier field. A reader that knows only
+version 1 refuses a version 2 file instead of reading the suffix as the
+whole prompt.
 
 Chunk ids must be below 2^48 because an object id packs the chunk id with a
 key slot and a rank into 64 bits (`chunk << 16 | slot << 12 | rank`); the
@@ -382,14 +400,31 @@ order; the three traces in kvcache-ai/Mooncake `FAST25-release/traces/`
 order.
 
 Footer key-value metadata: `kvtrace.format` = `requests`, `kvtrace.version` =
-`1`, `kvtrace.chunk_tokens` (every chunk's length), `kvtrace.max_chunks` (the
-most chunks in any request), `kvtrace.created`,
+`1` (or `2`), `kvtrace.chunk_tokens` (every chunk's length),
+`kvtrace.max_chunks` (the most chunks in any request's `chunks` list),
+`kvtrace.created`,
 `kvtrace.source.*` (source format, file name, SHA-256, block length),
 `kvtrace.converter.*` (chunk id rule, session rule, the counts above),
 `kvtrace.requests`
-and `kvtrace.chunks`.
+and `kvtrace.chunks`. A version 2 file also has `kvtrace.tiers.*`: `duration`
+(`zero`), `instances`, `router`, `router_seed`, `policy`,
+`gpu_capacity_tokens`, `cpu_bytes`, `disk_bytes`, the derived `gpu_chunks`,
+`cpu_chunks` and `disk_chunks`, and the geometry the filter used under
+`geometry.*` (`model`, `model_revision` and `model_config_sha256` when known,
+`kv_bytes_per_token`, `state_bytes_per_sequence`, `mla`, `kv_heads` when
+known, `tp`, `state_mode`, `state_layout`, and the derived `ranks` and
+`kv_bytes_per_token_per_rank`).
 
 #### Expanding to KV-cache objects (`cachesim kv expand`)
+
+A version 2 (filtered) request trace expands to rows for its `chunks` column
+only. `kv expand` refuses it unless the geometry given produces the same
+objects per chunk at the same sizes as the recorded one, because the filter
+converted byte capacities to chunks with that geometry; the model name is not
+compared. The engine does not load the first `gpu_skip_chunks` entries of
+`chunks` from the remote store, but their rows are GETs like the others, so a
+replayer that counts hit bytes overstates them. `cachesim simulate` reports
+hit and miss counts only.
 
 Objects (defaults follow LMCache v0.5.5):
 
@@ -761,10 +796,23 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
 
 ### `kvtrace` crate
 
-- **`Request`**, **`RequestWriter`**, **`RequestReader`**, **`request_schema()`**
-  (`format`) — the request trace format described above. The reader checks
+- **`Request`**, **`RequestWriter`**, **`RequestReader`**, **`request_schema()`**,
+  **`filtered_request_schema()`** (`format`) — the request trace format
+  described above. `Request` is `#[non_exhaustive]`: build one with
+  `Request::new(timestamp, req_id, input_tokens, output_tokens, chunks)`,
+  which sets `session_id` to `None` and the tier fields to 0, then set
+  fields. A struct literal or `..base` outside the crate does not compile
+  (E0639), and a pattern needs `..` (E0638). `RequestWriter::create` writes version 1;
+  `RequestWriter::create_filtered` writes version 2 with a
+  **`TiersMetadata`** (configuration, capacities and a **`TiersGeometry`**
+  from `TiersGeometry::from_geometry`). The reader checks
   `kvtrace.format`, `kvtrace.version` and `kvtrace.chunk_tokens`, rejects
-  rows out of arrival order, and exposes the footer metadata.
+  rows out of arrival order, and exposes the footer metadata, `version()`,
+  and `tiers()` (the parsed `kvtrace.tiers.*` keys of a version 2 file).
+  `open` accepts both versions, so a consumer that needs whole prompts has
+  to check `version()`. `TiersGeometry::to_geometry` gives a `Geometry` for
+  `ObjectMapper` from the footer alone, and `sizes_match` compares a
+  geometry's object sizes with the recorded ones.
   `max_chunks()` gives the most chunks in any request, for sizing buffers
   before reading: from `kvtrace.max_chunks` when the footer has it (a row
   with more is an error), otherwise by reading the `chunks` column.
@@ -776,7 +824,9 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   the per-rank **`Sharding`**.
 - **`ObjectMapper`** (`objects`) — built from a `Geometry` and a chunk
   length; `objects(&chunks)` yields each **`KvObject`** of a request (`obj_id`,
-  `size`, `rank`, `kind`, `chunk_index`) in prefix order: the objects the
+  `size`, `rank`, `kind`, `chunk_index`; for a version 2 request,
+  `chunk_index` counts from the start of the suffix, and the prompt position
+  is `local_chunks + chunk_index`) in prefix order: the objects the
   request writes. **`lookup_ids(chunk, rank)`** gives the ids a lookup
   probes. **`obj_id()`**, **`obj_id_fields()`**, `SLOT_CHUNK`/`SLOT_STATE`
   and **`ObjectKind::key_slot()`** describe the id layout;
@@ -795,7 +845,7 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   converts a **`TierConfig`** (GPU tokens, CPU and disk bytes) to chunks with
   a `Geometry` and refuses hybrid geometry. `cpu()`, `disk()` and
   `gpu()` return the tiers (**`LruTier`**, **`GpuTier`**) for reading their
-  contents. Routers, the version 2 file format and a CLI
+  contents. Routers, the driver that writes a version 2 file, and a CLI
   are not implemented yet.
 - **`hf::fetch_config()`** — return a model's `config.json`, from the cache or
   downloaded. Built with the `hf-fetch` feature (default on).

@@ -1,8 +1,10 @@
 # Local cache tiers in front of the remote KV store
 
 Status: partly implemented. `crates/kvtrace/src/tiers.rs` has the tiers and
-steps 2 to 8 for one instance; the routers, format version 2 and the CLI are
-not implemented. Tracks GitHub issue #16.
+steps 2 to 8 for one instance, `crates/kvtrace/src/format.rs` has format
+version 2, and `kv expand` checks its geometry against a version 2 file's. The
+routers, the filter driver and the CLI are not implemented. Tracks GitHub
+issue #16.
 
 `convert -f mooncake` followed by `kv expand` sends every request's full-chunk
 prefix to the remote store. A serving engine first serves what it can from
@@ -703,15 +705,15 @@ does not store by default (answer 2).
 
 ### Output format
 
-The existing format (`crates/kvtrace/src/format.rs`) has `timestamp`,
-`req_id`, `input_tokens`, `output_tokens`, `chunks` and `session_id`. The
-reader looks columns up by name (`format.rs` `Columns::from_batch`) and
-does not read other columns, and it refuses any `kvtrace.version` other than `"1"`
-(`format.rs:413-420`).
+Version 1 (`crates/kvtrace/src/format.rs`) has `timestamp`, `req_id`,
+`input_tokens`, `output_tokens`, `chunks` and `session_id`. The reader looks
+columns up by name (`format.rs` `Columns::from_batch`) and does not read other
+columns. A reader that knows only version 1 refuses any other
+`kvtrace.version`.
 
 A filtered file is written with `kvtrace.version = "2"`. Unfiltered files
 stay version `"1"`. An older reader refuses a filtered file instead of
-reading a suffix as the full prefix. The new reader accepts both.
+reading a suffix as the full prefix. The current reader accepts both.
 
 Version 2 differs from version 1 in these ways:
 
@@ -732,14 +734,15 @@ kvtrace is 0.x, so the change takes a minor-version bump.
 
 What each consumer must do:
 
-- `kv expand` then `cachesim simulate`: `kv expand` reads through the new
+- `kv expand` then `cachesim simulate`: `kv expand` reads through the
   reader and maps whatever is in `chunks`. Object ids do not
   depend on position, so trimming does not change them.
   `KvObject::chunk_index` from `ObjectMapper::objects(&req.chunks)` is a
   position within the suffix; the prompt position is `local_chunks +
   chunk_index`. `kv expand` does not use it.
   `kv expand` compares its geometry with the one recorded under
-  `kvtrace.tiers.*` and refuses a version 2 file when they differ, because
+  `kvtrace.tiers.*` and refuses a version 2 file when they give different
+  objects or sizes, because
   the filter converted byte capacities with the recorded geometry.
   Every row stays a GET with fill on miss, which matches the remote's
   EXISTS-then-PUT sequence on a miss. On a hit inside the first
@@ -998,8 +1001,8 @@ Each is reviewable alone, in this order.
   flags; README section; a summary on stderr (requests, chunks in, chunks
   out, local and GPU-skip counts, and the A6 count of requests whose store
   or load exceeded `cpu_chunks`).
-- T6 `kv expand`: refuse a version 2 file whose recorded geometry differs
-  from the one given; a test that a version 2 file expands to rows for the
+- T6 `kv expand`: refuse a version 2 file whose recorded geometry gives
+  other objects or sizes than the one given; a test that a version 2 file expands to rows for the
   suffix only; README text on the GET-byte overstatement for the first
   `gpu_skip_chunks` rows of a request.
 - T7 Validation run on the Mooncake traces: control equality, the CPU sweep

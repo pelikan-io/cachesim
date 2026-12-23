@@ -358,14 +358,10 @@ pub fn convert_bailian(
                 Agreement::Beyond => summary.input_beyond_blocks += 1,
                 Agreement::Short => summary.input_short_of_blocks += 1,
             }
-            writer.write(&Request {
-                timestamp: p.timestamp,
-                req_id,
-                input_tokens: p.input_tokens,
-                output_tokens: p.output_tokens,
-                chunks,
-                session_id: Some(session),
-            })?;
+            let mut request =
+                Request::new(p.timestamp, req_id, p.input_tokens, p.output_tokens, chunks);
+            request.session_id = Some(session);
+            writer.write(&request)?;
         }
         summary.distinct_chunks = chunk_ids.len();
         summary.sessions = session_size.len() as u64;
@@ -723,6 +719,7 @@ mod tests {
                 input_short_of_blocks: 0,
             }
         );
+        crate::format::assert_unfiltered_file(&out);
         let reader = RequestReader::open(&out).unwrap();
         assert_eq!(reader.chunk_tokens(), 32);
         let meta = reader.metadata().clone();

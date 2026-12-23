@@ -1,7 +1,11 @@
 //! Request to objects: the KV-cache objects a request writes, with their ids
 //! and sizes, for one model geometry.
 //!
-//! A request's chunks are its full prefix chunks in order. Each chunk becomes
+//! A request's chunks are its full prefix chunks in order: all of the
+//! prompt's in a version 1 request trace, the suffix after
+//! [`Request::local_chunks`](crate::Request::local_chunks) in a version 2
+//! (filtered) one. Object ids do not depend on position, so a suffix maps
+//! to the same ids its chunks have in the whole prompt. Each chunk becomes
 //! one object per storing tensor-parallel rank; a hybrid model's recurrent
 //! state is added to a chunk's object or stored beside it, at the request's
 //! last chunk or at every chunk ([`StateMode`], [`StateLayout`]).
@@ -241,8 +245,12 @@ pub struct KvObject {
     pub rank: u64,
     /// What this write holds.
     pub kind: ObjectKind,
-    /// 0-based position of the object's chunk in the request's prefix. Every
-    /// rank's object for a chunk, and its separate state objects, share it.
+    /// 0-based position of the object's chunk in the chunks given to
+    /// [`ObjectMapper::objects`]. For a request from a version 2 file those
+    /// are a suffix of the prompt, and the prompt position is
+    /// [`Request::local_chunks`](crate::Request::local_chunks) plus this.
+    /// Every rank's object for a chunk, and its separate state objects,
+    /// share it.
     pub chunk_index: u32,
 }
 
