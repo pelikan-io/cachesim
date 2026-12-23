@@ -39,7 +39,7 @@ pub struct SimConfig {
     pub cache_size: usize,
     /// Segment size in bytes (segcache granularity).
     pub segment_size: i32,
-    /// Hash table power – the table will have 2^`hash_power` buckets.
+    /// Hash table power – the table holds at most 2^`hash_power` objects.
     pub hash_power: u8,
     /// Eviction policy.
     pub eviction: SegcachePolicy,

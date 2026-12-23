@@ -871,6 +871,7 @@ theoretical upper bounds when evaluating online policies.
 | Command     | Description                                                  |
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
+| `mrc`       | Sweep cache sizes: one simulation per size, as a table and CSV |
 | `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, or Qwen-Bailian) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
@@ -922,6 +923,10 @@ cachesim simulate -t trace.parquet -c 64M oracle -p belady
 
 # Run a size-aware optimal simulation
 cachesim simulate -t trace.parquet -c 64M oracle -p belady-size
+
+# Sweep cache sizes (one simulation per size, one after another)
+cachesim mrc -t trace.parquet -s 64M,128M,1G --csv mrc.csv segcache -p fifo
+cachesim mrc -t trace.parquet -s 64M,128M,1G oracle -p belady
 
 # Fill in next_access_vtime (needed by the oracle engine for CSV imports)
 cachesim annotate -i trace.parquet -o annotated.parquet
@@ -1055,6 +1060,39 @@ cachesim gen sequential -o punch.parquet --op del --start 1 --stride 2 --count 1
     --size 4096 --size 1048576
 ```
 
+### `mrc` options
+
+```
+-t, --trace <PATH>         Parquet trace file (required)
+-s, --sizes <SIZES>        Comma-separated cache sizes with K/M/G suffixes (required)
+    --csv <PATH>           Also write the curve as CSV
+```
+
+The engine subcommands and their options are the ones `simulate` takes. The
+table on stdout has `hit_rate`, `miss_rate`, `hits`, `misses` and
+`insert_failures` for each size. The CSV columns are
+`cache_size,hit_rate,miss_rate,requests,hits,misses,inserts,insert_failures,deletes,skipped`.
+
+The CSV may not be the trace file. It is written to a temporary file and
+replaces `--csv` only when every size has finished, so a failed sweep leaves
+an existing file as it was.
+
+Before the first simulation, `mrc` refuses a segcache size that is not a
+nonzero multiple of `--segment-size`, and a cuckoo size smaller than
+`--item-size`. Other engine errors, such as too many segments, stop the sweep
+at the size that causes them.
+
+With segcache's default `--hash-power 16` the hash table holds at most 65,536
+objects. Once it is full, inserts fail and a larger cache raises the hit rate
+very little. If `insert_failures` is nonzero, run again with a larger
+`--hash-power`. If the count does not change, the inserts fail for another
+reason: objects larger than a segment or a cuckoo item slot, too few segments,
+or `-p none` with a full cache.
+
+Segcache with `fifo` or `random` eviction, and cuckoo, give slightly different
+hit counts from run to run when the cache is smaller than the working set. The
+oracle gives the same result every time.
+
 ### Simulate options
 
 Shared options (before the engine subcommand):
@@ -1069,7 +1107,7 @@ Shared options (before the engine subcommand):
 ```
 -p, --policy <POLICY>      Eviction policy [default: fifo]
 -s, --segment-size <N>     Segment size in bytes [default: 1048576]
-    --hash-power <N>       Hash table buckets = 2^N [default: 16]
+    --hash-power <N>       Hash table holds at most 2^N objects [default: 16]
     --default-ttl <SECS>   Default TTL, 0 = none [default: 0]
     --max-obj-size <N>     Skip objects larger than N bytes [default: 1048576]
     --admission-ratio <F>  S3-FIFO admission-pool ratio [default: 0.10]
