@@ -130,6 +130,7 @@ class ExtModel:
         self.per_instance = [0] * n
         self.overflow = 0
         self.gpu_overcommit = 0
+        self.overcommit_requests = set()  # seq of requests that overcommitted at least once
         self.max_in_flight = 0
         self.cnt = common.counts_zero()
         self.local_chunks = 0
@@ -153,10 +154,11 @@ class ExtModel:
                     break
             else:
                 self.gpu_overcommit += 1
-                return
+                return True
             del gpu.d[v]
+        return False
 
-    def _complete(self, k, c, Lc, stored, present, need):
+    def _complete(self, k, c, Lc, stored, present, need, seq=None):
         inst = self.inst[k]
         if self.hold_pins and not self.pin_stores:
             _unpin(inst.cpu_pins, c[:Lc])
@@ -174,7 +176,8 @@ class ExtModel:
             _unpin(inst.gpu_pins, present)
             for x in c:
                 inst.gpu.d.pop(x, None)
-            self._gpu_evict_until(inst, len(c))
+            if self._gpu_evict_until(inst, len(c)):
+                self.overcommit_requests.add(seq)
             for x in reversed(c):
                 inst.gpu.d[x] = None
 
@@ -190,6 +193,12 @@ class ExtModel:
         assert len(set(c)) == n
         k = self.r.route(c, session)
         self.per_instance[k] += 1
+        return self._start(seq, ts, k, c, T, out_tokens)
+
+    def _start(self, seq, ts, k, c, T, out_tokens):
+        """Steps 2 to 5 for request seq on instance k at time ts, and its
+        completion scheduled at ts + duration."""
+        n = len(c)
         inst = self.inst[k]
         gpu, cpu, disk = inst.gpu, inst.cpu, inst.disk
         if c:
@@ -201,7 +210,8 @@ class ExtModel:
             present = [x for x in c if x in gpu.d]
             _pin(inst.gpu_pins, present)
             need = n - len(present)
-            self._gpu_evict_until(inst, need)
+            if self._gpu_evict_until(inst, need):
+                self.overcommit_requests.add(seq)
             inst.gpu_reserved += need
         Lc = cpu.prefix(c)
         Ld = disk.prefix(c[Lc:])
@@ -237,7 +247,7 @@ class ExtModel:
         self.gpu_skip_chunks += g
         self.chunks_out += n - L
         done = ts + self.duration_ns(T, out_tokens)
-        heapq.heappush(self.pending, (done, seq, (k, c, Lc, stored, present, need)))
+        heapq.heappush(self.pending, (done, seq, (k, c, Lc, stored, present, need, seq)))
         return c[L:], L, g, k
 
     def run(self, a):

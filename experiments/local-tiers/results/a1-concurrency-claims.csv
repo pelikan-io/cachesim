@@ -1,0 +1,24 @@
+claim,statement,rows,value,holds
+K1,"GPU off, pins not held: switch 2 on and off give the same row in every column",168,0 differ,True
+K1,"GPU off, pins held: switch 2 on and off give the same row in every column",168,0 differ,True
+K2,"main setting, every arm except toolagent with the H100: largest |deviation| %",420,-0.258 (toolagent 1x-gpuoff-cpu5G prefill W=8 switch2=False),
+K2a,"main setting, GPU off, every arm: largest |deviation| %",252,-0.258 (toolagent 1x-gpuoff-cpu5G prefill W=8 switch2=False),
+K2b,"main setting, H100, conversation and synthetic: largest |deviation| %",168,0.159 (synthetic 1x-gpuh100-cpu5G slow W=32 switch2=True),
+K3,"main setting, toolagent, H100, 1 and 4 instances, W <= 8, every setting and switch: largest |deviation| %",48,0.319 (toolagent 1x-gpuh100-cpu5G prefill W=8 switch2=False),
+K4,"main setting: every arm with |deviation| > 1% is toolagent, H100, W >= 16",18,18 arms,True
+K4a,"main setting, toolagent, 1x H100, prefill+decode and slow, W >= 16, both switches: smallest deviation %",12,1.5,True
+K4b,"main setting, toolagent, 1x H100, prefill, every W and switch: largest |deviation| %",14,0.694 (toolagent 1x-gpuh100-cpu5G prefill W=unbounded switch2=False),
+K5,"main setting, toolagent, H100, 1 and 4 instances, prefill+decode and slow, W = 32 and unbounded: arms where switch 2 on raises the deviation over switch 2 off (off -> on, %); holds if the only arms it lowers are 4x prefill+decode",8,"6 raised, 2 lowered: 1x-gpuh100-cpu5G prefill+decode W=32: 8.701 -> 12.859; 1x-gpuh100-cpu5G prefill+decode W=unbounded: 15.083 -> 16.844; 1x-gpuh100-cpu5G slow W=32: 4.858 -> 11.551; 1x-gpuh100-cpu5G slow W=unbounded: 4.806 -> 15.413; 4x-rr-gpuh100-cpu5G prefill+decode W=32: 0.199 -> 0.174; 4x-rr-gpuh100-cpu5G prefill+decode W=unbounded: 0.199 -> 0.174; 4x-rr-gpuh100-cpu5G slow W=32: 3.59 -> 5.632; 4x-rr-gpuh100-cpu5G slow W=unbounded: 3.625 -> 5.655",True
+K6,"main setting: overloaded arms (slot load > 1), count and smallest/largest max wait s",268,268 of 432 bounded arms; max wait 102.238 to 249603.085,
+K6a,"main setting, one instance, prefill+decode and slow, W <= 16: every arm overloaded",120,slot load 1.102 to 71.577,True
+K6b,"main setting, every arm with slot load >= 2: max wait above the trace span (conversation and toolagent 3,537 s, synthetic 1,022 s)",200,smallest max wait / span 1.05,True
+K7,"main setting, every arm except toolagent with the H100: largest |relative change| of exists against zero duration",420,-2.26% (conversation 4x-rr-gpuh100-cpu5G slow W=16 switch2=True),
+K7t,"main setting, toolagent with the H100: range of relative change of exists",84,-27.98% (1x-gpuh100-cpu5G prefill+decode W=unbounded switch2=True) to 0.03% (4x-rr-gpuh100-cpu5G prefill W=8 switch2=False),
+K7,"main setting, every arm except toolagent with the H100: largest |relative change| of get against zero duration",420,10.99% (synthetic 1x-gpuh100-cpu5G slow W=16 switch2=False),
+K7t,"main setting, toolagent with the H100: range of relative change of get",84,-0.30% (4x-rr-gpuh100-cpu5G prefill+decode W=4 switch2=False) to 21.90% (1x-gpuh100-cpu5G prefill+decode W=unbounded switch2=True),
+K7,"main setting, every arm except toolagent with the H100: largest |relative change| of put against zero duration",420,3.79% (synthetic 4x-rr-gpuoff-cpu5G slow W=16 switch2=False),
+K7t,"main setting, toolagent with the H100: range of relative change of put",84,0.00% (1x-gpuh100-cpu5G prefill W=1 switch2=False) to 1.59% (4x-rr-gpuh100-cpu5G slow W=16 switch2=True),
+K8,"every duration arm: largest amount (% of offered chunks) by which the pins-held deviation is below the pins-not-held deviation of the same arm; holds if every arm below by more than 0.05% is synthetic, 1x H100, switch 2 on",504,0.051 (synthetic 1x-gpuh100-cpu5G prefill+decode W=32 switch2=True); 6 arms below by more than 0.05%,True
+K8a,"pins held, conversation, 1x H100, prefill+decode and slow, W >= 8, both switches: deviation % range",16,4.293 to 4.311,
+K8b,"pins held, toolagent, 1x H100, switch 2 on: deviation % by setting and W",14,prefill+decode W=1: 0.0; prefill+decode W=2: 0.021; prefill+decode W=4: 0.078; prefill+decode W=8: 2.903; prefill+decode W=16: 5.666; prefill+decode W=32: 24.502; prefill+decode W=unbounded: 28.605; slow W=1: 0.0; slow W=2: 0.002; slow W=4: 0.396; slow W=8: 3.219; slow W=16: 7.22; slow W=32: 27.69; slow W=unbounded: 29.301,
+K8c,"pins held, switch 2 on: gpu_overcommit 0",252,0 nonzero,True

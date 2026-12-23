@@ -1,0 +1,6 @@
+control,rows,failed,detail
+"1 switch 2 off, W unbounded reproduces every a1.csv row",72,0,
+"2 zero duration, switch 2 off, every W: the command per request and its replayed remote counts",168,0,
+"3 one instance, W=1, every setting, switch 2 off and on: the command per request and its replayed remote counts",96,0,
+4 switch 2 on: gpu_overcommit 0,672,0,
+"repeat toolagent/1x-gpuh100-cpu5G/prefill+decode/W=8/switch2=True/pins not held, every column",1,0,
