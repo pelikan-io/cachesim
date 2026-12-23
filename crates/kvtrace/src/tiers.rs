@@ -7,7 +7,7 @@
 //! on one instance and returns the chunks that reach the remote store
 //! ([`Served`]). The remote ([`Remote`], the set of chunk ids ever stored) is
 //! shared by all instances and passed in. [`Cluster`] holds the instances,
-//! their remote and a [`Router`](crate::router::Router), and runs all of
+//! their remote and a [`Router`], and runs all of
 //! steps 1 to 8. File I/O is in [`crate::filter`].
 //!
 //! The model covers dense and MLA models only; hybrid geometry is refused
