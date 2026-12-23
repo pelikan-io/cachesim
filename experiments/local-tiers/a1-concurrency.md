@@ -328,8 +328,8 @@ run twice, identical in every column). All claims rest on one run per arm,
 - Toolagent, one H100 instance, pins not held, prefill+decode, switch 2 on:
   first-round EXISTS changes by −27.98% at unbounded `W` and −0.19% at W=8, GET
   by +21.90% and +0.31%, and PUT by +0.09% and +0.01%.
-- Every other trace and configuration, pins not held: remote counts change by
-  at most 2.26% (first-round EXISTS), 3.22% (EXISTS over both rounds), 10.99%
+- Every arm except toolagent with the H100, pins not held: remote counts change
+  by at most 2.26% (first-round EXISTS), 3.22% (EXISTS over both rounds), 10.99%
   (GET) and 3.79% (PUT) (K7).
 
 Answer to the question, for pins not held:
