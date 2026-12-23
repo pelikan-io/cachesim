@@ -491,8 +491,8 @@ minus chunks out), the total of `gpu_skip_chunks`, the requests per instance,
 and the number of requests whose load into the CPU tier or
 store had more chunks than the CPU tier holds. For those requests the model
 can differ from LMCache: for a store that does not fit, LMCache keeps the
-first chunks and the model the last (approximation A6). The count is 0 when
-the CPU tier is off.
+first chunks and the model the last (approximation A6). When the CPU
+tier is off, the summary says the count was not made and the footer records 0.
 
 The output footer has the `kvtrace.tiers.*` keys, the input's
 `kvtrace.source.*` and `kvtrace.converter.*` keys, `kvtrace.requests`,
