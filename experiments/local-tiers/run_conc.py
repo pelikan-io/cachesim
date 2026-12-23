@@ -10,7 +10,8 @@ Reads the converted traces and the command outputs of the `gpu` and
   results/a1-concurrency-claims.csv     the write-up's general statements,
                                         each computed over the rows it covers
 
-and exits nonzero if a control fails. Arms run in a process pool.
+and exits nonzero if a control fails or a claim with a pass condition does
+not hold. Arms run in a process pool.
 """
 import csv
 import math
@@ -348,6 +349,16 @@ def claims():
     add("K2c", "main setting, conversation and synthetic, every configuration: largest "
         "|deviation| %", sel, maxabs(sel))
 
+    # K2d: GPU off, change relative to the zero-duration local chunks.
+    sel = [r for r in dur if r["gpu_chunks"] == "0"]
+    lo = min(sel, key=lambda r: rel(r, "local_chunks"))
+    hi = max(sel, key=lambda r: rel(r, "local_chunks"))
+    add("K2d", "main setting, GPU off, every arm: range of relative change of local_chunks "
+        "against zero duration", sel,
+        f"{100 * rel(lo, 'local_chunks'):.1f}% ({lo['trace']} {lo['config']} {lo['setting']} "
+        f"W={lo['slots']}) to {100 * rel(hi, 'local_chunks'):.1f}% ({hi['trace']} "
+        f"{hi['config']} {hi['setting']} W={hi['slots']})")
+
     # K3: toolagent with the H100 at W <= 8.
     sel = [r for r in dur if r["trace"] == "toolagent" and r["gpu_chunks"] != "0"
            and r["slots"] in ("1", "2", "4", "8")]
@@ -369,6 +380,12 @@ def claims():
            and r["setting"] == "prefill"]
     add("K4b", "main setting, toolagent, 1x H100, prefill, every W and switch: largest "
         "|deviation| %", sel, maxabs(sel))
+
+    sel = [r for r in dur if r["trace"] == "toolagent" and r["config"] == "4x-rr-gpuh100-cpu5G"
+           and r["setting"] == "slow" and r["slots"] in ("16", "32", "unbounded")]
+    add("K4c", "main setting, toolagent, 4x H100, slow, W >= 16, both switches: deviation % "
+        "range", sel, f"{min(float(r['deviation_pct']) for r in sel)} to "
+        f"{max(float(r['deviation_pct']) for r in sel)}")
 
     sel = [r for r in dur if r["trace"] == "toolagent" and r["config"] == "1x-gpuh100-cpu5G"
            and r["wait_for_space"] == "True" and r["setting"] in ("prefill+decode", "slow")
@@ -427,7 +444,7 @@ def claims():
         all(float(r["wait_max_s"]) > span[r["trace"]] for r in big))
 
     # K7: remote counts.
-    for k in ("exists", "get", "put"):
+    for k in ("exists", "exists_total", "get", "put"):
         sel = [r for r in dur if not (r["trace"] == "toolagent" and r["gpu_chunks"] != "0")]
         r = max(sel, key=lambda r: abs(rel(r, k)))
         add("K7", f"main setting, every arm except toolagent with the H100: largest |relative "
@@ -469,6 +486,17 @@ def claims():
     add("K8c", "pins held, switch 2 on: gpu_overcommit 0", sel,
         f"{sum(1 for r in sel if r['gpu_overcommit'] != '0')} nonzero",
         all(r["gpu_overcommit"] == "0" for r in sel))
+
+    less = [r for r in dur_h if abs(float(r["deviation"])) < abs(float(
+        idx[(r["trace"], r["config"], r["setting"], r["slots"], r["wait_for_space"])]
+        ["deviation"]))]
+    add("K8d", "every duration arm: arms where |deviation| is smaller with pins held than with "
+        "pins not held; holds if none is toolagent", dur_h, f"{len(less)} arms",
+        all(r["trace"] != "toolagent" for r in less))
+    sel = [r for r in dur if r["trace"] == "conversation" and r["config"] == "1x-gpuh100-cpu5G"
+           and r["setting"] in ("prefill+decode", "slow") and r["wait_for_space"] == "True"]
+    add("K8e", "pins not held, conversation, 1x H100, prefill+decode and slow, switch 2 on, "
+        "every W: largest |deviation| %", sel, maxabs(sel))
 
     common.write_csv(os.path.join(RESULTS, "a1-concurrency-claims.csv"), out, list(out[0]))
     bad = [r for r in out if r["holds"] is False]

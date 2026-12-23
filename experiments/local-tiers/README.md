@@ -41,10 +41,9 @@ every request). No vLLM, LMCache or remote store was run.
   on, giving requests a prefill and decode time (the prefill+decode and slow
   settings of Part 5) brings CPU hits back in the model on conversation and
   toolagent
-  (synthetic's did not collapse with the GPU on). Two choices in the model
-  cause it: it holds a request's CPU pins until the request ends, and it
-  lets the GPU go over capacity, so that in-flight requests push the shared
-  prefix out of the GPU. On conversation the held pins alone account for it:
+  (synthetic's did not collapse with the GPU on). The model holds a request's
+  CPU pins until the request ends, and in-flight requests reserve GPU slots
+  and push the shared prefix out of the GPU. On conversation the held pins alone account for it:
   with a GPU that never evicts, the values change by at most 0.6%. On
   toolagent with one instance, at prefill+decode the GPU alone gives 118,105
   of the 144,498 chunks, and at slow neither alone gives more than 37,719 of
@@ -561,7 +560,7 @@ At prefill only, `local_chunks` stays at 56 (one instance) and 38 (four) on
 conversation, and falls from 366 to 136 on toolagent with four instances.
 Toolagent with one instance rises from 124 to 5,659, 2.5% of its GPU-off
 value of 230,857; with a GPU that never evicts it is 50, so that rise comes
-from the overcommitted GPU.
+from eviction in the GPU.
 
 At prefill+decode the CPU hits come back on conversation (22 to 24,048 with
 one instance, 174 to 17,657 with four), and the cause is the held CPU pins,
@@ -586,7 +585,7 @@ the setting and the instance count (`a1.csv`, `a1-gpu-noevict.csv`):
 | 4 | prefill+decode | 11,046 | 1,924 | 11,638 | 719 |
 | 4 | slow | 80,404 | 28,718 | 24,235 | 2,219 |
 
-With one instance at prefill+decode the overcommitted GPU gives most of the
+With one instance at prefill+decode eviction from the GPU gives most of the
 hits: in-flight requests reserve its slots, the shared prefix is evicted from
 the GPU (`c[0]` is in the GPU at 16,279 of 23,608 arrivals, against 23,582 at
 zero duration), `G` drops to 0, the load writes `c[0]` back into the CPU, and
@@ -607,9 +606,13 @@ never-evicting GPU gives the same values, so the GPU overcommit does not
 affect them.
 
 Part 5's model has no limit on running requests and no queue.
-`a1-concurrency.md` adds a per-instance slot limit, a FIFO queue and a
-wait-for-space rule for the GPU (`model_conc.py`, stage `a1c`), with its
-predictions in `a1-concurrency-predictions.md`.
+`a1-concurrency.md` adds both, and a rule that makes a request wait for GPU
+space instead of overcommitting (`model_conc.py`, stage `a1c`; predictions in
+`a1-concurrency-predictions.md`). With that rule, pins not held, one H100
+instance and no slot limit, toolagent's `local_chunks` is 4,191 at prefill,
+131,882 at prefill+decode and 120,686 at slow, against 5,553, 118,105 and
+37,719 with overcommit. The return of toolagent's CPU hits therefore does not
+need an overcommitted GPU.
 
 ### Part 6: A5, finite remote (`results/a5.csv`, `results/a5-exists-touch.csv`, `results/a5-pin-stores.csv`)
 
@@ -701,8 +704,8 @@ Inferred from reading the model, and supported by the diagnostics:
   CPU tier by a burst of writes and refreshes about as large as the tier and is
   not written back while the GPU holds it), supported by the CPU sweep and the
   request-size rows;
-- the Part 5 mechanisms (held CPU pins on conversation; held pins and GPU
-  overcommit on toolagent), supported by the pins-not-held and never-evicting
+- the Part 5 mechanisms (held CPU pins on conversation; held pins and eviction
+  from the GPU on toolagent), supported by the pins-not-held and never-evicting
   GPU rows;
 - the Part 6 mechanisms (stores evicting unpinned hits with the GPU off; the
   GPU-held prefix ageing out of an LRU remote when EXISTS does not refresh
@@ -726,8 +729,8 @@ a cluster serving them would send to its remote.
   shared prefix that the GPU still holds. If LMCache's retrieve writes masked
   chunks to the CPU, or a deployment's GPU evicts the shared prefix, the CPU
   tier serves again. In Part 5 the CPU hits return with the GPU on when CPU
-  pins are held through decode, and on toolagent also when the GPU is
-  overcommitted. In Part 6 some return when the remote is small and an EXISTS
+  pins are held through decode, and on toolagent also when in-flight requests
+  push the shared prefix out of the GPU. In Part 6 some return when the remote is small and an EXISTS
   does not refresh recency.
 - The CPU figures at 5 GiB, with the GPU on or off and on all three traces,
   include requests whose loads, by the source reading, LMCache could not
