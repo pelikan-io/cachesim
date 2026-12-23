@@ -806,28 +806,35 @@ needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 
 | # | Approximation | Effect | Direction |
 |---|---------------|--------|-----------|
-| A1 | Zero request duration: no concurrent requests, no blocks held by running requests, no puts in flight | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | PUT understated; local hits, EXISTS and GET either way; see below |
-| A2 | Output (decode) tokens not added to the GPU tier, though vLLM caches them (answer 4) | GPU capacity effectively larger | GPU hits overstated, remote GETs understated; EXISTS and PUT unaffected |
+| A1 | Zero request duration: no concurrent requests, no blocks held by running requests, no puts in flight | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | local hits, EXISTS, GET and PUT either way; see below |
+| A2 | Output (decode) tokens not added to the GPU tier, though vLLM caches them (answer 4) | GPU capacity effectively larger | GPU hits overstated, remote GETs understated; PUT unaffected; EXISTS unaffected with the CPU tier off, and either way with it on, because loads skip chunks the GPU holds |
 | A3 | GPU tier in whole chunks, not 16-token blocks; tokens after the last full chunk not counted | GPU holds slightly more chunks; a chunk with some tail blocks evicted counts as fully present until evicted | remote GETs understated |
-| A4 | Byte capacity divided by chunk size, ignoring allocator alignment and the CPU pool's use as a staging buffer | CPU and disk hold more chunks | remote traffic understated |
-| A5 | Unbounded remote for steps 4 to 6 | when a finite remote has evicted a chunk the engine re-stores it into CPU and disk; the filter does not | EXISTS and GET overstated, PUT understated; local hits either way; see below |
+| A4 | Byte capacity divided by chunk size, ignoring allocator alignment and the CPU pool's use as a staging buffer | CPU and disk hold more chunks | first-round EXISTS and GET understated; PUT unaffected with an unbounded remote; EXISTS over both rounds either way |
+| A5 | Unbounded remote for steps 4 to 6 | when a finite remote has evicted a chunk the engine re-stores it into CPU and disk; the filter does not | first-round EXISTS and GET overstated, PUT understated; EXISTS over both rounds and local hits either way; see below |
 | A6 | One request's stores and loads handled as one batch, with chunk-by-chunk eviction | see below | see below |
 | A7 | `prefix` router on 256-token chunk ids instead of 128-character text chunks | coarser matching | not known |
 | A8 | One tier state per instance for all TP ranks; lookup minimum over ranks not modelled | ranks would diverge only with per-rank failures or MLA first-rank storage | none expected for dense; MLA uses first-rank capacity |
 | A9 | Second-round EXISTS (answer 1) left to consumers | the filter output carries what is needed | none if consumers apply it; EXISTS understated if they do not |
 | A10 | Mooncake partial-last-block ids (existing, see README) | prefix reuse undercounted in the input | local and remote hits understated equally |
 
-A1 in detail. Two concurrent requests both PUT a chunk that neither finds in
-the remote, so real PUT counts are higher. Local hits move both ways: a running
-request pins its CPU hits, which can keep a shared prefix in the CPU tier, and
-a request cannot hit chunks that a concurrent one has not stored yet. In the
-Mooncake runs with the GPU off, one instance, a 5 GiB CPU tier and pins held
-until the request ends, giving requests a prefill and decode time changed local
-hits by +5.7% on conversation, +4.4% on toolagent and −9.4% on synthetic. With
-pins released at arrival the changes were −2.8%, +0.55% and −12.3%.
+A1 in detail. Two concurrent requests can both PUT a chunk that neither finds
+in the remote, which raises PUT. Stores truncated because of puts in flight
+lower it (A6). Local hits move both ways: a request pins its CPU hits until its
+first store, which can keep a shared prefix in the CPU tier, and a request
+cannot hit chunks that a concurrent one has not stored yet.
+`experiments/local-tiers/model_ext.py` extends the model with durations; it
+does not model puts in flight, and no engine was run. PUT rose in every run
+with a duration. With the GPU off, one instance, a 5 GiB CPU tier, 10,000
+prefill and 50 decode tokens per second, and pins held until the request ends,
+which is longer than LMCache holds them, local hits changed by +5.7% on
+conversation, +4.4% on toolagent and −9.4% on synthetic. With pins released at
+arrival the changes were −2.8%, +0.55% and −12.3%.
 
-A5 in detail. A finite remote holds fewer of a request's chunks, so EXISTS
-stops earlier and GETs become PUTs. In the Mooncake runs with the GPU off,
+A5 in detail. A finite remote holds fewer of a request's chunks, so the first
+EXISTS round stops earlier and GETs become PUTs. More local hits can add
+second-round EXISTS: over both rounds, EXISTS was higher with the finite remote
+in one run of `model_ext.py` (toolagent, four instances, H100, a remote of 50%
+of the distinct chunks: 471,719 against 471,706). With the GPU off,
 local hits fell by at most 0.22% at a remote of 1% of the distinct chunks,
 because stores do not pin the request's CPU hits. With an H100's GPU tier on
 they rose, from 22 to 5,191 on conversation with one instance, in the model
@@ -879,9 +886,9 @@ held locally after the first local miss is re-PUT if the remote lacks it.
 Only chunks inside the local prefix hit `c[0..L)` are not re-PUT, because the
 remote is not asked about them.
 
-A4 understates remote traffic. A1 and A5 understate PUT; A5 overstates EXISTS
-and GET, and A1 moves them either way. The result is neither an upper nor a
-lower bound on remote traffic. `experiments/local-tiers/README.md` reports the
+A4 understates first-round EXISTS and GET. A5 overstates both and understates
+PUT. A1 moves all three either way. The result is neither an upper nor a lower
+bound on remote traffic. `experiments/local-tiers/README.md` reports the
 A1 and A5 sensitivities separately.
 
 ### Validation

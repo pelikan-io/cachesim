@@ -489,10 +489,10 @@ in the output (`kvtrace.tiers.*_chunks`).
 The model treats every request as taking no time: each is served completely,
 in arrival order, before the next on its instance, and nothing is pinned
 between requests (`kvtrace.tiers.duration = zero`). The remote holds every
-chunk ever stored. Zero duration understates PUTs and can move local hits
-either way (approximation A1). The unbounded remote overstates EXISTS and
-GETs and understates PUTs, because a finite remote evicts chunks, which are
-then stored again (A5). On the public Mooncake traces,
+chunk ever stored. Zero duration can move local hits and remote traffic
+either way (approximation A1). The unbounded remote overstates first-round
+EXISTS and GETs and understates PUTs, because a finite remote evicts chunks,
+which are then stored again (A5). On the public Mooncake traces,
 [`experiments/local-tiers`](experiments/local-tiers/README.md) measures both
 in a model. The design document lists these and the other approximations (A1
 to A10) with the direction of their error.
