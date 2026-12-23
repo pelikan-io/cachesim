@@ -791,9 +791,9 @@ fn parse_sizes(s: &str) -> Result<Vec<usize>, String> {
 fn check_size(engine: &Engine, cache_size: usize) -> Result<(), String> {
     match engine {
         Engine::Segcache { segment_size, .. } => match usize::try_from(*segment_size) {
-            Ok(seg) if seg > 0 && (cache_size == 0 || cache_size % seg != 0) => Err(format!(
-                "{cache_size} is not a nonzero multiple of --segment-size {seg}"
-            )),
+            Ok(seg) if seg > 0 && (cache_size == 0 || !cache_size.is_multiple_of(seg)) => Err(
+                format!("{cache_size} is not a nonzero multiple of --segment-size {seg}"),
+            ),
             _ => Ok(()),
         },
         Engine::Cuckoo { item_size, .. } if *item_size == 0 || cache_size < *item_size => Err(
