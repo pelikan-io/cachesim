@@ -548,7 +548,9 @@ impl Geometry {
     ///
     /// `vllm/platforms/interface.py:976-996`: vLLM raises the block size
     /// until one layer's attention page is at least one layer's recurrent
-    /// (mamba) page:
+    /// (mamba) page. The comment in that branch says "Without prefix
+    /// caching", but only `mamba_cache_mode` "all" takes the other branch
+    /// (`964-974`), so align mode with prefix caching takes this one:
     ///
     /// * attention page per token = KV heads per rank (`max(1, kv_heads /
     ///   tp)`, `config/model.py` `get_num_kv_heads`) × 2 × head_dim × KV
@@ -608,8 +610,10 @@ impl Geometry {
     ///   and so does this function.
     /// * vLLM registers each linear-attention layer as an int8 tensor of one
     ///   row per block, the layer's unpadded convolution and recurrent state
-    ///   for one rank (`vllm/v1/kv_cache_interface.py:295-311`, `402`,
-    ///   `MambaSpec.state_content_size_bytes` at `1058-1062`); the rows are
+    ///   for one rank (`vllm/v1/kv_cache_interface.py:295-311`,
+    ///   `MambaSpec.state_content_size_bytes` at `1058-1062`; the buffer is
+    ///   int8, `vllm/v1/worker/utils.py:427`, and a spec without a `dtype`
+    ///   is not re-viewed, `kv_cache_interface.py:402`); the rows are
     ///   `page` bytes apart, where `page` is the attention page, block ×
     ///   one layer's attention bytes per token (`vllm/platforms/interface.py:998-1009`).
     /// * LMCache re-views a row as `block` tokens of `head` bytes, `head` =
