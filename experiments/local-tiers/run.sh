@@ -15,7 +15,7 @@ DATA="${1:?usage: run.sh DATA_DIR [STAGE...]}"
 shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
-  STAGES=(prepare examples controls sweep gpu instances a1 a5 a5x)
+  STAGES=(prepare examples controls sweep gpu instances a1 a5 a5x diag summary)
 fi
 
 case "$(cd "$(dirname "$DATA")" 2>/dev/null && pwd)/" in

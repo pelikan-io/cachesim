@@ -15,6 +15,8 @@ tables go to results/ next to this file. Stages, in order:
   a1         part 5: request duration (extended model)
   a5         part 6: finite remote (extended model), EXISTS leaves recency alone
   a5x        part 6 again, with each EXISTS hit refreshing the chunk's recency
+  diag       part 3 mechanism: first chunk in the CPU tier with the GPU on
+  summary    relative changes quoted in the doc
 
 Every command run is also run through tiers_model.py; a run whose output
 differs from the model is reported in the `model_diffs` column and fails the
@@ -104,7 +106,8 @@ def check_run(inp, out, router, n, seed, gpu_tokens, cpu_bytes, disk_bytes):
     return row, b
 
 
-COUNT_FIELDS = ["exists", "exists2", "batched_exists", "get", "put", "get_bytes", "put_bytes"]
+COUNT_FIELDS = ["exists", "exists2", "batched_exists", "get", "put", "get_bytes", "put_bytes",
+                "get_tib", "put_tib"]
 
 
 def fail_on_diffs(rows):
@@ -134,6 +137,7 @@ def prepare(ctx):
                          distinct_first_chunks=len({c[0] for c in a["chunks"] if c}),
                          span_s=(ts[-1] - ts[0]) / 1e9,
                          input_tokens=sum(a["input_tokens"]),
+                         input_tokens_per_s=round(sum(a["input_tokens"]) / ((ts[-1] - ts[0]) / 1e9)),
                          output_tokens=sum(a["output_tokens"]),
                          source_sha256=md["kvtrace.source.sha256"]))
     common.write_csv(os.path.join(RESULTS, "inputs.csv"), rows, list(rows[0]))
@@ -372,12 +376,75 @@ def a5(ctx, exists_touches=False, csv_name="a5.csv"):
         sys.exit("a5: the distinct-chunk remote does not reproduce the command")
 
 
+def diag(ctx):
+    """Part 3 mechanism: with the GPU on, how often each request's first chunk
+    is in the CPU tier at lookup, and how often a request loads anything."""
+    rows = []
+    for t in TRACES:
+        a, _ = common.read(ctx.trace(t))
+        for gname in ["off", "h100", "h200"]:
+            gtok = GPUS.get(gname, 0)
+            m = tm.Model("round-robin", 1, 0, common.CHUNK_TOKENS, gtok // 256,
+                         5 * common.GIB // common.CHUNK_BYTES, 0)
+            cpu = m.inst[0][1]
+            first_in_cpu = lc_pos = 0
+            for c, T, sess in zip(a["chunks"], a["input_tokens"], a["session_id"]):
+                if c and c[0] in cpu.d:
+                    first_in_cpu += 1
+                _, L, _, _ = m.serve(c, T, sess)
+                lc_pos += L > 0
+            rows.append(dict(trace=t, gpu=gname, cpu_gib=5, requests=len(a["chunks"]),
+                             first_chunk_in_cpu=first_in_cpu, requests_with_local_hit=lc_pos))
+    common.write_csv(os.path.join(RESULTS, "diag-gpu-cpu.csv"), rows, list(rows[0]))
+
+
+def _csv(name):
+    import csv
+    with open(os.path.join(RESULTS, name)) as f:
+        return list(csv.DictReader(f))
+
+
+def summary(ctx):
+    """Relative changes quoted in the doc, from the other tables."""
+    rows = []
+
+    def add(table, trace, config, setting, metric, value, base):
+        value, base = float(value), float(base)
+        rows.append(dict(table=table, trace=trace, config=config, setting=setting,
+                         metric=metric, value=value, baseline=base,
+                         rel_change=round(value / base - 1, 4) if base else ""))
+
+    gpu = _csv("gpu.csv")
+    for r in gpu:
+        if r["gpu"] == "off":
+            continue
+        base = next(b for b in gpu if b["trace"] == r["trace"] and b["gpu"] == "off"
+                    and b["cpu_gib"] == "5") if r["cpu_gib"] == "5" else next(
+                    b for b in _csv("sweep.csv") if b["trace"] == r["trace"] and b["cpu_gib"] == "0")
+        for k in ["local_chunks", "exists", "get", "put"]:
+            add("gpu", r["trace"], f"gpu {r['gpu']}, cpu {r['cpu_gib']}G", "vs gpu off", k, r[k], base[k])
+    for name in ["a1.csv", "a5.csv", "a5-exists-touch.csv"]:
+        tab = _csv(name)
+        for r in tab:
+            if name == "a1.csv":
+                base = next(b for b in tab if b["trace"] == r["trace"] and b["config"] == r["config"]
+                            and b["setting"] == "zero")
+                setting = r["setting"]
+            else:
+                base = next(b for b in tab if b["trace"] == r["trace"] and b["config"] == r["config"]
+                            and b["remote_fraction"] == "1.0")
+                setting = f"remote {r['remote_fraction']}"
+            for k in ["local_chunks", "exists", "get", "put"]:
+                add(name[:-4], r["trace"], r["config"], setting, k, r[k], base[k])
+    common.write_csv(os.path.join(RESULTS, "summary.csv"), rows, list(rows[0]))
+
+
 def a5_exists_touch(ctx):
     a5(ctx, exists_touches=True, csv_name="a5-exists-touch.csv")
 
 
 STAGES = dict(prepare=prepare, examples=examples, controls=controls, sweep=sweep,
-              gpu=gpu_stage, instances=instances, a1=a1, a5=a5, a5x=a5_exists_touch)
+              gpu=gpu_stage, instances=instances, a1=a1, a5=a5, a5x=a5_exists_touch, diag=diag, summary=summary)
 
 if __name__ == "__main__":
     stage, data, binary = sys.argv[1:4]

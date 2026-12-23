@@ -1,0 +1,10 @@
+trace,gpu,cpu_gib,requests,first_chunk_in_cpu,requests_with_local_hit
+conversation,off,5,12031,11393,11393
+conversation,h100,5,12031,11,11
+conversation,h200,5,12031,11,11
+toolagent,off,5,23608,20345,20345
+toolagent,h100,5,23608,19,19
+toolagent,h200,5,23608,12,12
+synthetic,off,5,3993,16,16
+synthetic,h100,5,3993,14,14
+synthetic,h200,5,3993,12,12
