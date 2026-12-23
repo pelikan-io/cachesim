@@ -4,10 +4,14 @@ K1,"GPU off, pins held: switch 2 on and off give the same row in every column",1
 K2,"main setting, every arm except toolagent with the H100: largest |deviation| %",420,-0.258 (toolagent 1x-gpuoff-cpu5G prefill W=8 switch2=False),
 K2a,"main setting, GPU off, every arm: largest |deviation| %",252,-0.258 (toolagent 1x-gpuoff-cpu5G prefill W=8 switch2=False),
 K2b,"main setting, H100, conversation and synthetic: largest |deviation| %",168,0.159 (synthetic 1x-gpuh100-cpu5G slow W=32 switch2=True),
+K2c,"main setting, conversation and synthetic, every configuration: largest |deviation| %",336,0.159 (synthetic 1x-gpuh100-cpu5G slow W=32 switch2=True),
 K3,"main setting, toolagent, H100, 1 and 4 instances, W <= 8, every setting and switch: largest |deviation| %",48,0.319 (toolagent 1x-gpuh100-cpu5G prefill W=8 switch2=False),
 K4,"main setting: every arm with |deviation| > 1% is toolagent, H100, W >= 16",18,18 arms,True
 K4a,"main setting, toolagent, 1x H100, prefill+decode and slow, W >= 16, both switches: smallest deviation %",12,1.5,True
 K4b,"main setting, toolagent, 1x H100, prefill, every W and switch: largest |deviation| %",14,0.694 (toolagent 1x-gpuh100-cpu5G prefill W=unbounded switch2=False),
+K9,"main setting, toolagent, 1x H100, switch 2 on, prefill+decode and slow, W <= 8: largest |deviation| %",8,0.159 (toolagent 1x-gpuh100-cpu5G slow W=8 switch2=True),
+K9a,"main setting, toolagent, 1x H100, switch 2 on, prefill+decode and slow, W unbounded: deviation % range",2,15.413 to 16.844,
+K9b,"main setting, toolagent, H100, 1 and 4 instances, every setting and switch, W unbounded: deviation % range",12,-0.029 to 16.844,
 K5,"main setting, toolagent, H100, 1 and 4 instances, prefill+decode and slow, W = 32 and unbounded: arms where switch 2 on raises the deviation over switch 2 off (off -> on, %); holds if the only arms it lowers are 4x prefill+decode",8,"6 raised, 2 lowered: 1x-gpuh100-cpu5G prefill+decode W=32: 8.701 -> 12.859; 1x-gpuh100-cpu5G prefill+decode W=unbounded: 15.083 -> 16.844; 1x-gpuh100-cpu5G slow W=32: 4.858 -> 11.551; 1x-gpuh100-cpu5G slow W=unbounded: 4.806 -> 15.413; 4x-rr-gpuh100-cpu5G prefill+decode W=32: 0.199 -> 0.174; 4x-rr-gpuh100-cpu5G prefill+decode W=unbounded: 0.199 -> 0.174; 4x-rr-gpuh100-cpu5G slow W=32: 3.59 -> 5.632; 4x-rr-gpuh100-cpu5G slow W=unbounded: 3.625 -> 5.655",True
 K6,"main setting: overloaded arms (slot load > 1), count and smallest/largest max wait s",268,268 of 432 bounded arms; max wait 102.238 to 249603.085,
 K6a,"main setting, one instance, prefill+decode and slow, W <= 16: every arm overloaded",120,slot load 1.102 to 71.577,True

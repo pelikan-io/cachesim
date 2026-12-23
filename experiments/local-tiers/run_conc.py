@@ -342,6 +342,10 @@ def claims():
     add("K2b", "main setting, H100, conversation and synthetic: largest |deviation| %",
         sel, maxabs(sel))
 
+    sel = [r for r in dur if r["trace"] in ("conversation", "synthetic")]
+    add("K2c", "main setting, conversation and synthetic, every configuration: largest "
+        "|deviation| %", sel, maxabs(sel))
+
     # K3: toolagent with the H100 at W <= 8.
     sel = [r for r in dur if r["trace"] == "toolagent" and r["gpu_chunks"] != "0"
            and r["slots"] in ("1", "2", "4", "8")]
@@ -363,6 +367,25 @@ def claims():
            and r["setting"] == "prefill"]
     add("K4b", "main setting, toolagent, 1x H100, prefill, every W and switch: largest "
         "|deviation| %", sel, maxabs(sel))
+
+    sel = [r for r in dur if r["trace"] == "toolagent" and r["config"] == "1x-gpuh100-cpu5G"
+           and r["wait_for_space"] == "True" and r["setting"] in ("prefill+decode", "slow")
+           and r["slots"] in ("1", "2", "4", "8")]
+    add("K9", "main setting, toolagent, 1x H100, switch 2 on, prefill+decode and slow, "
+        "W <= 8: largest |deviation| %", sel, maxabs(sel))
+    sel = [r for r in dur if r["trace"] == "toolagent" and r["config"] == "1x-gpuh100-cpu5G"
+           and r["wait_for_space"] == "True" and r["setting"] in ("prefill+decode", "slow")
+           and r["slots"] == "unbounded"]
+    add("K9a", "main setting, toolagent, 1x H100, switch 2 on, prefill+decode and slow, "
+        "W unbounded: deviation % range", sel,
+        f"{min(float(r['deviation_pct']) for r in sel)} to "
+        f"{max(float(r['deviation_pct']) for r in sel)}")
+    sel = [r for r in dur if r["trace"] == "toolagent" and r["gpu_chunks"] != "0"
+           and r["slots"] == "unbounded"]
+    add("K9b", "main setting, toolagent, H100, 1 and 4 instances, every setting and switch, "
+        "W unbounded: deviation % range", sel,
+        f"{min(float(r['deviation_pct']) for r in sel)} to "
+        f"{max(float(r['deviation_pct']) for r in sel)}")
 
     # K5: switch 2 raises the deviation in toolagent H100 at W = 32 and unbounded
     # at prefill+decode and slow, both instance counts.

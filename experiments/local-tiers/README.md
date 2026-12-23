@@ -607,6 +607,11 @@ prefill+decode) are closer to what the source reading implies; there the
 never-evicting GPU gives the same values, so the GPU overcommit does not
 affect them.
 
+Part 5's model has no limit on running requests and no queue.
+`a1-concurrency.md` adds a per-instance slot limit, a FIFO queue and a
+wait-for-space rule for the GPU (`model_conc.py`, stage `a1c`), with its
+predictions in `a1-concurrency-predictions.md`.
+
 ### Part 6: A5, finite remote (`results/a5.csv`, `results/a5-exists-touch.csv`, `results/a5-pin-stores.csv`)
 
 `model_ext.py` replaces the ever-stored set with an LRU of `remote_chunks`
@@ -758,10 +763,11 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary`. With the traces already downloaded, the build and all stages
-took 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
+sizes summary a1c` (`a1c` is described in `a1-concurrency.md`). With the
+traces already downloaded, the build and the stages other than `a1c` took
+13.5 minutes on a shared machine at load averages of 100 to 160. A subset
 of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage
-after `examples` needs `prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs
+after `examples` needs `prepare`; `a1`, `a1c`, `a5`, `a5x` and `a5p` read the outputs
 of `gpu` and `instances`; `perinst` reads those of `instances`; and `summary`
 reads the tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The data
 directory is refused if it resolves to the repository or a path inside it,
