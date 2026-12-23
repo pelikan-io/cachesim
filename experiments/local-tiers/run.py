@@ -13,7 +13,8 @@ tables go to results/ next to this file. Stages, in order:
   gpu        part 3: GPU on
   instances  part 4: four instances, round-robin and prefix
   a1         part 5: request duration (extended model)
-  a5         part 6: finite remote (extended model)
+  a5         part 6: finite remote (extended model), EXISTS leaves recency alone
+  a5x        part 6 again, with each EXISTS hit refreshing the chunk's recency
 
 Every command run is also run through tiers_model.py; a run whose output
 differs from the model is reported in the `model_diffs` column and fails the
@@ -277,32 +278,43 @@ def gpu_stage(ctx):
 
 def instances(ctx):
     rows = []
+    cpu = 5 * common.GIB
     for t in TRACES:
-        for router in ["round-robin", "prefix"]:
-            cpu = 5 * common.GIB
-            out = ctx.tiers(f"{t}-4x-{router}", t, cpu_bytes=cpu, instances=4, router=router)
-            row, _ = check_run(ctx.trace(t), out, router, 4, 0, 0, cpu, 0)
-            row.update(trace=t, router=router, instances=4, cpu_gib_per_instance=5)
-            rows.append(row)
+        for gname in ["off", "h100"]:
+            gtok = GPUS.get(gname, 0)
+            for router in ["round-robin", "prefix"]:
+                out = ctx.tiers(f"{t}-4x-{router}-gpu{gname}", t, gpu_tokens=gtok, cpu_bytes=cpu,
+                                instances=4, router=router)
+                row, _ = check_run(ctx.trace(t), out, router, 4, 0, gtok, cpu, 0)
+                row.update(trace=t, router=router, instances=4, gpu=gname, cpu_gib_per_instance=5)
+                rows.append(row)
     common.write_csv(os.path.join(RESULTS, "instances.csv"), rows,
-                     ["trace", "router", "instances", "cpu_gib_per_instance",
+                     ["trace", "router", "instances", "gpu", "cpu_gib_per_instance",
                       "requests_per_instance", "instances_used"] + RUN_FIELDS)
     fail_on_diffs(rows)
 
 
-EXT_CONFIGS = [("gpu off, cpu 5G", 0), ("gpu h100, cpu 5G", GPUS["h100"])]
+# name, instances, GPU tokens; the command output each must reproduce
+EXT_CONFIGS = [
+    ("1x-gpuoff-cpu5G", 1, 0, "{t}-gpuoff-cpu5G"),
+    ("1x-gpuh100-cpu5G", 1, GPUS["h100"], "{t}-gpuh100-cpu5G"),
+    ("4x-rr-gpuoff-cpu5G", 4, 0, "{t}-4x-round-robin-gpuoff"),
+    ("4x-rr-gpuh100-cpu5G", 4, GPUS["h100"], "{t}-4x-round-robin-gpuh100"),
+]
 EXT_FIELDS = ["requests", "chunks_out", "local_chunks", "gpu_skip_chunks",
               "cpu_overflow_requests"] + COUNT_FIELDS + [
               "dup_put", "re_put", "remote_evictions", "gpu_overcommit", "max_in_flight",
-              "matches_command", "counts_match_replay"]
+              "requests_per_instance", "matches_command", "counts_match_replay"]
 
 
-def ext_run(ctx, t, a, gtok, cpu_gib, prefill=None, decode=None, remote=None):
-    m = model_ext.ExtModel("round-robin", 1, 0, gtok // 256, cpu_gib * common.GIB // common.CHUNK_BYTES,
-                           0, prefill_rate=prefill, decode_rate=decode, remote_chunks=remote)
+def ext_run(ctx, t, a, cfg, prefill=None, decode=None, remote=None, hold_pins=True,
+            exists_touches=False):
+    _, n, gtok, outname = cfg
+    m = model_ext.ExtModel("round-robin", n, 0, gtok // 256, 5 * common.GIB // common.CHUNK_BYTES,
+                           0, prefill_rate=prefill, decode_rate=decode, remote_chunks=remote,
+                           hold_pins=hold_pins, exists_touches=exists_touches)
     got = m.run(a)
-    out = os.path.join(ctx.out, f"{t}-gpu{'h100' if gtok else 'off'}-cpu{cpu_gib}G.parquet")
-    b, _ = common.read(out)
+    b, _ = common.read(os.path.join(ctx.out, outname.format(t=t) + ".parquet"))
     cmd = list(zip(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"], b["instance"]))
     replay = common.replay(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"])
     row = dict(requests=len(got), chunks_out=m.chunks_out, local_chunks=m.local_chunks,
@@ -310,6 +322,7 @@ def ext_run(ctx, t, a, gtok, cpu_gib, prefill=None, decode=None, remote=None):
                dup_put=m.remote.dup_put, re_put=m.remote.re_put,
                remote_evictions=m.remote.evictions, gpu_overcommit=m.gpu_overcommit,
                max_in_flight=m.max_in_flight,
+               requests_per_instance=" ".join(map(str, m.per_instance)),
                matches_command=[tuple(x) for x in got] == cmd,
                counts_match_replay=all(m.cnt[k] == replay[k] for k in replay),
                **common.with_bytes(m.cnt))
@@ -320,13 +333,16 @@ def a1(ctx):
     rows = []
     for t in TRACES:
         a, _ = common.read(ctx.trace(t))
-        for cname, gtok in EXT_CONFIGS:
-            for sname, pre, dec in A1_SETTINGS:
-                row = ext_run(ctx, t, a, gtok, 5, prefill=pre, decode=dec)
-                row.update(trace=t, config=cname, setting=sname,
+        for cfg in EXT_CONFIGS:
+            settings = [(s, p, d, True) for s, p, d in A1_SETTINGS]
+            if cfg[2] == 0:  # diagnostic: CPU pins released at arrival
+                settings.append(("prefill+decode, pins not held", 10_000, 50, False))
+            for sname, pre, dec, hold in settings:
+                row = ext_run(ctx, t, a, cfg, prefill=pre, decode=dec, hold_pins=hold)
+                row.update(trace=t, config=cfg[0], setting=sname,
                            prefill_tok_s=pre or "", decode_tok_s=dec or "")
                 rows.append(row)
-                print(t, cname, sname, row["local_chunks"], row["matches_command"], file=sys.stderr)
+                print(t, cfg[0], sname, row["local_chunks"], row["matches_command"], file=sys.stderr)
     common.write_csv(os.path.join(RESULTS, "a1.csv"), rows,
                      ["trace", "config", "setting", "prefill_tok_s", "decode_tok_s"] + EXT_FIELDS)
     if not all(r["matches_command"] and r["counts_match_replay"]
@@ -334,28 +350,34 @@ def a1(ctx):
         sys.exit("a1: the zero setting does not reproduce the command")
 
 
-def a5(ctx):
+def a5(ctx, exists_touches=False, csv_name="a5.csv"):
     rows = []
     for t in TRACES:
         a, _ = common.read(ctx.trace(t))
         distinct = len({x for c in a["chunks"] for x in c})
-        for cname, gtok in EXT_CONFIGS:
+        for cfg in EXT_CONFIGS:
             for frac in A5_FRACTIONS:
                 rc = int(distinct * frac)
-                row = ext_run(ctx, t, a, gtok, 5, remote=rc)
-                row.update(trace=t, config=cname, remote_fraction=frac, remote_chunks=rc,
+                row = ext_run(ctx, t, a, cfg, remote=rc, exists_touches=exists_touches)
+                row.update(trace=t, config=cfg[0], remote_fraction=frac, remote_chunks=rc,
+                           exists_touches=exists_touches,
                            remote_gib=round(rc * common.CHUNK_BYTES / common.GIB, 1))
                 rows.append(row)
-                print(t, cname, frac, row["local_chunks"], row["matches_command"], file=sys.stderr)
-    common.write_csv(os.path.join(RESULTS, "a5.csv"), rows,
-                     ["trace", "config", "remote_fraction", "remote_chunks", "remote_gib"] + EXT_FIELDS)
+                print(t, cfg[0], frac, row["local_chunks"], row["matches_command"], file=sys.stderr)
+    common.write_csv(os.path.join(RESULTS, csv_name), rows,
+                     ["trace", "config", "exists_touches", "remote_fraction", "remote_chunks",
+                      "remote_gib"] + EXT_FIELDS)
     if not all(r["matches_command"] and r["counts_match_replay"]
                for r in rows if r["remote_fraction"] == 1.0):
         sys.exit("a5: the distinct-chunk remote does not reproduce the command")
 
 
+def a5_exists_touch(ctx):
+    a5(ctx, exists_touches=True, csv_name="a5-exists-touch.csv")
+
+
 STAGES = dict(prepare=prepare, examples=examples, controls=controls, sweep=sweep,
-              gpu=gpu_stage, instances=instances, a1=a1, a5=a5)
+              gpu=gpu_stage, instances=instances, a1=a1, a5=a5, a5x=a5_exists_touch)
 
 if __name__ == "__main__":
     stage, data, binary = sys.argv[1:4]

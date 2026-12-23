@@ -16,13 +16,16 @@ order of completion time, ties in trace order. With d_i = 0 every request
 completes before the next arrives and the model is the design's (and
 tiers_model's) exactly. Queueing is not modelled: when pins and reservations
 leave no evictable entry, the GPU goes over capacity and `gpu_overcommit`
-counts it.
+counts it. With hold_pins=False (a diagnostic), the CPU pins end after the
+request's loads, at arrival, as they do at zero duration.
 
 A5, finite remote. With remote_chunks set, the remote is an LRU of that many
 chunks: the remote lookup reads the prefix without changing recency, each GET
 moves its chunk to the most-recent end, and each PUT inserts at the
 most-recent end (or moves a held chunk there), evicting the least recent.
-With remote_chunks = None the remote is the unbounded ever-stored set.
+With exists_touches=True, each EXISTS hit also moves its chunk to the
+most-recent end, in prefix order, before the GETs. With remote_chunks = None
+the remote is the unbounded ever-stored set.
 
 Remote counts are kept per request with common.add_request, from the r each
 request sees. `dup_put` counts PUTs of a chunk the remote holds at that moment
@@ -102,7 +105,9 @@ class Instance:
 class ExtModel:
     def __init__(self, router, n, seed, gpu, cpu, disk,
                  prefill_rate=None, decode_rate=None, remote_chunks=None,
-                 chunk_tokens=common.CHUNK_TOKENS):
+                 chunk_tokens=common.CHUNK_TOKENS, hold_pins=True, exists_touches=False):
+        self.hold_pins = hold_pins
+        self.exists_touches = exists_touches
         self.r = tm.Router(router, n, seed)
         self.ct, self.cpu_cap = chunk_tokens, cpu
         self.inst = [Instance(gpu, cpu, disk) for _ in range(n)]
@@ -139,7 +144,8 @@ class ExtModel:
 
     def _complete(self, k, c, Lc, stored, present, need):
         inst = self.inst[k]
-        _unpin(inst.cpu_pins, c[:Lc])
+        if self.hold_pins:
+            _unpin(inst.cpu_pins, c[:Lc])
         for x in stored:
             inst.cpu.insert(x, inst.cpu_pins)
             if x in inst.disk.d:
@@ -187,6 +193,9 @@ class ExtModel:
             disk.touch(x)
         _pin(inst.cpu_pins, c[:Lc])
         r = self.remote.prefix(c[L:])
+        if self.exists_touches:
+            for x in c[L:L + r]:
+                self.remote.get(x)
         g = max(0, G - L)
         loads = 0
         if L + r > G:
@@ -195,6 +204,8 @@ class ExtModel:
                 if j < L:
                     disk.touch(c[j])
                 cpu.insert(c[j], inst.cpu_pins)
+        if not self.hold_pins:
+            _unpin(inst.cpu_pins, c[:Lc])
         for x in c[L + g:L + r]:
             self.remote.get(x)
         common.add_request(self.cnt, n - L, L, g, r)
