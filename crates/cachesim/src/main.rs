@@ -857,7 +857,7 @@ fn run_engine(
             let config = SimConfig {
                 cache_size,
                 segment_size: *segment_size,
-                hash_power: hash_power.unwrap_or_else(|| default_hash_power(cache_size)),
+                hash_power: resolve_hash_power(*hash_power, cache_size),
                 eviction: policy.clone().into_policy(*admission_ratio),
                 default_ttl: *default_ttl,
                 max_obj_size: *max_obj_size,
@@ -916,6 +916,11 @@ fn run_engine(
     }
 }
 
+/// `--hash-power` if given, else the power derived from `cache_size`.
+fn resolve_hash_power(given: Option<u8>, cache_size: usize) -> u8 {
+    given.unwrap_or_else(|| default_hash_power(cache_size))
+}
+
 /// Where the hash power came from, as `simulate` and `mrc` print it.
 fn hash_power_source(given: Option<u8>) -> &'static str {
     match given {
@@ -929,7 +934,7 @@ fn mrc_progress(engine: &Engine, cache_size: usize) -> String {
     match engine {
         Engine::Segcache { hash_power, .. } => format!(
             "mrc: {cache_size} bytes, hash power {} ({}) …",
-            hash_power.unwrap_or_else(|| default_hash_power(cache_size)),
+            resolve_hash_power(*hash_power, cache_size),
             hash_power_source(*hash_power)
         ),
         _ => format!("mrc: {cache_size} bytes …"),
@@ -954,7 +959,7 @@ fn insert_failure_warning(engine: &Engine, cache_size: usize, r: &SimResult) -> 
     );
     match engine {
         Engine::Segcache { hash_power, .. } => {
-            let power = hash_power.unwrap_or_else(|| default_hash_power(cache_size));
+            let power = resolve_hash_power(*hash_power, cache_size);
             if r.hash_table_full > 0 {
                 text += &format!(
                     "\n  {} found no free hash table slot: at hash power {} the table holds \
