@@ -1,6 +1,7 @@
 # Local cache tiers in front of the remote KV store
 
-Status: implemented except the validation run (T7). `crates/kvtrace/src/tiers.rs`
+Status: implemented, and run on the three public Mooncake traces; the results
+are in `experiments/local-tiers/README.md`. `crates/kvtrace/src/tiers.rs`
 has the tiers, steps 2 to 8 for one instance, the shared remote and
 `Cluster` (steps 1 to 8); `crates/kvtrace/src/router.rs` has the routers;
 `crates/kvtrace/src/filter.rs` has the file driver, which `cachesim kv tiers`
@@ -805,16 +806,41 @@ needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 
 | # | Approximation | Effect | Direction |
 |---|---------------|--------|-----------|
-| A1 | Zero request duration: no concurrent requests, no blocks held by running requests, no puts in flight | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | local hits overstated, remote traffic understated |
-| A2 | Output (decode) tokens not added to the GPU tier, though vLLM caches them (answer 4) | GPU capacity effectively larger | GPU hits overstated, remote GETs understated; EXISTS and PUT unaffected |
+| A1 | Zero request duration: no concurrent requests, no blocks held by running requests, no puts in flight | GPU and CPU have more free capacity than in reality; a request can hit chunks a concurrent earlier request has not stored yet | local hits, EXISTS, GET and PUT either way; see below |
+| A2 | Output (decode) tokens not added to the GPU tier, though vLLM caches them (answer 4) | GPU capacity effectively larger | GPU hits overstated, remote GETs understated; PUT unaffected; EXISTS unaffected with the CPU tier off, and either way with it on, because loads skip chunks the GPU holds |
 | A3 | GPU tier in whole chunks, not 16-token blocks; tokens after the last full chunk not counted | GPU holds slightly more chunks; a chunk with some tail blocks evicted counts as fully present until evicted | remote GETs understated |
-| A4 | Byte capacity divided by chunk size, ignoring allocator alignment and the CPU pool's use as a staging buffer | CPU and disk hold more chunks | remote traffic understated |
-| A5 | Unbounded remote for steps 4 to 6 | when a finite remote has evicted a chunk the engine re-stores it into CPU and disk; the filter does not | local hits understated, remote traffic overstated |
+| A4 | Byte capacity divided by chunk size, ignoring allocator alignment and the CPU pool's use as a staging buffer | CPU and disk hold more chunks | first-round EXISTS and GET understated; PUT unaffected with an unbounded remote; EXISTS over both rounds either way |
+| A5 | Unbounded remote for steps 4 to 6 | when a finite remote has evicted a chunk the engine re-stores it into CPU and disk; the filter does not | first-round EXISTS and GET overstated, PUT understated; EXISTS over both rounds and local hits either way; see below |
 | A6 | One request's stores and loads handled as one batch, with chunk-by-chunk eviction | see below | see below |
 | A7 | `prefix` router on 256-token chunk ids instead of 128-character text chunks | coarser matching | not known |
 | A8 | One tier state per instance for all TP ranks; lookup minimum over ranks not modelled | ranks would diverge only with per-rank failures or MLA first-rank storage | none expected for dense; MLA uses first-rank capacity |
 | A9 | Second-round EXISTS (answer 1) left to consumers | the filter output carries what is needed | none if consumers apply it; EXISTS understated if they do not |
 | A10 | Mooncake partial-last-block ids (existing, see README) | prefix reuse undercounted in the input | local and remote hits understated equally |
+
+A1 in detail. Two concurrent requests can both PUT a chunk that neither finds
+in the remote, which raises PUT. Stores truncated because of puts in flight can
+lower it: a truncated tail that no later request asks for is never PUT (A6).
+Local hits move both ways: a request pins its CPU hits until its first store,
+which can keep a shared prefix in the CPU tier, and a request cannot hit chunks
+that a concurrent one has not stored yet.
+`experiments/local-tiers/model_ext.py` extends the model with durations; it
+does not model puts in flight, and no engine was run. PUT rose in every
+Mooncake run with a duration. With the GPU off, one instance, a 5 GiB CPU tier,
+10,000 prefill and 50 decode tokens per second, and pins held until the request
+ends, which is longer than LMCache holds them, local hits changed by +5.7% on
+conversation, +4.4% on toolagent and −9.4% on synthetic. With pins released at
+arrival the changes were −2.8%, +0.55% and −12.3%.
+
+A5 in detail. A finite remote holds fewer of a request's chunks, so the first
+EXISTS round stops earlier and GETs become PUTs. More local hits can add
+second-round EXISTS: over both rounds, EXISTS was higher with the finite remote
+in one run of `model_ext.py` (toolagent, four instances, H100, a remote of 50%
+of the distinct chunks: 471,719 against 471,706). In the Mooncake runs with the
+GPU off, local hits fell by at most 0.22% at a remote of 1% of the distinct
+chunks, because stores do not pin the request's CPU hits. With an H100's GPU
+tier on they rose, from 22 to 5,191 on conversation with one instance, in the
+model where an EXISTS does not refresh recency in the remote; where it does,
+they did not change on conversation or toolagent.
 
 A6 in detail. LMCache stores one request's chunks in steps (answer 2),
 allocates all buffers of a step before any put, and keeps the first chunks of
@@ -824,8 +850,10 @@ store larger than the CPU tier evicts its own earlier chunks and keeps the
 last `cpu_chunks`. Loads differ the same way: LMCache holds every loaded
 buffer until the retrieve ends, while step 5 lets a later load evict an
 earlier one of the same request. A load that needs more buffers than the
-tier can free waits in LMCache (answer 2); the filter does not model the
-wait. Batching makes no difference when a request's store fits in the CPU
+tier can free waits in LMCache without a limit (answer 2). A load that needs
+more than the tier can free even when no other request holds buffers cannot
+complete. The filter models neither: it streams the load chunk by chunk.
+Batching makes no difference when a request's store fits in the CPU
 tier, its load fits beside its pinned hits, and no other request holds
 buffers. A smaller difference remains: LMCache allocates a buffer even for a
 chunk the CPU tier already holds, which can evict an entry, and the filter
@@ -859,8 +887,9 @@ held locally after the first local miss is re-PUT if the remote lacks it.
 Only chunks inside the local prefix hit `c[0..L)` are not re-PUT, because the
 remote is not asked about them.
 
-A1 and A4 understate remote traffic; A5 overstates it. The result is neither
-an upper nor a lower bound on remote traffic. The validation runs report the
+A4 understates first-round EXISTS and GET. A5 overstates both and understates
+PUT. A1 moves all three either way. The result is neither an upper nor a lower
+bound on remote traffic. `experiments/local-tiers/README.md` reports the
 A1 and A5 sensitivities separately.
 
 ### Validation
@@ -978,6 +1007,8 @@ sweep `cpu_bytes` over 0, 1, 5 and 20 GiB with the GPU off. Prediction:
 `local_chunks` total rises with capacity and the 0 GiB point equals the
 control. If the curve is flat, check that the CPU tier's hit counter
 increments before reporting the result.
+Result: 0, 12,947, 22,751 and 24,181 chunks, and the control held
+(`experiments/local-tiers/results/sweep.csv`, `controls.csv`).
 
 ## Implementation tasks
 

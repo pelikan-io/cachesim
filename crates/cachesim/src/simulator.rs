@@ -831,17 +831,28 @@ mod tests {
         };
         // Both engines are small enough that sizes matter: segcache evicts and
         // cuckoo refuses items past its 600-byte slots.
+        //
+        // Each engine uses a policy that gives the same result on every run.
+        // segcache's default fifo ranks segments by creation time on a clock
+        // with one-second resolution, so a run that crosses a second boundary
+        // can evict in a different order. util ranks by live bytes; with 8
+        // segments it reranks on every eviction, so its time-based rerank
+        // never changes the order.
         let seg = SimConfig {
             cache_size: 128 * 1024,
             segment_size: 16 * 1024,
+            eviction: SegcachePolicy::Util,
             ..Default::default()
         };
         let a = key(simulate_segcache(&with, &seg).unwrap());
         assert!(a.1 > 0 && a.2 > 0, "segcache: {a:?}");
         assert_eq!(a, key(simulate_segcache(&without, &seg).unwrap()));
+        // cuckoo's default random policy picks a victim from an unseeded
+        // generator. expire with no TTLs always picks the first candidate.
         let cuckoo = CuckooConfig {
             nitem: 1024,
             item_size: 600,
+            eviction: CuckooPolicy::Expire,
             ..Default::default()
         };
         let a = key(simulate_cuckoo(&with, &cuckoo).unwrap());
