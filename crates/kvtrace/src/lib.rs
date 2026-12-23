@@ -17,7 +17,12 @@
 //!   request format, with sessions rebuilt from `parent_chat_id`.
 //! * [`tiers`]: the local cache tiers of one serving-engine instance (vLLM's
 //!   GPU prefix cache, LMCache's CPU and disk backends) and the per-request
-//!   step that finds which chunks reach the remote store ([`LocalTiers`]).
+//!   step that finds which chunks reach the remote store ([`LocalTiers`]);
+//!   instances that share one remote ([`Cluster`]).
+//! * [`router`]: the routers that assign a request to an instance
+//!   (round-robin, session, prefix).
+//! * [`filter`]: a request trace through the local tiers to the version 2
+//!   trace of what reaches the remote store ([`filter_to_parquet`]).
 //! * `hf` (feature `hf-fetch`, on by default): fetch a model's `config.json`
 //!   from Hugging Face. Without the feature the crate has no HTTP client.
 //!
@@ -26,6 +31,7 @@
 //! known differences are listed in the [`objects`] module docs.
 
 pub mod bailian;
+pub mod filter;
 pub mod format;
 pub mod geometry;
 #[cfg(feature = "hf-fetch")]
@@ -33,9 +39,11 @@ pub mod hf;
 pub mod mooncake;
 pub mod objects;
 pub mod output;
+pub mod router;
 mod source;
 pub mod tiers;
 
+pub use filter::{filter_to_parquet, FilterOptions, FilterSummary};
 pub use format::{Request, RequestReader, RequestWriter, TiersGeometry, TiersMetadata};
 pub use geometry::{
     dtype_bytes, Geometry, ModelSizes, Sharding, StateLayout, StateMode, DTYPE_NAMES, MAX_TP,
@@ -44,7 +52,8 @@ pub use objects::{
     obj_id, obj_id_fields, KvObject, LookupIds, ObjectKind, ObjectMapper, Objects, SLOT_CHUNK,
     SLOT_STATE,
 };
-pub use tiers::{LocalTiers, Served, TierCapacities, TierConfig};
+pub use router::{Router, RouterKind};
+pub use tiers::{Cluster, LocalTiers, Remote, Served, TierCapacities, TierConfig};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
