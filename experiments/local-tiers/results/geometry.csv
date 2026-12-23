@@ -11,3 +11,6 @@ h100_gpu_tokens,390288
 h200_gpu_tokens,796320
 h100_gpu_chunks,1524
 h200_gpu_chunks,3110
+gpu_memory_utilization,0.92
+assumed_non_kv_gpu_bytes,4294967296
+gpu_block_tokens,16

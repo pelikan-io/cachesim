@@ -157,7 +157,10 @@ def prepare(ctx):
         ("max_position_embeddings", capacities.MAX_POSITION_EMBEDDINGS),
     ] + [(f"{name}_total_gib", total) for name, total in capacities.GPUS]
       + [(f"{name}_gpu_tokens", t) for name, t in sorted(GPUS.items())]
-      + [(f"{name}_gpu_chunks", t // common.CHUNK_TOKENS) for name, t in sorted(GPUS.items())]]
+      + [(f"{name}_gpu_chunks", t // common.CHUNK_TOKENS) for name, t in sorted(GPUS.items())]
+      + [("gpu_memory_utilization", capacities.UTIL),
+         ("assumed_non_kv_gpu_bytes", capacities.OVERHEAD),
+         ("gpu_block_tokens", capacities.BLOCK)]]
     assert capacities.KV_BYTES_PER_TOKEN * common.CHUNK_TOKENS == common.CHUNK_BYTES
     common.write_csv(os.path.join(RESULTS, "geometry.csv"), geo, ["quantity", "value"])
 
