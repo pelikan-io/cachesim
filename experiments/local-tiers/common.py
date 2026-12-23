@@ -1,6 +1,6 @@
-"""Shared helpers for the T7 scripts: reading traces, the remote-store counts
-of docs/design/local-tiers.md ("What it computes"), the ceiling, and CSV
-output. Run the scripts that import this with /usr/bin/python3 -I."""
+"""Shared helpers for the local-tier experiment scripts: reading traces, the
+remote-store counts of docs/design/local-tiers.md ("What it computes"), the
+ceiling, and CSV output. Run the scripts that import this with /usr/bin/python3 -I."""
 import csv
 import os
 import sys

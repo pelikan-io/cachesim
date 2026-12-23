@@ -1,9 +1,43 @@
-# T7: local-tier filtering on the Mooncake traces
+# Local-tier filtering on the Mooncake traces
 
-This is T7 of `docs/design/local-tiers.md`. It was run with `cachesim kv tiers`
-on this machine; no SystemsLab job was submitted. Every number below is in a
-CSV under `results/`, and the file is named next to each table. Model
-geometry, capacities and constants are in `results/geometry.csv`.
+The experiment that `docs/design/local-tiers.md` lists under Validation for
+the Mooncake traces, run with `cachesim kv tiers`; no SystemsLab job was
+submitted. Every number below is in a CSV under `results/`, and the file is
+named next to each table. Model geometry, capacities and constants are in
+`results/geometry.csv`.
+
+## Summary
+
+All of these are results of the model (the design's steps, implemented by
+`cachesim kv tiers` and by the independent `tiers_model.py`, which agree on
+every request). No vLLM, LMCache or remote store was run.
+
+- GPU off, one instance, the 5 GiB CPU tier (142 chunks) serves 4.07% of the
+  chunks in on conversation, 29.5% on toolagent and 0.23% on synthetic.
+  220 conversation requests load more chunks than the CPU tier can free; by a
+  reading of the LMCache source those loads cannot complete, so the
+  conversation figure may not be reachable in LMCache at that size (Part 3).
+- With the H100 GPU on, the 5 GiB CPU tier serves almost nothing on
+  conversation (22 chunks, against 22,751 with the GPU off) and toolagent
+  (124 against 230,857). This happens when the CPU tier is smaller than the
+  largest burst of chunks written into it between two lookups of a shared
+  prefix. Conversation recovers at 20 GiB; toolagent recovers mostly at
+  50 GiB and fully at 100 GiB (Part 3). The collapse is a model result that agrees with a
+  reading of the LMCache v0.5.5 and vLLM v0.31.0 source; nobody has confirmed
+  it by running LMCache.
+- What the remote sees at 5 GiB, one instance, GPU off against H100: GET
+  falls 1.1% on conversation, 21.4% on toolagent and 11.0% on synthetic.
+  EXISTS over both rounds falls 40.8% on conversation and rises 16.4% on
+  toolagent. PUT equals the distinct-chunk count in every unbounded-remote
+  run (11.96 TiB on conversation).
+- A1 (request duration): with the GPU on, duration brings the CPU hits back
+  in the model, mostly because the model holds a request's CPU pins until it
+  ends. LMCache releases them before the store, so those rows overstate the
+  effect. At every setting, the assumed prefill rate is below the trace's
+  input rate per instance, so no A1 row estimates a deployment (Part 5).
+- A5 (unbounded remote): a smaller remote turns GETs into PUTs. At 1% of
+  the distinct chunks (122.4 GiB), conversation's GET falls from 188,507 to
+  7,102 and PUT rises from 348,284 to 529,738 (Part 6).
 
 ## Question
 
@@ -12,21 +46,40 @@ CPU tier remove on the three Mooncake traces? How much do two of the model's
 approximations change that answer: A1 (zero request duration) and A5 (an
 unbounded remote)?
 
-"Remote traffic" means what a remote store sees, counted by the design's
-rules ("What it computes") for a consumer with an unbounded remote and a
-per-key connector:
+## Terms
 
-- EXISTS: `min(r + 1, m)` per request, where `m` is the length of the output
-  `chunks` and `r` is the remote prefix hit (0 when `m = 0`);
+A request's prompt is the chunk list `c[0..n)`; `c[0]` is its first chunk.
+For one request:
+
+- `G`: the GPU prefix hit, the number of leading chunks of `c` the GPU tier
+  holds (capped at `(input_tokens - 1) / 256`, rounded down).
+- `Lc`: the CPU prefix hit. With the disk tier off, as in every run here,
+  `L = Lc`: the chunks served by the CPU tier, so the remote is not asked
+  about them. `local_chunks` is `L` summed over requests.
+- `r`: the remote prefix hit on `c[L..n)`.
+- `g = max(0, G - L)`: chunks after `L` that the GPU holds, which the engine
+  does not load from the remote. `gpu_skip_chunks` is `g` summed.
+
+Step numbers are those of "Steps for one request" in the design: step 3 is
+the CPU lookup, step 5 the loads from the remote (they write chunks
+`c[max(Lc, G)..L + r)` into the CPU tier), step 6 the stores (they write the
+chunks the remote lacks, `c[L + r..n)`, into the CPU tier and the remote),
+step 7 the GPU update.
+
+What a remote store sees is counted by the design's rules ("What it
+computes") for a consumer with an unbounded remote and a per-key connector,
+where `m` is the number of chunks in the output `chunks` (`n - L`):
+
+- EXISTS (first round): `min(r + 1, m)` per request, 0 when `m = 0`;
 - second-round EXISTS (`exists2`): `r - g` when `L > 0` and `r > g`;
+- EXISTS total (`exists_total`): the sum of the two rounds;
 - GET: `max(0, r - g)`;
 - PUT: `m - r`.
 
 `batched_exists` is the number of requests that ask the remote at all, which
 is the EXISTS count with a batched connector. GET and PUT bytes are the
 counts times 37,748,736 bytes, the size of one chunk (Qwen3-8B at TP 1 has one
-object per chunk). `local_chunks` is `L` summed over requests and
-`gpu_skip_chunks` is `g` summed.
+object per chunk).
 
 ## Inputs
 
@@ -43,7 +96,7 @@ object per chunk). `local_chunks` is `L` summed over requests and
 
 Input statistics (`results/inputs.csv`):
 
-| Trace | Requests | Chunks in | Distinct chunks | max_chunks | Span (s) | Input tokens/s |
+| Trace | Requests | Chunks in | Distinct chunks | max_chunks | Span (s, rounded) | Input tokens/s |
 |-------|----------|-----------|-----------------|------------|----------|----------------|
 | conversation | 12,031 | 559,542 | 348,284 | 492 | 3,537 | 40,937 |
 | toolagent | 23,608 | 782,217 | 329,993 | 492 | 3,537 | 57,376 |
@@ -54,15 +107,15 @@ with one of 4 chunks. Synthetic has 1,250 distinct first chunks, and 982 of
 its requests have no full chunk.
 
 GPU capacities (`capacities.py`; not measured on a GPU): vLLM's default
-`gpu_memory_utilization` of 0.92, times the total memory vLLM's profiling log
-commonly reports for the card (79.19 GiB for an H100 80 GB, 139.8 GiB for an
-H200 141 GB; not read from a device here), less 16,381,549,654 bytes of BF16
-weights (the Hugging Face API's `totalFileSize` for Qwen/Qwen3-8B at revision
-`b968826d9c46dd6066d109eabc6255188de91218`), less an assumed 4 GiB for
-activations, CUDA graphs and non-torch memory, divided by 147,456 bytes per
-token and rounded down to 16-token blocks. H100: 390,288 tokens (1,524
-chunks). H200: 796,320 tokens (3,110 chunks). Both hold the largest
-`max_chunks`, 747 chunks.
+`gpu_memory_utilization` of 0.92, times an assumed total memory of 79.19 GiB
+for an H100 80 GB and 139.8 GiB for an H200 141 GB (no source is cited for
+these two values and they were not read from a device), less 16,381,549,654
+bytes of BF16 weights (the Hugging Face API's `totalFileSize` for
+Qwen/Qwen3-8B at revision `b968826d9c46dd6066d109eabc6255188de91218`), less an
+assumed 4 GiB for activations, CUDA graphs and non-torch memory, divided by
+147,456 bytes per token and rounded down to 16-token blocks. H100: 390,288
+tokens (1,524 chunks). H200: 796,320 tokens (3,110 chunks). Both hold the
+largest `max_chunks`, 747 chunks.
 
 The CPU tier is 5 GiB (LMCache's default) unless stated; 5 GiB is 142 chunks.
 The disk tier is off in every run.
@@ -71,8 +124,9 @@ The disk tier is off in every run.
 
 The predictions are in `predictions.md`, committed in `c24b6b4` before any
 result. One smoke-test run (conversation, GPU off, CPU 5 GiB) was made before
-they were written, and its totals were seen, so P2.2 at 5 GiB is not blind.
-Outcome of each:
+they were written, and its totals were seen. That run informed P2.1 and P2.2
+at the 5 GiB point, the conversation half of P2.5, and the value P4.1
+compares against, so those are not blind. Outcome of each:
 
 | Prediction | Outcome |
 |------------|---------|
@@ -88,7 +142,7 @@ Outcome of each:
 | P2.6 the command at an unlimited CPU equals the independent ceiling | held |
 | P2.7 PUT equals the distinct-chunk count at every CPU size | held |
 | P3.1 GPU lowers GET | held |
-| P3.2 GPU changes EXISTS by less than 5% | wrong: +11.4% on conversation, +95.7% on toolagent |
+| P3.2 GPU changes EXISTS by less than 5% | wrong. Scored on the first EXISTS round: +11.4% on conversation, +95.7% on toolagent. Over both rounds: −40.8% and +16.4% |
 | P3.3 H200 removes more GETs than H100 | held |
 | P4.1 conversation `prefix` uses one instance | held |
 | P4.2 toolagent `prefix` uses at most 4 instances, grouped by first chunk | held (3 instances) |
@@ -96,8 +150,8 @@ Outcome of each:
 | P4.4 `prefix` serves more locally than round-robin on synthetic and toolagent | held |
 | P4.5 round-robin 4 × 5 GiB serves less than 1 × 20 GiB | held |
 | P5.1 zero duration reproduces the command | held |
-| P5.2 duration does not raise `local_chunks` and does not lower PUT | wrong for `local_chunks` on conversation and toolagent; PUT part held |
-| P5.3 duration changes `local_chunks`, GET, PUT by under 5% on conversation and toolagent | wrong |
+| P5.2 duration does not raise `local_chunks` and does not lower PUT | wrong for `local_chunks` on all three traces (synthetic: +2.5% at slow with the GPU off, +15.6% to +23.9% with one instance and the H100); the PUT part held |
+| P5.3 duration changes `local_chunks`, GET, PUT by under 5% on conversation and toolagent | wrong. With the GPU off the largest change is −16.8% (toolagent GET at slow) and `local_chunks` rises up to 15.1%; with the GPU on `local_chunks` goes from 124 to 263,486 (toolagent, slow) |
 | P6.1 a distinct-chunk-sized remote reproduces the command | held |
 | P6.2 GET falls and PUT rises as the remote shrinks | held |
 | P6.3 `local_chunks` rises as the remote shrinks, by under 5% | wrong: with the GPU off it falls slightly; with the GPU on it rises from 22 to 5,191 on conversation |
@@ -114,13 +168,14 @@ as Arrow tables, metadata excluded). `local_chunks` and `gpu_skip_chunks` are
 
 GPU only (H100 capacity, CPU off): `chunks` equals the input's on every
 request of all three traces and `local_chunks` is 0. `gpu_skip_chunks` is
-24,895 (conversation), 278,160 (toolagent) and 17,533 (synthetic).
+24,895 (conversation), 278,160 (toolagent) and 17,533 (synthetic). The stage
+exits non-zero if any control fails.
 
-Every command run on a Mooncake trace in this experiment (87 runs: 21 here,
-39 in Part 2, 15 in Part 3, 12 in Part 4) was replayed through
-`tiers_model.py`, and every request's `chunks`, `local_chunks`,
-`gpu_skip_chunks` and `instance`, and the footer totals, matched. A stage
-fails if one does not.
+Every command run on a Mooncake trace in this experiment (each row of
+`controls.csv`, `sweep.csv`, `cpu-gpu.csv`, `gpu.csv` and `instances.csv`) was
+replayed through `tiers_model.py`, and every request's `chunks`,
+`local_chunks`, `gpu_skip_chunks` and `instance`, and the footer totals,
+matched. A stage fails if one does not.
 
 The counting run on the command's output for the design's two examples:
 
@@ -163,114 +218,214 @@ than every trace's distinct chunks) the command gives exactly the ceiling.
 
 Conversation's curve has two steps. 1 to 5 GiB captures the shared first
 chunks; it then stays between 4.07% and 4.89% from 5 to 100 GiB, and rises
-from 200 GiB, where the CPU starts to hold earlier turns of a conversation. It
-is within 1% of its ceiling at 8 TiB (0.9969 of it) and not at 4 TiB (0.9798).
-Toolagent is at half its ceiling by 5 GiB. Synthetic serves 0.23% at 5 GiB and
-needs about 2 TiB to approach its ceiling.
+from 200 GiB. I did not check which requests the hits above 200 GiB come from;
+earlier turns of the same conversation are a guess. It is within 1% of its
+ceiling at 8 TiB (0.9969 of it) and not at 4 TiB (0.9798). Toolagent is at
+half its ceiling by 5 GiB. Synthetic serves 0.23% at 5 GiB and needs about
+2 TiB to approach its ceiling.
 
 Remote counts at three CPU sizes:
 
-| Trace | CPU | EXISTS | 2nd round | GET | PUT | GET TiB | PUT TiB |
-|-------|-----|--------|-----------|-----|-----|---------|---------|
-| conversation | 0 | 222,921 | 0 | 211,258 | 348,284 | 7.25 | 11.96 |
-| conversation | 5 GiB | 200,170 | 176,186 | 188,507 | 348,284 | 6.47 | 11.96 |
-| conversation | 20 GiB | 198,740 | 187,077 | 187,077 | 348,284 | 6.42 | 11.96 |
-| toolagent | 0 | 472,072 | 0 | 452,224 | 329,993 | 15.53 | 11.33 |
-| toolagent | 5 GiB | 241,215 | 164,216 | 221,367 | 329,993 | 7.60 | 11.33 |
-| toolagent | 20 GiB | 198,135 | 174,935 | 178,287 | 329,993 | 6.12 | 11.33 |
-| synthetic | 0 | 157,930 | 0 | 155,577 | 81,770 | 5.34 | 2.81 |
-| synthetic | 5 GiB | 157,378 | 5 | 155,025 | 81,770 | 5.32 | 2.81 |
-| synthetic | 20 GiB | 151,951 | 163 | 149,598 | 81,770 | 5.14 | 2.81 |
+| Trace | CPU | EXISTS | 2nd round | EXISTS total | GET | PUT | GET TiB | PUT TiB |
+|-------|-----|--------|-----------|--------------|-----|-----|---------|---------|
+| conversation | 0 | 222,921 | 0 | 222,921 | 211,258 | 348,284 | 7.25 | 11.96 |
+| conversation | 5 GiB | 200,170 | 176,186 | 376,356 | 188,507 | 348,284 | 6.47 | 11.96 |
+| conversation | 20 GiB | 198,740 | 187,077 | 385,817 | 187,077 | 348,284 | 6.42 | 11.96 |
+| toolagent | 0 | 472,072 | 0 | 472,072 | 452,224 | 329,993 | 15.53 | 11.33 |
+| toolagent | 5 GiB | 241,215 | 164,216 | 405,431 | 221,367 | 329,993 | 7.60 | 11.33 |
+| toolagent | 20 GiB | 198,135 | 174,935 | 373,070 | 178,287 | 329,993 | 6.12 | 11.33 |
+| synthetic | 0 | 157,930 | 0 | 157,930 | 155,577 | 81,770 | 5.34 | 2.81 |
+| synthetic | 5 GiB | 157,378 | 5 | 157,383 | 155,025 | 81,770 | 5.32 | 2.81 |
+| synthetic | 20 GiB | 151,951 | 163 | 152,114 | 149,598 | 81,770 | 5.14 | 2.81 |
 
 PUT is the distinct-chunk count at every CPU size, as the design predicts for
 an unbounded remote. When the CPU tier holds the shared first chunk, most
 requests have `L > 0` and `r > g`, so almost every GET is repeated in a second
 EXISTS round: at 5 GiB on conversation, 176,186 second-round EXISTS against
-188,507 GETs.
+188,507 GETs. As a result the 5 GiB CPU tier alone raises conversation's
+EXISTS total from 222,921 to 376,356, while it lowers the first round from
+222,921 to 200,170.
 
 The design's real-trace check (conversation; 0, 1, 5, 20 GiB; GPU off):
 `local_chunks` is 0, 12,947, 22,751 and 24,181, rising with capacity, and the
 0 GiB point equals the control. The curve is not flat, so the hit-counter
 check the design asks for in that case did not apply.
 
-### Part 3: GPU on (`results/gpu.csv`, `results/diag-gpu-cpu.csv`, `results/summary.csv`)
+### Part 3: GPU on (`results/gpu.csv`, `results/cpu-gpu.csv`, `results/request-size.csv`, `results/diag-gpu-cpu.csv`, `results/summary.csv`)
 
 One instance, CPU 5 GiB:
 
-| Trace | GPU | local_chunks | gpu_skip_chunks | EXISTS | 2nd round | GET | PUT | GET TiB |
-|-------|-----|--------------|-----------------|--------|-----------|-----|-----|---------|
-| conversation | off | 22,751 | 0 | 200,170 | 176,186 | 188,507 | 348,284 | 6.47 |
-| conversation | H100 | 22 | 24,873 | 222,899 | 0 | 186,363 | 348,284 | 6.40 |
-| conversation | H200 | 22 | 28,446 | 222,899 | 0 | 182,790 | 348,284 | 6.28 |
-| toolagent | off | 230,857 | 0 | 241,215 | 164,216 | 221,367 | 329,993 | 7.60 |
-| toolagent | H100 | 124 | 278,036 | 471,948 | 0 | 174,064 | 329,993 | 5.98 |
-| toolagent | H200 | 54 | 282,244 | 472,018 | 0 | 169,926 | 329,993 | 5.83 |
-| synthetic | off | 552 | 0 | 157,378 | 5 | 155,025 | 81,770 | 5.32 |
-| synthetic | H100 | 476 | 17,057 | 157,454 | 1 | 138,044 | 81,770 | 4.74 |
-| synthetic | H200 | 458 | 29,624 | 157,472 | 0 | 125,495 | 81,770 | 4.31 |
+| Trace | GPU | local_chunks | gpu_skip_chunks | EXISTS | 2nd round | EXISTS total | GET | PUT | GET TiB |
+|-------|-----|--------------|-----------------|--------|-----------|--------------|-----|-----|---------|
+| conversation | off | 22,751 | 0 | 200,170 | 176,186 | 376,356 | 188,507 | 348,284 | 6.47 |
+| conversation | H100 | 22 | 24,873 | 222,899 | 0 | 222,899 | 186,363 | 348,284 | 6.40 |
+| conversation | H200 | 22 | 28,446 | 222,899 | 0 | 222,899 | 182,790 | 348,284 | 6.28 |
+| toolagent | off | 230,857 | 0 | 241,215 | 164,216 | 405,431 | 221,367 | 329,993 | 7.60 |
+| toolagent | H100 | 124 | 278,036 | 471,948 | 0 | 471,948 | 174,064 | 329,993 | 5.98 |
+| toolagent | H200 | 54 | 282,244 | 472,018 | 0 | 472,018 | 169,926 | 329,993 | 5.83 |
+| synthetic | off | 552 | 0 | 157,378 | 5 | 157,383 | 155,025 | 81,770 | 5.32 |
+| synthetic | H100 | 476 | 17,057 | 157,454 | 1 | 157,455 | 138,044 | 81,770 | 4.74 |
+| synthetic | H200 | 458 | 29,624 | 157,472 | 0 | 157,472 | 125,495 | 81,770 | 4.31 |
 
 Relative to GPU off, the H100 GPU lowers GET by 1.1% (conversation), 21.4%
 (toolagent) and 11.0% (synthetic), and the H200 by 3.0%, 23.2% and 19.1%.
 
-Turning the GPU on removes almost all CPU hits: `local_chunks` falls from
-22,751 to 22 on conversation and from 230,857 to 124 on toolagent. EXISTS
-rises by 11.4% and 95.7%, to 22 and 124 below the value with the CPU tier
-off (222,921 and 472,072 with CPU 0), the 22 and 124 being the remaining
-local chunks. In the model, the CPU tier stops serving once the GPU is
-on, and GET falls only by what the GPU itself skips.
+EXISTS, H100 against GPU off: the first round rises by 11.4% on conversation
+and 95.7% on toolagent, and the total over both rounds falls by 40.8% on
+conversation and rises by 16.4% on toolagent. With the GPU on there is almost
+no second round, because the second round needs `L > 0`.
 
-The mechanism, from the design's steps: a prefix hit in the CPU needs `c[0]`
-in the CPU. Step 5 writes to the CPU only chunks loaded after
-`max(Lc, G)`, and step 6 only chunks the remote lacks. The shared first chunk
-is in the remote after the first request and in the GPU from then on
-(`G >= 1`), so after its first CPU eviction nothing writes it back. With the
-GPU off, `c[0]` was in the CPU at lookup for 11,393 of 12,031 conversation
-requests; with the H100 GPU, for 11 (`diag-gpu-cpu.csv`; toolagent 20,345
-against 19). The command and the independent model agree on this; it follows
-from the design and is not an implementation difference. Whether LMCache
-behaves this way when it runs was not tested here (see Limits).
+With the GPU on, the 5 GiB CPU tier serves almost nothing: `local_chunks`
+falls from 22,751 to 22 on conversation and from 230,857 to 124 on
+toolagent. The mechanism, from the design's steps: a CPU hit needs `c[0]` in
+the CPU tier. With the GPU on, `c[0]` is in the GPU at almost every lookup
+(12,030 of 12,031 conversation requests, `diag-gpu-cpu.csv`), so `G >= 1`.
+Step 5 then writes to the CPU only chunks from `max(Lc, G)` on, and step 6
+only chunks the remote lacks; `c[0]` is in the remote after the first request.
+So once `c[0]` is evicted from the CPU tier, nothing writes it back. It is
+evicted when more chunks are written into the CPU tier between two lookups of
+`c[0]` than the tier holds. With the GPU off, `G = 0`, the next load writes
+`c[0]` back, and the tier recovers after each eviction. `c[0]` was in the
+CPU at lookup for 11,393 of 12,031 conversation requests with the GPU off and
+for 11 with the H100 (toolagent 20,345 against 19).
 
-### Part 4: four instances, 5 GiB CPU each (`results/instances.csv`)
+The condition is therefore a CPU tier smaller than the largest burst of chunks
+written into it between two lookups of the shared prefix. The CPU sweep with
+the H100 on shows it (`cpu-gpu.csv`; one instance; EXISTS is the total over
+both rounds):
 
-| Trace | Router | GPU | Requests per instance | local_chunks | gpu_skip | EXISTS | GET | PUT |
-|-------|--------|-----|-----------------------|--------------|----------|--------|-----|-----|
-| conversation | round-robin | off | 3008 3008 3008 3007 | 22,745 | 0 | 200,176 | 188,513 | 348,284 |
-| conversation | prefix (one instance) | off | 0 0 0 12031 | 22,751 | 0 | 200,170 | 188,507 | 348,284 |
-| conversation | round-robin | H100 | 3008 3008 3008 3007 | 174 | 27,923 | 222,747 | 183,161 | 348,284 |
-| conversation | prefix (one instance) | H100 | 0 0 0 12031 | 22 | 24,873 | 222,899 | 186,363 | 348,284 |
-| toolagent | round-robin | off | 5902 5902 5902 5902 | 229,465 | 0 | 242,607 | 222,759 | 329,993 |
-| toolagent | prefix (three instances) | off | 3449 9203 0 10956 | 276,335 | 0 | 195,737 | 175,889 | 329,993 |
-| toolagent | round-robin | H100 | 5902 5902 5902 5902 | 366 | 280,920 | 471,706 | 170,938 | 329,993 |
-| toolagent | prefix (three instances) | H100 | 3449 9203 0 10956 | 255,408 | 23,896 | 216,664 | 172,920 | 329,993 |
-| synthetic | round-robin | off | 999 998 998 998 | 594 | 0 | 157,336 | 154,983 | 81,770 |
-| synthetic | prefix | off | 1062 1048 956 927 | 2,555 | 0 | 155,375 | 153,022 | 81,770 |
-| synthetic | round-robin | H100 | 999 998 998 998 | 460 | 14,153 | 157,470 | 140,964 | 81,770 |
-| synthetic | prefix | H100 | 1062 1048 956 927 | 2,404 | 47,310 | 155,526 | 105,863 | 81,770 |
+| Trace | CPU | CPU chunks | local_chunks, GPU off | local_chunks, H100 | EXISTS, GPU off | EXISTS, H100 | GET, GPU off | GET, H100 |
+|-------|-----|------------|-----------------------|--------------------|-----------------|--------------|--------------|-----------|
+| conversation | 5 GiB | 142 | 22,751 | 22 | 376,356 | 222,899 | 188,507 | 186,363 |
+| conversation | 10 GiB | 284 | 23,810 | 22 | 383,129 | 222,899 | 187,448 | 186,363 |
+| conversation | 15 GiB | 426 | 24,063 | 194 | 385,113 | 222,727 | 187,195 | 186,363 |
+| conversation | 20 GiB | 568 | 24,181 | 24,173 | 385,817 | 385,111 | 187,077 | 186,363 |
+| conversation | 30 GiB | 853 | 24,331 | 24,315 | 385,517 | 384,969 | 186,927 | 186,363 |
+| conversation | 50 GiB | 1,422 | 24,681 | 24,681 | 384,817 | 384,603 | 186,577 | 186,363 |
+| conversation | 100 GiB | 2,844 | 27,345 | 27,345 | 379,489 | 379,489 | 183,913 | 183,913 |
+| toolagent | 5 GiB | 142 | 230,857 | 124 | 405,431 | 471,948 | 221,367 | 174,064 |
+| toolagent | 10 GiB | 284 | 259,976 | 244 | 385,121 | 471,828 | 192,248 | 174,064 |
+| toolagent | 15 GiB | 426 | 269,219 | 1,009 | 377,350 | 471,067 | 183,005 | 174,064 |
+| toolagent | 20 GiB | 568 | 273,937 | 23,557 | 373,070 | 621,456 | 178,287 | 174,064 |
+| toolagent | 30 GiB | 853 | 276,448 | 33,525 | 370,231 | 611,516 | 175,776 | 174,064 |
+| toolagent | 50 GiB | 1,422 | 277,899 | 268,304 | 368,323 | 377,667 | 174,325 | 174,064 |
+| toolagent | 100 GiB | 2,844 | 281,326 | 281,326 | 361,545 | 361,545 | 170,898 | 170,898 |
+| synthetic | 5 GiB | 142 | 552 | 476 | 157,383 | 157,455 | 155,025 | 138,044 |
+| synthetic | 10 GiB | 284 | 1,847 | 1,866 | 156,090 | 156,071 | 153,730 | 138,044 |
+| synthetic | 15 GiB | 426 | 3,561 | 3,639 | 154,513 | 154,301 | 152,016 | 138,044 |
+| synthetic | 20 GiB | 568 | 5,979 | 5,206 | 152,114 | 152,735 | 149,598 | 138,044 |
+| synthetic | 30 GiB | 853 | 8,364 | 7,683 | 149,582 | 150,260 | 147,213 | 138,044 |
+| synthetic | 50 GiB | 1,422 | 16,168 | 14,975 | 141,886 | 143,051 | 139,409 | 137,974 |
+| synthetic | 100 GiB | 2,844 | 27,943 | 27,943 | 130,104 | 130,104 | 127,634 | 127,634 |
+
+On conversation every request looks up `c[0]`, so the burst between two
+lookups is what one request writes, at most its prompt: 492 chunks. The
+collapse holds at 15 GiB (426 chunks) and is gone at 20 GiB (568 chunks). On
+toolagent, four first chunks share one CPU tier, so requests with the other
+prefixes also write between two lookups of a given prefix; the collapse is
+partial at 20 and 30 GiB, and `local_chunks` with the H100 is 268,304 against
+277,899 with the GPU off at 50 GiB and equal at 100 GiB. Synthetic has no prefix that
+most requests share, and with the H100 its CPU hits stay close to the GPU-off
+values at every size (the largest gap is at 50 GiB: 14,975 against 16,168).
+
+The same condition, tested by request size (`request-size.csv`; one
+instance, 5 GiB; the trace restricted to requests of at most N chunks; run
+through `tiers_model.py`, not the command):
+
+| Trace | N | Requests | local_chunks, GPU off | local_chunks, H100 |
+|-------|---|----------|-----------------------|--------------------|
+| conversation | 100 | 10,688 | 21,375 | 21,375 |
+| conversation | 142 | 11,346 | 22,691 | 22,691 |
+| conversation | 143 | 11,357 | 22,702 | 12,025 |
+| conversation | 200 | 11,649 | 22,717 | 48 |
+| conversation | all | 12,031 | 22,751 | 22 |
+| toolagent | 100 | 22,409 | 251,408 | 19,521 |
+| toolagent | 142 | 23,012 | 242,430 | 3,158 |
+| toolagent | 143 | 23,021 | 242,318 | 1,246 |
+| toolagent | 200 | 23,275 | 236,932 | 88 |
+| toolagent | all | 23,608 | 230,857 | 124 |
+
+With only requests of at most 142 chunks, no conversation request can write
+more than the tier holds, and conversation gives 22,691 with and without the
+GPU. Allowing 143-chunk requests (11 more) halves the GPU-on figure. Toolagent
+still collapses at 142 chunks (242,430 to 3,158), because its prefixes also
+evict each other.
+
+The command and the independent model agree on all of this; it follows from
+the design's steps and is not an implementation difference. A second
+reviewer read the LMCache v0.5.5 and vLLM v0.31.0 source and could not refute
+the collapse. Neither program was run, so it is not confirmed (see Limits).
+Design approximation A6 (which chunks of an oversized store are kept) was
+ruled out as the cause: in LMCache the store starts after the lookup hit, so
+the shared first chunk is not in it and is evicted either way.
+
+Loads larger than the CPU tier (`diag-gpu-cpu.csv`, one instance, 5 GiB).
+In the model, 218 conversation requests load more than 142 chunks with the
+GPU off, and 220 load more than the tier can free while their own CPU hits
+are pinned (142 minus `Lc`); with the H100, both counts are 218. Toolagent:
+200 and 201 with the GPU off, 199 with the H100. Synthetic: 375 with the GPU
+off, 319 with the H100. The model streams such a load chunk by chunk. By the
+source reading, LMCache allocates every buffer of a load before releasing any
+and waits for buffers without a limit, so such a load cannot complete; the
+request then times out and fails. The GPU-off figure of 22,751 at 5 GiB may
+therefore not be reachable in LMCache at that size. This was read in the
+source, not run.
+
+### Part 4: four instances, 5 GiB CPU each (`results/instances.csv`, `results/instances-per-instance.csv`)
+
+| Trace | Router | GPU | Requests per instance | local_chunks | gpu_skip | EXISTS | EXISTS total | GET | PUT |
+|-------|--------|-----|-----------------------|--------------|----------|--------|--------------|-----|-----|
+| conversation | round-robin | off | 3008 3008 3008 3007 | 22,745 | 0 | 200,176 | 378,639 | 188,513 | 348,284 |
+| conversation | prefix (one instance) | off | 0 0 0 12031 | 22,751 | 0 | 200,170 | 376,356 | 188,507 | 348,284 |
+| conversation | round-robin | H100 | 3008 3008 3008 3007 | 174 | 27,923 | 222,747 | 222,887 | 183,161 | 348,284 |
+| conversation | prefix (one instance) | H100 | 0 0 0 12031 | 22 | 24,873 | 222,899 | 222,899 | 186,363 | 348,284 |
+| toolagent | round-robin | off | 5902 5902 5902 5902 | 229,465 | 0 | 242,607 | 407,941 | 222,759 | 329,993 |
+| toolagent | prefix (three instances) | off | 3449 9203 0 10956 | 276,335 | 0 | 195,737 | 360,700 | 175,889 | 329,993 |
+| toolagent | round-robin | H100 | 5902 5902 5902 5902 | 366 | 280,920 | 471,706 | 471,706 | 170,938 | 329,993 |
+| toolagent | prefix (three instances) | H100 | 3449 9203 0 10956 | 255,408 | 23,896 | 216,664 | 216,853 | 172,920 | 329,993 |
+| synthetic | round-robin | off | 999 998 998 998 | 594 | 0 | 157,336 | 157,337 | 154,983 | 81,770 |
+| synthetic | prefix | off | 1062 1048 956 927 | 2,555 | 0 | 155,375 | 155,429 | 153,022 | 81,770 |
+| synthetic | round-robin | H100 | 999 998 998 998 | 460 | 14,153 | 157,470 | 157,471 | 140,964 | 81,770 |
+| synthetic | prefix | H100 | 1062 1048 956 927 | 2,404 | 47,310 | 155,526 | 155,530 | 105,863 | 81,770 |
 
 On conversation, `prefix` sends all 12,031 requests to one instance because
 every request starts with chunk 0; its rows are the one-instance results
 (identical to Part 3's), not a four-instance result. On toolagent, `prefix`
-uses three instances: the 18 requests with the fourth first chunk went to the
-same instance as those with chunk 0 (10,956 requests together). Only synthetic gives a four-instance
-`prefix` result.
+uses three instances: the requests with the fourth first chunk went to the
+same instance as those with chunk 0 (10,956 requests together). Only
+synthetic gives a four-instance `prefix` result.
 
 Round-robin with four 5 GiB instances serves about what one 5 GiB instance
 serves (conversation 22,745 against 22,751; toolagent 229,465 against
 230,857), and less than one 20 GiB instance (24,181; 273,937; 5,979 on
-synthetic against 594). Toolagent with `prefix` and the GPU on keeps its CPU
-hits (255,408), unlike every other GPU-on run on conversation and toolagent.
-I do not know why; it was not investigated.
+synthetic against 594).
 
-### Part 5: A1, request duration (`results/a1.csv`, `results/summary.csv`)
+Toolagent with `prefix` and the GPU on keeps most of its CPU hits (255,408).
+Per instance (`instances-per-instance.csv`): instances 0 and 1 receive one
+prefix each, and their longest prompts are 28 and 118 chunks, so no request
+there can fill a 142-chunk tier and the shared chunk stays. Their
+`local_chunks` barely change when the GPU is turned on (34,493 to 34,491 and
+221,007 to 220,897). Instance 3 has prompts up to 492 chunks and collapses
+(20,835 to 20). This is Part 3's condition again, per instance.
+
+### Part 5: A1, request duration (`results/a1.csv`, `results/a1-gpu-noevict.csv`, `results/a1-load.csv`, `results/summary.csv`)
+
+No row in this part estimates a deployment. The model has no queueing, and
+at every setting the trace offers more input tokens per second to an
+instance than the assumed prefill rate (`a1-load.csv`): for one instance, 4
+to 6 times the rate at 10,000 tokens/s and 16 to 24 times at the slow
+setting; for four instances, 1.0 to 1.5 times and 4 to 6 times. In-flight
+requests therefore pile up in a way a real engine would prevent by queueing.
+The rows measure how sensitive the model is to duration.
 
 `model_ext.py` adds a duration
 `d = input_tokens / prefill_rate + output_tokens / decode_rate` to each
 request. Lookups and loads happen at arrival; stores, the remote PUT and the
 GPU update happen at arrival plus `d`. While a request runs, its CPU lookup
 hits stay pinned, and in the GPU its present chunks stay pinned and its
-missing chunks reserve slots. There is no queueing: when pins and
-reservations leave nothing to evict, the GPU goes over capacity and
-`gpu_overcommit` counts it. The rates are assumptions, not measurements:
+missing chunks reserve slots. When pins and reservations leave nothing to
+evict, the GPU goes over its capacity and `gpu_overcommit` counts it. The
+rates are assumptions, not measurements:
 
 | Setting | Prefill tokens/s | Decode tokens/s |
 |---------|------------------|-----------------|
@@ -279,55 +434,106 @@ reservations leave nothing to evict, the GPU goes over capacity and
 | prefill+decode | 10,000 | 50 |
 | slow | 2,500 | 25 |
 
-A diagnostic, `prefill+decode-pins-not-held`, releases the CPU pins at
-arrival, as at zero duration.
+This model differs from the engines in two ways that matter below. First,
+it holds a request's CPU pins until the request ends, decode included;
+LMCache releases them before the request's first store
+(`vllm_v1_adapter.py:1137-1139`, by the source reading). The diagnostic
+settings marked "pins not held" release them at arrival, as at zero duration.
+Second, it adds a request's chunks to the GPU only at completion and lets the
+GPU hold more than its capacity. vLLM caches blocks when it schedules them,
+refuses a request that does not fit, and never evicts blocks in use
+(`v1/core/kv_cache_manager.py:534-536`, `:608-612`, by the same reading).
 
 The zero setting reproduced the command exactly (every request's `chunks`,
 `L`, `g`, `instance`), and its remote counts equal the counts from replaying
 the command's output, in all 12 configurations (3 traces × 4 configurations).
 
-Relative change from zero duration, GPU off, one instance:
+Relative change from zero duration, one instance, GPU off:
 
-| Trace | Setting | local_chunks | EXISTS | GET | PUT |
-|-------|---------|--------------|--------|-----|-----|
-| conversation | prefill | +3.0% | −0.35% | −0.37% | +0.01% |
-| conversation | prefill+decode | +5.7% | −0.79% | −0.84% | +0.08% |
-| conversation | slow | +6.1% | −1.74% | −1.86% | +0.60% |
-| conversation | prefill+decode, pins not held | −2.8% | +0.18% | +0.19% | +0.08% |
-| toolagent | prefill | +3.7% | −3.6% | −3.9% | +0.03% |
-| toolagent | prefill+decode | +4.4% | −4.4% | −4.8% | +0.12% |
-| toolagent | slow | +15.1% | −15.4% | −16.8% | +0.67% |
-| toolagent | prefill+decode, pins not held | +0.55% | −0.68% | −0.74% | +0.12% |
-| synthetic | prefill | −2.5% | −0.38% | −0.39% | +0.75% |
-| synthetic | prefill+decode | −9.4% | −0.40% | −0.41% | +0.84% |
-| synthetic | slow | +2.5% | −1.96% | −2.0% | +3.8% |
+| Trace | Setting | local_chunks | EXISTS | EXISTS total | GET | PUT |
+|-------|---------|--------------|--------|--------------|-----|-----|
+| conversation | prefill | +3.0% | −0.35% | +1.4% | −0.37% | +0.01% |
+| conversation | prefill+decode | +5.7% | −0.79% | +2.4% | −0.84% | +0.08% |
+| conversation | slow | +6.1% | −1.7% | +1.4% | −1.9% | +0.60% |
+| conversation | prefill+decode, pins not held | −2.8% | +0.18% | −0.70% | +0.19% | +0.08% |
+| conversation | slow, pins not held | −2.5% | −0.76% | −1.9% | −0.81% | +0.60% |
+| toolagent | prefill | +3.7% | −3.5% | −0.85% | −3.9% | +0.03% |
+| toolagent | prefill+decode | +4.4% | −4.4% | +0.24% | −4.8% | +0.12% |
+| toolagent | slow | +15.1% | −15.4% | −7.0% | −16.8% | +0.67% |
+| toolagent | prefill+decode, pins not held | +0.55% | −0.68% | −1.9% | −0.74% | +0.12% |
+| toolagent | slow, pins not held | +0.48% | −1.4% | −2.7% | −1.5% | +0.67% |
+| synthetic | prefill | −2.5% | −0.38% | −0.38% | −0.39% | +0.75% |
+| synthetic | prefill+decode | −9.4% | −0.40% | −0.40% | −0.41% | +0.84% |
+| synthetic | slow | +2.5% | −2.0% | −2.0% | −2.0% | +3.8% |
+| synthetic | prefill+decode, pins not held | −12.3% | −0.39% | −0.39% | −0.40% | +0.84% |
+| synthetic | slow, pins not held | −1.5% | −1.9% | −1.9% | −2.0% | +3.8% |
 
-With the GPU off, duration raises local hits on conversation and toolagent
-and lowers EXISTS and GET; that is the opposite of the direction the design
-gives for A1. The diagnostic attributes most of the rise to the held pins:
-releasing them at arrival takes conversation from +5.7% to −2.8% and
-toolagent from +4.4% to +0.55%. A pinned shared-prefix chunk cannot be evicted
-while any request that hit it is running, so the hot prefix stays in the CPU.
-PUT rises at every setting by the PUTs of chunks that a request still in
-flight had already stored (`dup_put`: 279 on conversation at prefill+decode,
-2,102 at slow).
+With the GPU off and pins held, duration raises local hits on conversation
+and toolagent and lowers the first-round EXISTS and GET, which is the
+opposite of the direction the design gives for A1. The direction depends on
+the pin choice: with pins released at arrival, conversation's `local_chunks`
+changes by −2.8% and toolagent's by +0.55% at prefill+decode. A pinned
+shared-prefix chunk cannot be evicted while any request that hit it is
+running, so with pins held the hot prefix stays in the CPU. PUT rises at
+every setting by the PUTs of chunks that another in-flight request also
+stores (`dup_put`: 279 on conversation at prefill+decode, 2,102 at slow).
 
-With the GPU on, duration changes the result far more. Conversation, one
-instance, H100: `local_chunks` goes from 22 to 24,048 at prefill+decode and
-EXISTS falls 10.9%; toolagent goes from 124 to 263,486 at slow and EXISTS
-falls 56.3%. These runs have large `gpu_overcommit` counts (13,737 and 47,113):
-in-flight requests hold more chunks than the GPU has, so the shared prefix is
-evicted from the GPU, `G` drops to 0, the load writes `c[0]` back into the CPU,
-and the CPU tier serves again (Part 3's mechanism, reversed). At these rates
-one instance receives 4 to 6 times the 10,000 prefill tokens/s assumed (input
-tokens/s above), so a real instance would queue requests, which the model does
-not do; the one-instance GPU-on rows at prefill+decode and slow describe an
-overloaded instance and are not an estimate for a deployment. The
-four-instance rows overcommit less (11 times on conversation at
-prefill+decode) and still move: conversation `local_chunks` from 174 to 17,657,
-EXISTS −8.0%.
+With the GPU on, `local_chunks` and EXISTS, against zero duration
+(`gpu_overcommit` is the number of times the GPU went over capacity):
 
-### Part 6: A5, finite remote (`results/a5.csv`, `results/a5-exists-touch.csv`)
+| Trace | Instances | Setting | local_chunks | EXISTS | EXISTS total | GET | gpu_overcommit |
+|-------|-----------|---------|--------------|--------|--------------|-----|----------------|
+| conversation | 1 | zero | 22 | 222,899 | 222,899 | 186,363 | 0 |
+| conversation | 1 | prefill | 56 | −0.02% | −0.02% | +0.01% | 691 |
+| conversation | 1 | prefill+decode | 24,048 | −10.9% | +72.9% | +0.20% | 13,737 |
+| conversation | 1 | prefill+decode, pins not held | 102 | −0.16% | −0.16% | +0.20% | 13,737 |
+| conversation | 1 | slow | 24,146 | −11.8% | +71.2% | −0.73% | 24,024 |
+| conversation | 1 | slow, pins not held | 132 | −0.99% | −0.99% | −0.67% | 24,024 |
+| conversation | 4 | zero | 174 | 222,747 | 222,887 | 183,161 | 0 |
+| conversation | 4 | prefill | 38 | +0.05% | −0.01% | +0.21% | 0 |
+| conversation | 4 | prefill+decode | 17,657 | −8.0% | +53.5% | +0.13% | 11 |
+| conversation | 4 | prefill+decode, pins not held | 118 | −0.10% | −0.16% | +0.13% | 11 |
+| toolagent | 1 | zero | 124 | 471,948 | 471,948 | 174,064 | 0 |
+| toolagent | 1 | prefill | 5,659 | −1.2% | −1.2% | +1.0% | 971 |
+| toolagent | 1 | prefill+decode | 144,498 | −30.7% | +6.2% | +14.0% | 26,566 |
+| toolagent | 1 | prefill+decode, pins not held | 118,105 | −25.1% | −24.9% | +15.9% | 26,566 |
+| toolagent | 1 | slow | 263,486 | −56.3% | −19.6% | +5.8% | 47,113 |
+| toolagent | 1 | slow, pins not held | 37,719 | −8.4% | −8.4% | +7.1% | 47,113 |
+| toolagent | 4 | zero | 366 | 471,706 | 471,706 | 170,938 | 0 |
+| toolagent | 4 | prefill | 136 | +0.03% | +0.03% | −0.16% | 0 |
+| toolagent | 4 | prefill+decode | 11,046 | −2.4% | +19.8% | +0.69% | 154 |
+| toolagent | 4 | slow | 80,404 | −17.4% | +18.5% | +3.9% | 6,777 |
+
+At prefill only, the CPU hits do not come back: conversation stays at 56
+(one instance) and 38 (four), and toolagent with four instances falls from
+366 to 136. At prefill+decode they come back on conversation (22 to 24,048 with
+one instance, 174 to 17,657 with four), and the cause is the held CPU pins,
+not the GPU. `c[0]` is in the GPU at 12,021 of 12,031 arrivals; a GPU of
+400,000 chunks, which never evicts and never overcommits, gives the same
+24,048 (`a1-gpu-noevict.csv`); releasing the CPU pins at arrival gives 102
+(four instances: 118 instead of 17,657). With pins held, `c[0]` stays pinned
+in the CPU tier while any request that hit it is in flight; it is in the CPU
+tier at 12,021 of the 12,031 arrivals (`first_in_cpu`), so after the first
+requests it is not evicted.
+
+On toolagent both causes contribute. With pins held and released, one
+instance gives 144,498 and 118,105 at prefill+decode, and 263,486 and 37,719 at
+slow. With a GPU that never evicts it gives 22,373 at prefill+decode, so most
+of the 144,498 there comes from the H100's evictions while in-flight requests
+reserve its slots: the shared prefix is evicted from the GPU, `G` drops to 0,
+the load writes `c[0]` back into the CPU, and Part 3's mechanism no longer
+applies.
+
+Both causes come from choices in `model_ext.py` that differ from the engines
+as read in the source: LMCache releases the CPU pins before the store, and
+vLLM refuses a request that does not fit and never evicts a block in use. The
+GPU-on rows at prefill+decode and slow therefore overstate the effect of
+duration. The conversation rows with pins not held (102 and 118 at
+prefill+decode) are closer to what the source reading implies; there the
+never-evicting GPU gives the same values, so the GPU overcommit does not
+affect them.
+
+### Part 6: A5, finite remote (`results/a5.csv`, `results/a5-exists-touch.csv`, `results/a5-pin-stores.csv`)
 
 `model_ext.py` replaces the ever-stored set with an LRU of `remote_chunks`
 chunks. A GET moves its chunk to the most-recent end and a PUT inserts there.
@@ -339,32 +545,52 @@ counts equal the replay counts) in all 12 configurations under both rules.
 
 Conversation, one instance, EXISTS leaves recency alone:
 
-| Remote | Remote GiB | local_chunks (GPU off) | GET | PUT | re-PUT | local_chunks (H100) | EXISTS (H100) | GET (H100) |
-|--------|------------|------------------------|-----|-----|--------|---------------------|---------------|------------|
-| 0.01 | 122.4 | 22,702 | 7,102 | 529,738 | 181,454 | 5,191 | 36,079 | 4,689 |
-| 0.05 | 612.2 | 22,722 | 88,985 | 447,835 | 99,551 | 1,059 | 122,161 | 86,602 |
-| 0.1 | 1,224.4 | 22,737 | 136,866 | 399,939 | 51,655 | 433 | 170,779 | 134,618 |
-| 0.25 | 3,061.1 | 22,750 | 181,045 | 355,747 | 7,463 | 166 | 215,264 | 178,876 |
-| 0.5 | 6,122.2 | 22,751 | 186,605 | 350,186 | 1,902 | 144 | 220,834 | 184,423 |
-| 1.0 | 12,244.4 | 22,751 | 188,507 | 348,284 | 0 | 22 | 222,899 | 186,363 |
+| Remote | Remote GiB | local_chunks (GPU off) | GET | PUT | re-PUT | local_chunks (H100) | EXISTS (H100) | EXISTS total (H100) | GET (H100) |
+|--------|------------|------------------------|-----|-----|--------|---------------------|---------------|---------------------|------------|
+| 0.01 | 122.4 | 22,702 | 7,102 | 529,738 | 181,454 | 5,191 | 36,079 | 37,081 | 4,689 |
+| 0.05 | 612.2 | 22,722 | 88,985 | 447,835 | 99,551 | 1,059 | 122,161 | 126,747 | 86,602 |
+| 0.1 | 1,224.4 | 22,737 | 136,866 | 399,939 | 51,655 | 433 | 170,779 | 172,880 | 134,618 |
+| 0.25 | 3,061.1 | 22,750 | 181,045 | 355,747 | 7,463 | 166 | 215,264 | 216,502 | 178,876 |
+| 0.5 | 6,122.2 | 22,751 | 186,605 | 350,186 | 1,902 | 144 | 220,834 | 222,043 | 184,423 |
+| 1.0 | 12,244.4 | 22,751 | 188,507 | 348,284 | 0 | 22 | 222,899 | 222,899 | 186,363 |
 
-A smaller remote turns GETs into PUTs: at 1% of the distinct chunks (122 GiB),
-conversation's GET falls from 188,507 to 7,102 and PUT rises from 348,284 to
-529,738, of which 181,454 are re-PUTs of evicted chunks. GET falls and PUT
-rises monotonically with every configuration on every trace.
+A smaller remote turns GETs into PUTs: at 1% of the distinct chunks (122.4
+GiB), conversation's GET falls from 188,507 to 7,102 and PUT rises from
+348,284 to 529,738, of which 181,454 are re-PUTs of evicted chunks. GET falls
+and PUT rises monotonically with every configuration on every trace.
 
 With the GPU off, the local result barely moves: `local_chunks` changes by
 −0.22% on conversation and −0.01% on toolagent at the 1% remote, and not at
-all on synthetic. It falls rather than rises: more re-stored chunks pass
-through the CPU and evict the shared prefix.
+all on synthetic. It falls rather than rises, for this reason: a smaller
+remote turns loads into stores, and a request's CPU hits are pinned during
+its loads (step 5) but not during its stores (step 6), so a store can evict
+the request's own hits, including `c[0]`. Keeping the hits pinned during the
+stores removes the effect at every remote size (`a5-pin-stores.csv`, one
+instance, GPU off):
+
+| Trace | Remote | local_chunks, design | local_chunks, hits pinned during stores |
+|-------|--------|----------------------|-----------------------------------------|
+| conversation | 0.01 | 22,702 | 24,061 |
+| conversation | 0.05 | 22,722 | 24,061 |
+| conversation | 0.1 | 22,737 | 24,061 |
+| conversation | 1.0 | 22,751 | 24,061 |
+| toolagent | 0.01 | 230,835 | 231,371 |
+| toolagent | 0.05 | 230,845 | 231,371 |
+| toolagent | 0.1 | 230,850 | 231,371 |
+| toolagent | 1.0 | 230,857 | 231,371 |
+
+Pinning during the stores also changes the value at the 1.0 remote, so it is
+a diagnostic and does not reproduce the command.
 
 With the GPU on, `local_chunks` rises as the remote shrinks (conversation 22 to
 5,191; toolagent 124 to 31,907), but only under the rule that an EXISTS does
 not refresh recency. The shared first chunk is always in the GPU, so it is
 never fetched; with EXISTS not refreshing it, it ages out of the remote, is
 PUT again, and step 6 writes it back to the CPU. In `a5-exists-touch.csv` the
-GPU-on `local_chunks` is 22 and 124 at every remote size, and GET and PUT are
-close to the other rule's.
+GPU-on `local_chunks` is 22 and 124 at every remote size. GET and PUT under
+the two rules are close (toolagent, one instance, H100, 1% remote: GET 4,526
+and 4,780, PUT 504,769 and 499,277), but EXISTS is not: 265,826 under the
+first rule and 303,048 when an EXISTS refreshes recency.
 
 ## What was measured and what was inferred
 
@@ -375,14 +601,29 @@ exists, and the full regeneration gave the same tables):
   configurations;
 - that the command and `tiers_model.py` agree on every request of every run;
 - that both extensions reduce to the command at zero duration and at a
-  remote of the distinct-chunk count.
+  remote of the distinct-chunk count. These checks do not exercise
+  overlapping requests (at zero duration none overlap) or remote eviction
+  (`remote_evictions` is 0 in all 12 rows at the 1.0 remote);
+- the diagnostics: the CPU sweep with the GPU on, the request-size
+  restriction, the per-instance rows, the pins-not-held and never-evicting
+  GPU rows of A1, and the pinned-stores rows of A5.
 
-Inferred from reading the model, not from measurement:
+Inferred from reading the model, and supported by the diagnostics:
 
-- the mechanisms given for Part 3 (CPU tier starved of the shared prefix when
-  the GPU is on), Part 5 (held pins protect the hot prefix; the diagnostic
-  supports it) and Part 6 (the GPU-held prefix ages out of an LRU remote when
-  EXISTS does not refresh it; the EXISTS-refresh variant supports it).
+- the mechanism of the Part 3 collapse (the shared prefix is evicted from
+  the CPU tier by a burst larger than the tier and, with the GPU holding it,
+  never written back), supported by the CPU sweep and the request-size rows;
+- the Part 5 mechanisms (held CPU pins on conversation; held pins and GPU
+  overcommit on toolagent), supported by the pins-not-held and never-evicting
+  GPU rows;
+- the Part 6 mechanisms (stores evicting unpinned hits with the GPU off; the
+  GPU-held prefix ageing out of an LRU remote when EXISTS does not refresh
+  it), supported by the pinned-stores rows and the EXISTS-refresh variant.
+
+Read in the LMCache v0.5.5 and vLLM v0.31.0 source by a reviewing agent and
+not run: that LMCache would show the same collapse; that it releases CPU pins
+before the store; that it cannot complete a load larger than the free CPU
+tier; and how vLLM's GPU cache admits and evicts blocks.
 
 Not measured: anything about a real deployment. No vLLM, LMCache or remote
 store was run. The GPU capacities and the prefill and decode rates are
@@ -392,17 +633,23 @@ a cluster serving them would send to its remote.
 ## Limits
 
 - The GPU-on result in Part 3 rests on the design's step 5 (loads skip chunks
-  the GPU holds, so they are not written to the CPU). If LMCache's retrieve
-  writes masked chunks to the CPU, or a deployment's GPU evicts the shared
-  prefix (A1 and A2 both make that likelier), the CPU tier serves again.
-  Part 5 shows how sensitive this is: modest concurrency brings the CPU hits
-  back.
-- A1's model has no queueing and does not model CPU buffers held by puts in
-  flight or other requests' allocations (A6). The one-instance traces are
-  above the assumed per-instance prefill rate.
+  the GPU holds, so they are not written to the CPU) and on a CPU tier
+  smaller than the largest burst written between two lookups of the shared
+  prefix. If LMCache's retrieve writes masked chunks to the CPU, or a
+  deployment's GPU evicts the shared prefix, the CPU tier serves again. In
+  the model the CPU hits return with the GPU on only when CPU pins are held
+  through decode or the GPU is overcommitted (Part 5); at prefill-only
+  durations they do not.
+- The GPU-off CPU figures at 5 GiB include requests whose loads LMCache could
+  not complete (Part 3); the model streams those loads.
+- A1's model has no queueing, holds CPU pins until the request ends (LMCache
+  releases them before the store), adds chunks to the GPU only at completion
+  and lets it overcommit (vLLM does neither), and does not model CPU buffers
+  held by puts in flight or other requests' allocations (A6). Every setting
+  offers more load per instance than the assumed prefill rate.
 - A1 uses one duration for both visibility and pins. In LMCache the stores
-  happen during prefill, and the lookup pins end at the request's next save,
-  so visibility and pins in a real engine are shorter than prefill + decode.
+  happen during prefill, so visibility in a real engine is shorter than
+  prefill + decode.
 - A5's result with the GPU on depends on whether an EXISTS refreshes recency
   in the remote; the two variants bracket it.
 - Qwen3-8B's `max_position_embeddings` is 40,960 (its Hugging Face
@@ -424,9 +671,12 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages
-`prepare examples controls sweep gpu instances a1 a5 a5x diag summary`
-(about 6 minutes here). Each stage can be run alone:
-`run.sh DATA STAGE...`. Every `cachesim` command line is appended to
-`DATA/commands.log`. The tables are rewritten in `experiments/local-tiers/results/`;
+`prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x
+a5p diag sizes summary` (about 8 minutes on the machine used, after the
+build). `perinst` reads the outputs `instances` wrote, and `summary` reads
+the other tables. Each stage can be run alone: `run.sh DATA STAGE...`. The
+data directory is refused if it resolves to the repository or a path inside
+it. Every `cachesim` command line is appended to `DATA/commands.log`. The
+tables are rewritten in `experiments/local-tiers/results/`;
 `git diff experiments/local-tiers/results` is empty when the numbers
 reproduce.

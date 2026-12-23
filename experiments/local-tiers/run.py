@@ -432,11 +432,13 @@ def a1(ctx, configs=EXT_CONFIGS, csv_name="a1.csv", with_zero=True):
             for sname, pre, dec, hold in settings:
                 row = ext_run(ctx, t, a, cfg, prefill=pre, decode=dec, hold_pins=hold)
                 row.update(trace=t, config=cfg[0], setting=sname,
-                           prefill_tok_s=pre or "", decode_tok_s=dec or "")
+                           prefill_tok_s=pre or "", decode_tok_s=dec or "",
+                           gpu_chunks=cfg[2] // common.CHUNK_TOKENS)
                 rows.append(row)
                 print(t, cfg[0], sname, row["local_chunks"], row["matches_command"], file=sys.stderr)
     common.write_csv(os.path.join(RESULTS, csv_name), rows,
-                     ["trace", "config", "setting", "prefill_tok_s", "decode_tok_s"] + EXT_FIELDS)
+                     ["trace", "config", "setting", "prefill_tok_s", "decode_tok_s"] + EXT_FIELDS
+                     + ["gpu_chunks"])
     if not all(r["matches_command"] and r["counts_match_replay"]
                for r in rows if r["setting"] == "zero"):
         sys.exit("a1: the zero setting does not reproduce the command")

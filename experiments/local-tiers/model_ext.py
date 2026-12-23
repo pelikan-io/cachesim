@@ -1,4 +1,5 @@
-"""tiers_model.Model extended with the two approximations T7 estimates.
+"""tiers_model.Model extended with the two approximations this experiment
+estimates.
 
 A1, request duration. Request i arrives at its trace timestamp and takes
 d_i = input_tokens / prefill_rate + output_tokens / decode_rate seconds
