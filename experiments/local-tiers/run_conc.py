@@ -158,7 +158,8 @@ def controls(rows, repeat_row):
             "cpu_overflow_requests", "exists", "exists2", "exists_total", "batched_exists",
             "get", "put", "dup_put", "re_put", "gpu_overcommit", "max_in_flight",
             "requests_per_instance", "matches_command", "counts_match_replay",
-            "first_in_gpu", "first_in_cpu", "load_over_cpu"]
+            "first_in_gpu", "first_in_cpu", "load_over_cpu", "gpu_chunks", "prefill_tok_s",
+            "decode_tok_s"]
     bad = []
     for r in a1:
         s = r["setting"]
@@ -194,7 +195,8 @@ def controls(rows, repeat_row):
     out.append(dict(control="4 switch 2 on: gpu_overcommit 0", rows=len(sel), failed=len(bad),
                     detail=""))
 
-    # Repeat: one arm run a second time, in this process.
+    # Repeat: one arm run a second time, in the parent process (the first
+    # run is in a pool worker).
     t, c, s, hold, slots, wfs = REPEAT
     first = key[(t, c, s, "held" if hold else "not held",
                  "unbounded" if slots is None else slots, wfs)]
@@ -406,7 +408,8 @@ def claims():
             f"{r['deviation_pct']}" for r, o in pairs),
         all(r["config"].startswith("4x") and r["setting"] == "prefill+decode" for r, _ in down))
 
-    # K6: overload.
+    # K6: overload. Spans from results/inputs.csv (the prepare stage).
+    span = {r["trace"]: float(r["span_s"]) for r in _read_csv("inputs.csv")}
     ov = [r for r in dur if r["overloaded"] == "True"]
     add("K6", "main setting: overloaded arms (slot load > 1), count and smallest/largest "
         "max wait s", ov, f"{len(ov)} of {sum(1 for r in dur if r['overloaded'])} bounded arms; "
@@ -420,9 +423,8 @@ def claims():
     big = [r for r in ov if float(r["slot_load"]) >= 2]
     add("K6b", "main setting, every arm with slot load >= 2: max wait above the trace span "
         "(conversation and toolagent 3,537 s, synthetic 1,022 s)", big,
-        f"smallest max wait / span {min(float(r['wait_max_s']) / (3537 if r['trace'] != 'synthetic' else 1022) for r in big):.2f}",
-        all(float(r["wait_max_s"]) > (3537 if r["trace"] != "synthetic" else 1022)
-            for r in big))
+        f"smallest max wait / span {min(float(r['wait_max_s']) / span[r['trace']] for r in big):.2f}",
+        all(float(r["wait_max_s"]) > span[r["trace"]] for r in big))
 
     # K7: remote counts.
     for k in ("exists", "get", "put"):
@@ -449,7 +451,7 @@ def claims():
     add("K8", "every duration arm: largest amount (% of offered chunks) by which the pins-held "
         "deviation is below the pins-not-held deviation of the same arm; holds if every arm "
         "below by more than 0.05% is synthetic, 1x H100, switch 2 on", dur_h,
-        f"{round(100 * g, 3)} ({r['trace']} {r['config']} {r['setting']} W={r['slots']} "
+        f"{round(100 * g, 4)} ({r['trace']} {r['config']} {r['setting']} W={r['slots']} "
         f"switch2={r['wait_for_space']}); {len(below)} arms below by more than 0.05%",
         all(r["trace"] == "synthetic" and r["config"] == "1x-gpuh100-cpu5G"
             and r["wait_for_space"] == "True" for r in below))

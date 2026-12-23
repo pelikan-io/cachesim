@@ -69,8 +69,8 @@ at least once).
 Slot load is, for the busiest instance, (input tokens/s ÷ prefill rate +
 output tokens/s ÷ decode rate) ÷ `W`, with the decode term left out at the
 prefill setting; tokens per second are over the trace's span. An arm whose
-slot load is above 1 is marked `overloaded`: its instance cannot keep up and
-its queue grows through the trace. At unbounded `W` the table gives the
+slot load is above 1 is marked `overloaded`: at the assumed rates its busiest
+instance is offered more work than its `W` slots serve. At unbounded `W` the table gives the
 numerator (`offered_slots`) and no flag. Switch 2 can also limit throughput,
 so the queue wait is reported for every arm.
 
@@ -95,7 +95,16 @@ All passed, checked by `run_conc.controls`:
 | 2. Zero duration, switch 2 off, every `W`: each request's `chunks`, `local_chunks`, `gpu_skip_chunks` and `instance` equal the command's, and the remote counts equal those replayed from the command's output | 168 | 0 |
 | 3. One instance, W=1, every setting, switch 2 off and on: the same per-request and remote-count comparison | 96 | 0 |
 | 4. Switch 2 on: `gpu_overcommit` is 0 | 672 | 0 |
-| Repeat: toolagent, one H100 instance, prefill+decode, W=8, switch 2 on, pins not held, run a second time in another process | 1 | 0 (identical in every column) |
+| Repeat: toolagent, one H100 instance, prefill+decode, W=8, switch 2 on, pins not held, run a second time in the parent process (the first run is in a pool worker) | 1 | 0 (identical in every column) |
+
+What the controls do not test: at zero duration each request completes before
+the next arrives, so control 2 never fills a slot or the queue; it checks that
+the split lookup code reproduces the command. At W=1 with one instance
+nothing else runs, so control 3 never holds a request for GPU space. Control
+4 carries information only in the H100 arms with a duration; the GPU-off and
+zero-duration arms cannot overcommit. No control checks that switch 2 never
+holds a request that would fit; that rests on reading `_fits` against
+`_gpu_evict_until`.
 
 ### Noise floor
 
@@ -190,7 +199,9 @@ Four instances, round-robin (observation; no prediction above W=1):
   the two four-instance prefill+decode arms, from 0.199% to 0.174% (K5).
 - Toolagent, one H100 instance, unbounded `W`: switch 2 on made 23,459 of
   23,608 requests wait at prefill+decode (8,494 held for GPU space) and 23,572 at
-  slow (8,394); `max_in_flight` fell from 72 to 65 and from 120 to 73.
+  slow (8,394); `max_in_flight` fell from 72 to 65 and from 120 to 73
+  (`waited_requests`, `space_blocked` and `max_in_flight` in
+  `results/a1-concurrency.csv`).
 
 #### Overload and queue wait (claims K6)
 
@@ -247,7 +258,7 @@ One H100 instance, switch 2 on, deviation %:
   pins-not-held values are in `results/a1-concurrency.csv`).
 - Switch 2 on gives `gpu_overcommit` 0 with pins held too (K8c).
 - In every duration arm the pins-held deviation is at least the pins-not-held
-  deviation of the same arm less 0.051% of offered chunks. The six arms below
+  deviation of the same arm less 0.0515% of offered chunks. The six arms below
   it by more than 0.05% are all synthetic, one H100 instance, switch 2 on (K8).
 
 ### Inferred
@@ -266,8 +277,9 @@ Each of these rests on reading the model, not on a separate measurement.
   overloaded (0.159% to 1.915%), so width and overload are not separated by
   these arms.
 - Why switch 2 raises the one-instance toolagent deviation is not
-  established. Recorded alongside it, at prefill+decode, unbounded `W`: the
-  first chunk is in the GPU at 18,578 arrivals with switch 2 on against
+  established. Measured alongside it, at prefill+decode, unbounded `W`
+  (`first_in_gpu` and `first_in_cpu` in `results/a1-concurrency.csv`): the
+  first chunk is in the GPU at 18,578 starts with switch 2 on against
   16,279 off, and in the CPU at 6,986 against 5,939. Prediction 3's basis was
   that removing the overcommit removes Part 5's mechanism (the shared prefix
   evicted from an overcommitted GPU); with switch 2 on there is no overcommit
@@ -320,7 +332,8 @@ run twice, identical in every column). All claims rest on one run per arm,
   prefill+decode (15.083% to 16.844%) and +10.607 at slow (4.806% to
   15.413%); the noise floor is 0.
 - Valid for that comparison: switch 2 on has `gpu_overcommit` 0 in every arm
-  (control 4), and its unbounded arms queue (p50 wait 241 s and 3,613 s).
+  (control 4), and these two unbounded arms queue (p50 wait 241 s and
+  3,613 s).
 - Significant: remote EXISTS, toolagent, one H100 instance, prefill+decode,
   switch 2 on, differs by −27.98% at unbounded `W` and −0.19% at W=8 from
   zero duration; GET by +21.90% and +0.31%; PUT by +0.09% and +0.01%; the
@@ -332,10 +345,10 @@ run twice, identical in every column). All claims rest on one run per arm,
 Answer to the question: with pins not held, bounding `W` and adding the queue
 leaves local chunks within 0.26% of offered chunks of the zero-duration value
 on every trace except toolagent with the H100. There, deviation is at most
-0.319% at W ≤ 8 (K3). With one instance at prefill+decode and slow it rises
-above 1.5% from W=16 (K4a) and reaches 15.413% to 16.844% at unbounded `W`
-with switch 2 on (K9a); switch 2 makes it larger at W=32 and unbounded,
-except with four instances at prefill+decode (K5). Predictions 1, 2, 4b and
+0.319% at W ≤ 8 (K3). With one instance at prefill+decode and slow it is at
+least 1.5% from W=16 (K4a) and reaches 15.413% to 16.844% at unbounded `W`
+with switch 2 on (K9a). At prefill+decode and slow, switch 2 makes it larger
+at W=32 and unbounded, except with four instances at prefill+decode (K5). Predictions 1, 2, 4b and
 5 held; 3 and 4a were refuted.
 
 ## Differences from earlier measurements
