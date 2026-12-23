@@ -63,6 +63,12 @@ pub struct ExpandSummary {
 /// than `u32::MAX` bytes is an error. The output is written as described on
 /// [`plan_output`].
 ///
+/// A version 2 (filtered) request trace gives rows for the chunks in its
+/// `chunks` column only, the ones after the local tiers' hit. It is refused
+/// unless `geometry` gives the object sizes of the one recorded in the file
+/// ([`TiersGeometry::sizes_match`](kvtrace::TiersGeometry::sizes_match)),
+/// because the filter converted its byte capacities to chunks with that one.
+///
 /// Provenance goes to the footer as `kvtrace.*` metadata: the request
 /// trace's `kvtrace.source.*`, `kvtrace.converter.*` and chunk keys, the
 /// request trace's file name and SHA-256, and the geometry.
@@ -77,6 +83,31 @@ pub fn expand_to_parquet(
     let reader = RequestReader::open(input)?;
     let chunk_tokens = reader.chunk_tokens();
     let mapper = ObjectMapper::new(geometry, u64::from(chunk_tokens))?;
+    if let Some(tiers) = reader.tiers() {
+        let g = &tiers.geometry;
+        if !g.sizes_match(geometry)? {
+            let shard = mapper.sharding();
+            return Err(Error::InvalidFormat(format!(
+                "kv expand: {} was filtered for {} ranks of {} KV bytes per token (model {}, tp \
+                 {}, state {} bytes, {}, {}); the geometry given has {} ranks of {} (tp {}, state \
+                 {} bytes, {}, {})",
+                input.display(),
+                g.ranks,
+                g.kv_bytes_per_token_per_rank,
+                g.model.as_deref().unwrap_or("not recorded"),
+                g.tp,
+                g.state_bytes_per_sequence,
+                g.state_mode.as_str(),
+                g.state_layout.as_str(),
+                shard.ranks,
+                shard.kv_per_token,
+                geometry.tp,
+                geometry.sizes.state_bytes_per_sequence,
+                geometry.state_mode.as_str(),
+                geometry.state_layout.as_str(),
+            )));
+        }
+    }
     let max = mapper.max_object_size();
     if max > u64::from(u32::MAX) {
         return Err(Error::InvalidFormat(format!(
@@ -526,6 +557,67 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, [(1, 1), (1, 4), (2, 3), (2, -1), (1, 5), (1, -1)]);
+    }
+
+    /// A version 2 file expands to rows for its suffixes, and only with a
+    /// geometry that sizes objects as the recorded one does.
+    #[test]
+    fn filtered_trace_needs_the_recorded_geometry() {
+        use kvtrace::tiers::{TierCapacities, TierConfig};
+        use kvtrace::{Request, RequestWriter, TiersGeometry, TiersMetadata};
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("filtered.parquet");
+        let mut g = Geometry::new(ModelSizes::explicit(4096, 0));
+        g.tp = 2;
+        let tiers = TiersMetadata::new(
+            1,
+            "round-robin",
+            0,
+            TierConfig {
+                gpu_capacity_tokens: 2560,
+                cpu_bytes: 0,
+                disk_bytes: 0,
+            },
+            TierCapacities {
+                gpu_chunks: 10,
+                cpu_chunks: 0,
+                disk_chunks: 0,
+            },
+            TiersGeometry::from_geometry(&g).unwrap(),
+        );
+        let mut w = RequestWriter::create_filtered(&input, 256, 4, &tiers).unwrap();
+        // Prompt chunks 0 to 2 were served locally; 3 and 4 were not.
+        let mut r = Request::new(0, 0, 1280, 1, vec![3, 4]);
+        r.local_chunks = 3;
+        w.write(&r).unwrap();
+        // Served locally in full: no rows.
+        let mut r = Request::new(1, 1, 256, 1, vec![]);
+        r.local_chunks = 1;
+        w.write(&r).unwrap();
+        w.finish().unwrap();
+
+        let out = dir.path().join("out.parquet");
+        let mut other = g.clone();
+        other.tp = 1;
+        let err = expand_to_parquet(&input, &out, &other, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("filtered for 2 ranks of 2048 KV bytes per token")
+                && err.contains("the geometry given has 1 ranks of 4096"),
+            "{err}"
+        );
+        assert!(!out.exists());
+
+        let s = expand_to_parquet(&input, &out, &g, 4).unwrap();
+        assert_eq!((s.rows, s.requests, s.objects), (4, 2, 4));
+        let rows: Vec<(u64, u32)> = TraceReader::open(&out)
+            .unwrap()
+            .map(|r| r.map(|r| (kvtrace::obj_id_fields(r.obj_id).0, r.obj_size)))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let size = 2048 * 256;
+        assert_eq!(rows, [(3, size), (3, size), (4, size), (4, size)]);
     }
 
     #[test]

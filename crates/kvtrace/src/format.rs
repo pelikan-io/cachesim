@@ -88,7 +88,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
-use crate::geometry::{Geometry, StateLayout, StateMode};
+use crate::geometry::{Geometry, ModelSizes, StateLayout, StateMode};
 use crate::tiers::{TierCapacities, TierConfig};
 use crate::Error;
 
@@ -239,6 +239,48 @@ impl TiersGeometry {
             kv_bytes_per_token_per_rank: sharding.kv_per_token,
         })
     }
+
+    /// A [`Geometry`] with the recorded sizes, for
+    /// [`ObjectMapper::new`](crate::ObjectMapper::new). The config fields that
+    /// are not recorded (layer, attention-head and hybrid page counts) are
+    /// `None`. Errors if [`Geometry::sharding`] does, or if it gives another
+    /// `ranks` or `kv_bytes_per_token_per_rank` than the recorded ones.
+    pub fn to_geometry(&self) -> Result<Geometry, Error> {
+        let mut sizes =
+            ModelSizes::explicit(self.kv_bytes_per_token, self.state_bytes_per_sequence);
+        sizes.mla = self.mla;
+        sizes.kv_heads = self.kv_heads;
+        let mut g = Geometry::new(sizes);
+        g.model_name = self.model.clone();
+        g.model_revision = self.model_revision.clone();
+        g.model_config_sha256 = self.model_config_sha256.clone();
+        g.tp = self.tp;
+        g.state_mode = self.state_mode;
+        g.state_layout = self.state_layout;
+        let s = g.sharding()?;
+        if (s.ranks, s.kv_per_token) != (self.ranks, self.kv_bytes_per_token_per_rank) {
+            return Err(Error::InvalidFormat(format!(
+                "kvtrace: {KEY_TIERS_PREFIX}geometry records {} ranks of {} KV bytes per token, \
+                 but its other fields give {} ranks of {}",
+                self.ranks, self.kv_bytes_per_token_per_rank, s.ranks, s.kv_per_token
+            )));
+        }
+        Ok(g)
+    }
+
+    /// Whether `geometry` gives every chunk the same objects at the same
+    /// sizes as the recorded one. The model name, revision and config hash
+    /// are not compared, nor are the state mode and layout when there is no
+    /// recurrent state. Errors if either geometry's sharding does.
+    pub fn sizes_match(&self, geometry: &Geometry) -> Result<bool, Error> {
+        let (a, b) = (self.to_geometry()?.sharding()?, geometry.sharding()?);
+        Ok(
+            (a.ranks, a.kv_per_token, a.state) == (b.ranks, b.kv_per_token, b.state)
+                && (a.state == 0
+                    || (self.state_mode, self.state_layout)
+                        == (geometry.state_mode, geometry.state_layout)),
+        )
+    }
 }
 
 /// The `kvtrace.tiers.*` footer metadata of a version 2 file: the filter's
@@ -252,8 +294,9 @@ impl TiersGeometry {
 /// * `gpu_chunks`, `cpu_chunks`, `disk_chunks` ([`TierCapacities`]).
 /// * `geometry.*`, listed at [`TiersGeometry`].
 ///
-/// The router names are not checked here; the filter that writes the file
-/// owns them.
+/// The router and policy names are not checked here; the filter that writes
+/// the file owns them. A key that changes how the file must be read requires
+/// a new [`KEY_VERSION`], because readers ignore keys they do not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TiersMetadata {
@@ -344,7 +387,8 @@ impl TiersMetadata {
 
     /// Parse the `kvtrace.tiers.*` keys of a file's metadata. Errors naming
     /// the key if a required key is missing or does not parse, if
-    /// `duration` is not [`TIERS_DURATION_ZERO`], or if `instances` is 0.
+    /// `duration` is not [`TIERS_DURATION_ZERO`], if `instances` is 0, or if
+    /// [`TiersGeometry::to_geometry`] does.
     /// Keys under the prefix that this version does not know are ignored.
     pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, Error> {
         let get = |k: &str| metadata.get(&format!("{KEY_TIERS_PREFIX}{k}"));
@@ -401,7 +445,7 @@ impl TiersMetadata {
         let kv_heads = get("geometry.kv_heads")
             .map(|v| parse::<u64>("geometry.kv_heads", v))
             .transpose()?;
-        Ok(Self {
+        let tiers = Self {
             instances,
             router: req("router")?.clone(),
             router_seed: num("router_seed")?,
@@ -430,7 +474,9 @@ impl TiersMetadata {
                 ranks: num("geometry.ranks")?,
                 kv_bytes_per_token_per_rank: num("geometry.kv_bytes_per_token_per_rank")?,
             },
-        })
+        };
+        tiers.geometry.to_geometry()?;
+        Ok(tiers)
     }
 }
 
@@ -519,7 +565,8 @@ impl RequestWriter {
 
     /// Create a version 2 request trace: the output of the local-tier
     /// filter, with the three tier columns and `tiers` in the footer.
-    /// Errors if `chunk_tokens` or `tiers.instances` is 0.
+    /// Errors if `chunk_tokens` or `tiers.instances` is 0, or if
+    /// [`TiersGeometry::to_geometry`] does.
     pub fn create_filtered(
         path: impl AsRef<Path>,
         chunk_tokens: u32,
@@ -531,6 +578,7 @@ impl RequestWriter {
                 "kvtrace: tiers metadata has 0 instances".into(),
             ));
         }
+        tiers.geometry.to_geometry()?;
         Self::create_version(path.as_ref(), chunk_tokens, batch_size, Some(tiers))
     }
 
@@ -1192,7 +1240,6 @@ pub(crate) fn assert_unfiltered_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ModelSizes;
 
     fn sample() -> Vec<Request> {
         vec![
@@ -1747,7 +1794,7 @@ mod tests {
         reqs[0].instance = 2;
         // Request 1: no full chunks, on instance 1.
         reqs[1].instance = 1;
-        // Request 2: nothing local, two GPU chunks.
+        // Request 2: the largest local_chunks, then two chunks the GPU holds.
         reqs[2].gpu_skip_chunks = 2;
         reqs[2].local_chunks = u32::MAX;
         reqs
@@ -1848,59 +1895,162 @@ mod tests {
         t.geometry.state_mode = StateMode::PerChunk;
         t.geometry.state_layout = StateLayout::Separate;
         t.geometry.state_bytes_per_sequence = 5;
-        // Values that differ from each other, so a key written from the
-        // wrong field reads back wrong.
+        // An MLA model has one storing rank at any tp, so tp and ranks differ.
         t.geometry.tp = 4;
-        t.geometry.ranks = 7;
-        t.geometry.kv_bytes_per_token_per_rank = 11;
+        t.geometry.ranks = 1;
+        t.geometry.kv_bytes_per_token_per_rank = 4096;
         t.policy = "other".into();
         t.capacities.disk_chunks = usize::MAX;
         let kv: BTreeMap<String, String> = t.to_metadata().into_iter().collect();
+        assert_eq!(kv["kvtrace.tiers.geometry.model_config_sha256"], "ff");
         assert_eq!(TiersMetadata::from_metadata(&kv).unwrap(), t);
+    }
 
-        // A missing key, an unparsable one, another duration and 0
-        // instances are refused.
+    #[test]
+    fn bad_tiers_metadata_is_refused() {
         let full: BTreeMap<String, String> = sample_tiers().to_metadata().into_iter().collect();
+        // Every key but the four optional ones is required.
+        for key in full.keys() {
+            let mut m = full.clone();
+            m.remove(key);
+            let optional = ["model", "model_revision", "model_config_sha256", "kv_heads"]
+                .iter()
+                .any(|k| *key == format!("kvtrace.tiers.geometry.{k}"));
+            match TiersMetadata::from_metadata(&m) {
+                Ok(_) => assert!(optional, "{key} may be missing"),
+                Err(e) => assert!(
+                    !optional && e.to_string().contains(&format!("lacks {key}")),
+                    "{key}: {e}"
+                ),
+            }
+        }
+
+        // An unparsable value, another duration, 0 instances and a geometry
+        // that cannot be or contradicts itself.
         for (key, value, want) in [
+            ("kvtrace.tiers.geometry.tp", "two", "geometry.tp \"two\""),
+            ("kvtrace.tiers.geometry.mla", "yes", "geometry.mla \"yes\""),
+            ("kvtrace.tiers.geometry.state_mode", "x", "state_mode \"x\""),
             (
-                "kvtrace.tiers.cpu_chunks",
-                None,
-                "lacks kvtrace.tiers.cpu_chunks",
+                "kvtrace.tiers.geometry.state_layout",
+                "x",
+                "state_layout \"x\"",
             ),
+            ("kvtrace.tiers.geometry.tp", "0", "tp (0)"),
+            ("kvtrace.tiers.geometry.kv_heads", "0", "is 0"),
+            ("kvtrace.tiers.geometry.ranks", "0", "records 0 ranks"),
             (
-                "kvtrace.tiers.geometry.tp",
-                Some("two"),
-                "geometry.tp \"two\"",
-            ),
-            (
-                "kvtrace.tiers.geometry.mla",
-                Some("yes"),
-                "geometry.mla \"yes\"",
-            ),
-            (
-                "kvtrace.tiers.geometry.state_mode",
-                Some("x"),
-                "state_mode \"x\"",
+                "kvtrace.tiers.geometry.kv_bytes_per_token_per_rank",
+                "0",
+                "records 2 ranks of 0 KV bytes",
             ),
             (
                 "kvtrace.tiers.duration",
-                Some("measured"),
+                "measured",
                 "duration is \"measured\"",
             ),
-            ("kvtrace.tiers.instances", Some("0"), "instances is 0"),
+            ("kvtrace.tiers.instances", "0", "instances is 0"),
         ] {
             let mut m = full.clone();
-            match value {
-                None => {
-                    m.remove(key);
-                }
-                Some(v) => {
-                    m.insert(key.into(), v.into());
-                }
-            }
+            m.insert(key.into(), value.into());
             let err = TiersMetadata::from_metadata(&m).unwrap_err().to_string();
             assert!(err.contains(want), "{key}: {err}");
         }
+    }
+
+    /// Every recorded field comes from its own part of the geometry.
+    #[test]
+    fn tiers_geometry_records_the_geometry() {
+        let mut sizes = ModelSizes::explicit(4096, 0);
+        sizes.mla = true;
+        sizes.kv_heads = Some(16);
+        let mut g = Geometry::new(sizes);
+        g.tp = 8;
+        g.model_name = Some("m".into());
+        g.model_revision = Some("r".into());
+        g.model_config_sha256 = Some("s".into());
+        g.state_mode = StateMode::PerChunk;
+        g.state_layout = StateLayout::Separate;
+        let want = TiersGeometry {
+            model: Some("m".into()),
+            model_revision: Some("r".into()),
+            model_config_sha256: Some("s".into()),
+            kv_bytes_per_token: 4096,
+            state_bytes_per_sequence: 0,
+            mla: true,
+            kv_heads: Some(16),
+            tp: 8,
+            state_mode: StateMode::PerChunk,
+            state_layout: StateLayout::Separate,
+            ranks: 1,
+            kv_bytes_per_token_per_rank: 4096,
+        };
+        assert_eq!(TiersGeometry::from_geometry(&g).unwrap(), want);
+
+        g.sizes.mla = false;
+        g.sizes.state_bytes_per_sequence = 80;
+        let want = TiersGeometry {
+            mla: false,
+            state_bytes_per_sequence: 80,
+            ranks: 8,
+            kv_bytes_per_token_per_rank: 512,
+            ..want
+        };
+        let t = TiersGeometry::from_geometry(&g).unwrap();
+        assert_eq!(t, want);
+        assert_eq!(
+            TiersGeometry::from_geometry(&t.to_geometry().unwrap()).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn sizes_match_compares_object_sizes() {
+        let mut g = Geometry::new(ModelSizes::explicit(4096, 80));
+        g.tp = 2;
+        let t = TiersGeometry::from_geometry(&g).unwrap();
+        let matches = |change: &dyn Fn(&mut Geometry)| {
+            let mut g = g.clone();
+            change(&mut g);
+            t.sizes_match(&g).unwrap()
+        };
+        assert!(matches(&|_| {}));
+        // The same sizes under another name or from a config with a head count.
+        assert!(matches(&|g| g.model_name = Some("other".into())));
+        assert!(matches(&|g| g.sizes.kv_heads = Some(8)));
+        assert!(!matches(&|g| g.sizes.kv_bytes_per_token = 4098));
+        assert!(!matches(&|g| g.sizes.state_bytes_per_sequence = 82));
+        assert!(!matches(&|g| g.tp = 1));
+        // The same per-rank KV and state from twice the ranks.
+        assert!(!matches(&|g| {
+            g.tp = 4;
+            g.sizes.kv_bytes_per_token = 8192;
+            g.sizes.state_bytes_per_sequence = 160;
+        }));
+        assert!(!matches(&|g| g.state_mode = StateMode::PerChunk));
+        assert!(!matches(&|g| g.state_layout = StateLayout::Separate));
+
+        // Without state, its mode and layout do not change any object.
+        let mut dense = Geometry::new(ModelSizes::explicit(4096, 0));
+        let t = TiersGeometry::from_geometry(&dense).unwrap();
+        dense.state_mode = StateMode::PerChunk;
+        dense.state_layout = StateLayout::Separate;
+        assert!(t.sizes_match(&dense).unwrap());
+    }
+
+    /// The writer refuses metadata the reader would refuse.
+    #[test]
+    fn version_2_writer_checks_the_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.parquet");
+        let mut t = sample_tiers();
+        t.geometry.tp = 0;
+        let err = RequestWriter::create_filtered(&path, 256, 16, &t)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("tp (0)"), "{err}");
+        assert!(!path.exists());
     }
 
     #[test]

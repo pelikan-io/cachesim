@@ -1,8 +1,10 @@
 # Local cache tiers in front of the remote KV store
 
 Status: partly implemented. `crates/kvtrace/src/tiers.rs` has the tiers and
-steps 2 to 8 for one instance; the routers, format version 2 and the CLI are
-not implemented. Tracks GitHub issue #16.
+steps 2 to 8 for one instance, `crates/kvtrace/src/format.rs` has format
+version 2, and `kv expand` checks its geometry against a version 2 file's. The
+routers, the filter driver and the CLI are not implemented. Tracks GitHub
+issue #16.
 
 `convert -f mooncake` followed by `kv expand` sends every request's full-chunk
 prefix to the remote store. A serving engine first serves what it can from
@@ -703,15 +705,15 @@ does not store by default (answer 2).
 
 ### Output format
 
-The existing format (`crates/kvtrace/src/format.rs`) has `timestamp`,
-`req_id`, `input_tokens`, `output_tokens`, `chunks` and `session_id`. The
-reader looks columns up by name (`format.rs` `Columns::from_batch`) and
-does not read other columns, and it refuses any `kvtrace.version` other than `"1"`
-(`format.rs:413-420`).
+Version 1 (`crates/kvtrace/src/format.rs`) has `timestamp`, `req_id`,
+`input_tokens`, `output_tokens`, `chunks` and `session_id`. The reader looks
+columns up by name (`format.rs` `Columns::from_batch`) and does not read other
+columns. A reader that knows only version 1 refuses any other
+`kvtrace.version`.
 
 A filtered file is written with `kvtrace.version = "2"`. Unfiltered files
 stay version `"1"`. An older reader refuses a filtered file instead of
-reading a suffix as the full prefix. The new reader accepts both.
+reading a suffix as the full prefix. The current reader accepts both.
 
 Version 2 differs from version 1 in these ways:
 

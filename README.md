@@ -417,6 +417,14 @@ known, `tp`, `state_mode`, `state_layout`, and the derived `ranks` and
 
 #### Expanding to KV-cache objects (`cachesim kv expand`)
 
+A version 2 (filtered) request trace expands to rows for its `chunks` column
+only. `kv expand` refuses it unless the geometry given produces the same
+objects per chunk at the same sizes as the recorded one, because the filter
+converted byte capacities to chunks with that geometry; the model name is not
+compared. The engine does not load the first `gpu_skip_chunks` chunks of a
+request on a hit, but their rows are GETs like the others, so a simulation
+overstates the bytes read for them.
+
 Objects (defaults follow LMCache v0.5.5):
 
 - One object is one chunk across all layers (LMCache's default chunk is 256
@@ -792,13 +800,18 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   described above. `Request` is `#[non_exhaustive]`: build one with
   `Request::new(timestamp, req_id, input_tokens, output_tokens, chunks)`,
   which sets `session_id` to `None` and the tier fields to 0, then set
-  fields. `RequestWriter::create` writes version 1;
+  fields. A struct literal or `..base` outside the crate does not compile
+  (E0639), and a pattern needs `..` (E0638). `RequestWriter::create` writes version 1;
   `RequestWriter::create_filtered` writes version 2 with a
   **`TiersMetadata`** (configuration, capacities and a **`TiersGeometry`**
   from `TiersGeometry::from_geometry`). The reader checks
   `kvtrace.format`, `kvtrace.version` and `kvtrace.chunk_tokens`, rejects
   rows out of arrival order, and exposes the footer metadata, `version()`,
   and `tiers()` (the parsed `kvtrace.tiers.*` keys of a version 2 file).
+  `open` accepts both versions, so a consumer that needs whole prompts has
+  to check `version()`. `TiersGeometry::to_geometry` gives a `Geometry` for
+  `ObjectMapper` from the footer alone, and `sizes_match` compares a
+  geometry's object sizes with the recorded ones.
   `max_chunks()` gives the most chunks in any request, for sizing buffers
   before reading: from `kvtrace.max_chunks` when the footer has it (a row
   with more is an error), otherwise by reading the `chunks` column.
