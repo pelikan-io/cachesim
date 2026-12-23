@@ -498,14 +498,13 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            w.write(&kvtrace::Request {
-                timestamp: i as i64,
-                req_id: i as u64,
-                input_tokens: 4 * chunks.len() as u32,
-                output_tokens: 0,
+            w.write(&kvtrace::Request::new(
+                i as i64,
+                i as u64,
+                4 * chunks.len() as u32,
+                0,
                 chunks,
-                session_id: None,
-            })
+            ))
             .unwrap();
         }
         w.finish().unwrap();

@@ -204,14 +204,7 @@ fn parse_request(
         .checked_mul(1_000_000)
         .ok_or_else(|| err("timestamp out of range".into()))?;
     Ok((
-        Request {
-            timestamp,
-            req_id: 0,
-            input_tokens,
-            output_tokens,
-            chunks,
-            session_id: None,
-        },
+        Request::new(timestamp, 0, input_tokens, output_tokens, chunks),
         agreement,
     ))
 }
@@ -530,6 +523,7 @@ mod tests {
         let out = dir.path().join("out.parquet");
         // Batch size 3 so the output spans several record batches.
         let summary = convert_mooncake(fixture("trace.jsonl"), &out, opts, 3).unwrap();
+        crate::format::assert_unfiltered_file(&out);
         (summary, RequestReader::open(&out).unwrap())
     }
 

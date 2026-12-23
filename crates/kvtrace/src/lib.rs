@@ -36,7 +36,7 @@ pub mod output;
 mod source;
 pub mod tiers;
 
-pub use format::{Request, RequestReader, RequestWriter};
+pub use format::{Request, RequestReader, RequestWriter, TiersGeometry, TiersMetadata};
 pub use geometry::{
     dtype_bytes, Geometry, ModelSizes, Sharding, StateLayout, StateMode, DTYPE_NAMES, MAX_TP,
 };

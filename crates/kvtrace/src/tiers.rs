@@ -906,14 +906,7 @@ mod tests {
     }
 
     fn req(id: u64, chunks: &[u64], input_tokens: u32) -> Request {
-        Request {
-            timestamp: id as i64,
-            req_id: id,
-            input_tokens,
-            output_tokens: 0,
-            chunks: chunks.to_vec(),
-            session_id: None,
-        }
+        Request::new(id as i64, id, input_tokens, 0, chunks.to_vec())
     }
 
     /// One row of a worked example: the request, then `(out chunks, L, g)`,
