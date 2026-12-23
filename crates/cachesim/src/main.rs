@@ -15,7 +15,8 @@ use cachesim::kvtrace::{
 };
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
-    simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig, SimConfig, SimResult,
+    default_hash_power, simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig,
+    SimConfig, SimResult,
 };
 use cachesim::synth::{generate, GenSpec, Pattern};
 use cachesim::trace::{
@@ -45,9 +46,9 @@ enum Command {
     /// Sweep cache sizes and print the miss-ratio curve.
     ///
     /// Runs one full simulation per size, one after another, so peak memory
-    /// is one cache. The table has an `insert_failures` column: with segcache,
-    /// a count that falls when `--hash-power` is raised means the hash table
-    /// was full.
+    /// is one cache. The table has an `insert_failures` column, and a size
+    /// with failed inserts prints a warning on stderr that gives their cause.
+    /// Without `--hash-power`, segcache derives the hash power for each size.
     Mrc(MrcCmd),
 
     /// Convert a trace file to Parquet.
@@ -652,9 +653,11 @@ enum Engine {
         #[arg(short, long, default_value_t = 1_048_576)]
         segment_size: i32,
 
-        /// Hash table power (the table holds at most 2^N objects).
-        #[arg(long, default_value_t = 16)]
-        hash_power: u8,
+        /// Hash table power: the table holds at most 2^N objects and takes
+        /// 2^(N+3) bytes. [default: derived from the cache size, the smallest
+        /// N with 2^N >= cache size / 64, from 16 to 35]
+        #[arg(long, value_parser = clap::value_parser!(u8).range(7..))]
+        hash_power: Option<u8>,
 
         /// Default TTL in seconds (0 = no expiration).
         #[arg(long, default_value_t = 0)]
@@ -854,7 +857,7 @@ fn run_engine(
             let config = SimConfig {
                 cache_size,
                 segment_size: *segment_size,
-                hash_power: *hash_power,
+                hash_power: hash_power.unwrap_or_else(|| default_hash_power(cache_size)),
                 eviction: policy.clone().into_policy(*admission_ratio),
                 default_ttl: *default_ttl,
                 max_obj_size: *max_obj_size,
@@ -863,7 +866,11 @@ fn run_engine(
                 eprintln!("Running segcache simulation …");
                 eprintln!("  cache size:    {} bytes", config.cache_size);
                 eprintln!("  segment size:  {} bytes", config.segment_size);
-                eprintln!("  hash power:    {}", config.hash_power);
+                eprintln!(
+                    "  hash power:    {} ({})",
+                    config.hash_power,
+                    hash_power_source(*hash_power)
+                );
                 eprintln!("  eviction:      {:?}", config.eviction);
             }
             simulate_segcache(trace, &config)
@@ -907,6 +914,74 @@ fn run_engine(
             simulate_oracle(trace, cache_size, oracle_policy)
         }
     }
+}
+
+/// Where the hash power came from, as `simulate` and `mrc` print it.
+fn hash_power_source(given: Option<u8>) -> &'static str {
+    match given {
+        Some(_) => "--hash-power",
+        None => "derived from the cache size",
+    }
+}
+
+/// The text `mrc` prints on stderr before simulating `cache_size`.
+fn mrc_progress(engine: &Engine, cache_size: usize) -> String {
+    match engine {
+        Engine::Segcache { hash_power, .. } => format!(
+            "mrc: {cache_size} bytes, hash power {} ({}) …",
+            hash_power.unwrap_or_else(|| default_hash_power(cache_size)),
+            hash_power_source(*hash_power)
+        ),
+        _ => format!("mrc: {cache_size} bytes …"),
+    }
+}
+
+/// The warning for a run with failed inserts, or `None` when none failed.
+/// Segcache reports which failures found no free hash table slot, so the
+/// text says how many a larger `--hash-power` would fix; cuckoo fails only
+/// an object larger than its slot.
+fn insert_failure_warning(engine: &Engine, cache_size: usize, r: &SimResult) -> Option<String> {
+    if r.insert_failures == 0 {
+        return None;
+    }
+    let attempts = r.inserts + r.insert_failures;
+    let mut text = format!(
+        "warning: {} of {} inserts failed ({:.2}%) at cache size {} bytes.",
+        r.insert_failures,
+        attempts,
+        r.insert_failures as f64 * 100.0 / attempts as f64,
+        cache_size
+    );
+    match engine {
+        Engine::Segcache { hash_power, .. } => {
+            let power = hash_power.unwrap_or_else(|| default_hash_power(cache_size));
+            if r.hash_table_full > 0 {
+                text += &format!(
+                    "\n  {} found no free hash table slot: at hash power {} the table holds \
+                     at most {} objects. Run with a larger --hash-power; each step doubles \
+                     the table, which now takes {} bytes.",
+                    r.hash_table_full,
+                    power,
+                    1u64 << power,
+                    1u64 << (power + 3)
+                );
+            }
+            let other = r.insert_failures - r.hash_table_full;
+            if other > 0 {
+                text += &format!(
+                    "\n  {other} failed for another reason, which a larger --hash-power does \
+                     not fix: an object larger than a segment, too few segments, or -p none \
+                     with a full cache."
+                );
+            }
+        }
+        Engine::Cuckoo { .. } => {
+            text += "\n  Cuckoo refuses an object whose item header, 8-byte key and value do \
+                     not fit --item-size; raise --item-size.";
+        }
+        Engine::Oracle { .. } => {}
+    }
+    Some(text)
 }
 
 /// Parse a comma-separated list of sizes (`64M,128M,1G`), each as `parse_size`.
@@ -992,8 +1067,11 @@ fn run_sweep(
             "cache_size", "hit_rate", "miss_rate", "hits", "misses", "insert_failures"
         )?;
         for &cache_size in sizes {
-            eprintln!("mrc: {cache_size} bytes …");
+            eprintln!("{}", mrc_progress(engine, cache_size));
             let r = run_engine(trace, cache_size, engine, false)?;
+            if let Some(w) = insert_failure_warning(engine, cache_size, &r) {
+                eprintln!("{w}");
+            }
             writeln!(
                 table,
                 "{:>14} {:>8.4}% {:>8.4}% {:>14} {:>14} {:>15}",
@@ -1049,6 +1127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let result = run_engine(&sim.trace, cache_size, &sim.engine, true)?;
             println!("{result}");
+            if let Some(w) = insert_failure_warning(&sim.engine, cache_size, &result) {
+                eprintln!("{w}");
+            }
         }
 
         Command::Mrc(mrc) => {
@@ -1747,6 +1828,7 @@ mod tests {
             misses: 5,
             inserts: 7,
             insert_failures: 1,
+            hash_table_full: 1,
             deletes: 2,
             skipped: 4,
         };
@@ -1777,6 +1859,58 @@ mod tests {
                 r.misses.to_string(),
                 r.insert_failures.to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn the_warning_gives_the_count_share_and_cause() {
+        let m = mrc_cmd(
+            Path::new("t"),
+            "1M",
+            None,
+            &["segcache", "--hash-power", "17"],
+        );
+        let mut r = SimResult {
+            inserts: 3,
+            ..Default::default()
+        };
+        assert_eq!(insert_failure_warning(&m.engine, 1 << 20, &r), None);
+        r.insert_failures = 1;
+        r.hash_table_full = 1;
+        let w = insert_failure_warning(&m.engine, 1 << 20, &r).unwrap();
+        assert!(
+            w.starts_with("warning: 1 of 4 inserts failed (25.00%)"),
+            "{w}"
+        );
+        assert!(
+            w.contains("at hash power 17 the table holds at most 131072"),
+            "{w}"
+        );
+        assert!(w.contains("now takes 1048576 bytes"), "{w}");
+        assert!(!w.contains("another reason"), "{w}");
+        r.insert_failures = 3;
+        r.inserts = 1;
+        let w = insert_failure_warning(&m.engine, 1 << 20, &r).unwrap();
+        assert!(w.contains("3 of 4 inserts failed (75.00%)"), "{w}");
+        assert!(w.contains("2 failed for another reason"), "{w}");
+    }
+
+    #[test]
+    fn an_explicit_hash_power_wins_over_the_derived_one() {
+        let derived = mrc_cmd(Path::new("t"), "1G", None, &["segcache"]);
+        let given = mrc_cmd(
+            Path::new("t"),
+            "1G",
+            None,
+            &["segcache", "--hash-power", "17"],
+        );
+        assert_eq!(
+            mrc_progress(&derived.engine, 1 << 30),
+            "mrc: 1073741824 bytes, hash power 24 (derived from the cache size) …"
+        );
+        assert_eq!(
+            mrc_progress(&given.engine, 1 << 30),
+            "mrc: 1073741824 bytes, hash power 17 (--hash-power) …"
         );
     }
 
