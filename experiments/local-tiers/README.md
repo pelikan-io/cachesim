@@ -745,8 +745,9 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary` (RUNTIME_PLACEHOLDER). A subset of stages runs with `run.sh
-DATA STAGE...`, given what each reads: every stage after `examples` needs
+sizes summary`. With the traces already downloaded, the build and all
+stages took 13.5 minutes on a shared machine at load averages of 100 to
+160. A subset of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage after `examples` needs
 `prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs of `gpu` and
 `instances`; `perinst` reads those of `instances`; and `summary` reads the
 tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The data directory
