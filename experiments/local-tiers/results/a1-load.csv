@@ -1,0 +1,13 @@
+trace,instances,setting,prefill_tok_s,input_tok_s_per_instance,load_ratio
+conversation,1,prefill,10000,40937,4.09
+conversation,1,slow,2500,40937,16.37
+conversation,4,prefill,10000,10234,1.02
+conversation,4,slow,2500,10234,4.09
+toolagent,1,prefill,10000,57376,5.74
+toolagent,1,slow,2500,57376,22.95
+toolagent,4,prefill,10000,14344,1.43
+toolagent,4,slow,2500,14344,5.74
+synthetic,1,prefill,10000,59876,5.99
+synthetic,1,slow,2500,59876,23.95
+synthetic,4,prefill,10000,14969,1.5
+synthetic,4,slow,2500,14969,5.99

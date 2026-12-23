@@ -1,0 +1,22 @@
+trace,control,router,instances,expand_rows_input,expand_rows_output,expand_equal,chunks_equal,local_chunks,gpu_skip_chunks,requests_per_instance,model_diffs
+conversation,zero,round-robin,1,559542,559542,True,,0,0,12031,0
+conversation,zero,round-robin,4,559542,559542,True,,0,0,3008 3008 3008 3007,0
+conversation,zero,session,1,559542,559542,True,,0,0,12031,0
+conversation,zero,session,4,559542,559542,True,,0,0,3008 3008 3008 3007,0
+conversation,zero,prefix,1,559542,559542,True,,0,0,12031,0
+conversation,zero,prefix,4,559542,559542,True,,0,0,0 0 0 12031,0
+conversation,gpu-only h100,round-robin,1,559542,,,True,0,24895,12031,0
+toolagent,zero,round-robin,1,782217,782217,True,,0,0,23608,0
+toolagent,zero,round-robin,4,782217,782217,True,,0,0,5902 5902 5902 5902,0
+toolagent,zero,session,1,782217,782217,True,,0,0,23608,0
+toolagent,zero,session,4,782217,782217,True,,0,0,5902 5902 5902 5902,0
+toolagent,zero,prefix,1,782217,782217,True,,0,0,23608,0
+toolagent,zero,prefix,4,782217,782217,True,,0,0,3449 9203 0 10956,0
+toolagent,gpu-only h100,round-robin,1,782217,,,True,0,278160,23608,0
+synthetic,zero,round-robin,1,237347,237347,True,,0,0,3993,0
+synthetic,zero,round-robin,4,237347,237347,True,,0,0,999 998 998 998,0
+synthetic,zero,session,1,237347,237347,True,,0,0,3993,0
+synthetic,zero,session,4,237347,237347,True,,0,0,999 998 998 998,0
+synthetic,zero,prefix,1,237347,237347,True,,0,0,3993,0
+synthetic,zero,prefix,4,237347,237347,True,,0,0,1062 1048 956 927,0
+synthetic,gpu-only h100,round-robin,1,237347,,,True,0,17533,3993,0
