@@ -1848,6 +1848,11 @@ mod tests {
         t.geometry.state_mode = StateMode::PerChunk;
         t.geometry.state_layout = StateLayout::Separate;
         t.geometry.state_bytes_per_sequence = 5;
+        // Values that differ from each other, so a key written from the
+        // wrong field reads back wrong.
+        t.geometry.tp = 4;
+        t.geometry.ranks = 7;
+        t.geometry.kv_bytes_per_token_per_rank = 11;
         t.policy = "other".into();
         t.capacities.disk_chunks = usize::MAX;
         let kv: BTreeMap<String, String> = t.to_metadata().into_iter().collect();
