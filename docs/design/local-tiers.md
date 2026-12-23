@@ -818,15 +818,16 @@ needs its arm in the `From` impls in `crates/cachesim/src/lib.rs`.
 | A10 | Mooncake partial-last-block ids (existing, see README) | prefix reuse undercounted in the input | local and remote hits understated equally |
 
 A1 in detail. Two concurrent requests can both PUT a chunk that neither finds
-in the remote, which raises PUT. Stores truncated because of puts in flight
-lower it (A6). Local hits move both ways: a request pins its CPU hits until its
-first store, which can keep a shared prefix in the CPU tier, and a request
-cannot hit chunks that a concurrent one has not stored yet.
+in the remote, which raises PUT. Stores truncated because of puts in flight can
+lower it: a truncated tail that no later request asks for is never PUT (A6).
+Local hits move both ways: a request pins its CPU hits until its first store,
+which can keep a shared prefix in the CPU tier, and a request cannot hit chunks
+that a concurrent one has not stored yet.
 `experiments/local-tiers/model_ext.py` extends the model with durations; it
-does not model puts in flight, and no engine was run. PUT rose in every run
-with a duration. With the GPU off, one instance, a 5 GiB CPU tier, 10,000
-prefill and 50 decode tokens per second, and pins held until the request ends,
-which is longer than LMCache holds them, local hits changed by +5.7% on
+does not model puts in flight, and no engine was run. PUT rose in every
+Mooncake run with a duration. With the GPU off, one instance, a 5 GiB CPU tier,
+10,000 prefill and 50 decode tokens per second, and pins held until the request
+ends, which is longer than LMCache holds them, local hits changed by +5.7% on
 conversation, +4.4% on toolagent and −9.4% on synthetic. With pins released at
 arrival the changes were −2.8%, +0.55% and −12.3%.
 
@@ -834,12 +835,12 @@ A5 in detail. A finite remote holds fewer of a request's chunks, so the first
 EXISTS round stops earlier and GETs become PUTs. More local hits can add
 second-round EXISTS: over both rounds, EXISTS was higher with the finite remote
 in one run of `model_ext.py` (toolagent, four instances, H100, a remote of 50%
-of the distinct chunks: 471,719 against 471,706). With the GPU off,
-local hits fell by at most 0.22% at a remote of 1% of the distinct chunks,
-because stores do not pin the request's CPU hits. With an H100's GPU tier on
-they rose, from 22 to 5,191 on conversation with one instance, in the model
-where an EXISTS does not refresh recency in the remote; where it does, they did
-not change on conversation or toolagent.
+of the distinct chunks: 471,719 against 471,706). In the Mooncake runs with the
+GPU off, local hits fell by at most 0.22% at a remote of 1% of the distinct
+chunks, because stores do not pin the request's CPU hits. With an H100's GPU
+tier on they rose, from 22 to 5,191 on conversation with one instance, in the
+model where an EXISTS does not refresh recency in the remote; where it does,
+they did not change on conversation or toolagent.
 
 A6 in detail. LMCache stores one request's chunks in steps (answer 2),
 allocates all buffers of a step before any put, and keeps the first chunks of
