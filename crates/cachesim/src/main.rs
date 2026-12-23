@@ -15,8 +15,8 @@ use cachesim::kvtrace::{
 };
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
-    default_hash_power, simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig,
-    SimConfig, SimResult,
+    check_segcache_heap, default_hash_power, simulate_cuckoo, simulate_oracle, simulate_segcache,
+    CuckooConfig, SimConfig, SimResult,
 };
 use cachesim::synth::{generate, GenSpec, Pattern};
 use cachesim::trace::{
@@ -46,7 +46,7 @@ enum Command {
     /// Sweep cache sizes and print the miss-ratio curve.
     ///
     /// Runs one full simulation per size, one after another, so peak memory
-    /// is one cache. The table has an `insert_failures` column, and a size
+    /// is one cache and its hash table. The table has an `insert_failures` column, and a size
     /// with failed inserts prints a warning on stderr that gives their cause.
     /// Without `--hash-power`, segcache derives the hash power for each size.
     Mrc(MrcCmd),
@@ -655,8 +655,8 @@ enum Engine {
 
         /// Hash table power: the table holds at most 2^N objects and takes
         /// 2^(N+3) bytes. [default: derived from the cache size, the smallest
-        /// N with 2^N >= cache size / 64, from 16 to 35]
-        #[arg(long, value_parser = clap::value_parser!(u8).range(7..))]
+        /// N with 2^N >= cache size / 64, from 16 to 35]. A given power is 7 to 40
+        #[arg(long, value_parser = clap::value_parser!(u8).range(7..=40))]
         hash_power: Option<u8>,
 
         /// Default TTL in seconds (0 = no expiration).
@@ -1006,12 +1006,8 @@ fn parse_sizes(s: &str) -> Result<Vec<usize>, String> {
 /// before the first simulation.
 fn check_size(engine: &Engine, cache_size: usize) -> Result<(), String> {
     match engine {
-        Engine::Segcache { segment_size, .. } => match usize::try_from(*segment_size) {
-            Ok(seg) if seg > 0 && (cache_size == 0 || !cache_size.is_multiple_of(seg)) => Err(
-                format!("{cache_size} is not a nonzero multiple of --segment-size {seg}"),
-            ),
-            _ => Ok(()),
-        },
+        Engine::Segcache { segment_size, .. } => check_segcache_heap(cache_size, *segment_size)
+            .map_err(|m| format!("{m} (--segment-size)")),
         Engine::Cuckoo { item_size, .. } if *item_size == 0 || cache_size < *item_size => Err(
             format!("{cache_size} holds no item of --item-size {item_size}"),
         ),
@@ -1898,6 +1894,36 @@ mod tests {
         let w = insert_failure_warning(&m.engine, 1 << 20, &r).unwrap();
         assert!(w.contains("3 of 4 inserts failed (75.00%)"), "{w}");
         assert!(w.contains("2 failed for another reason"), "{w}");
+    }
+
+    #[test]
+    fn the_cuckoo_warning_advises_a_larger_item_size() {
+        let m = mrc_cmd(Path::new("t"), "1M", None, &["cuckoo"]);
+        let r = SimResult {
+            insert_failures: 1,
+            ..Default::default()
+        };
+        let w = insert_failure_warning(&m.engine, 1 << 20, &r).unwrap();
+        assert!(w.contains("raise --item-size"), "{w}");
+        assert!(!w.contains("hash"), "{w}");
+    }
+
+    #[test]
+    fn hash_power_is_bounded() {
+        for (power, ok) in [("6", false), ("7", true), ("40", true), ("41", false)] {
+            let args = [
+                "cachesim",
+                "simulate",
+                "-t",
+                "t",
+                "-c",
+                "1M",
+                "segcache",
+                "--hash-power",
+                power,
+            ];
+            assert_eq!(Cli::try_parse_from(args).is_ok(), ok, "{power}");
+        }
     }
 
     #[test]
