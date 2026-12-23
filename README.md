@@ -1007,7 +1007,13 @@ theoretical upper bounds when evaluating online policies.
 - **`default_hash_power()`** — the hash power `simulate` and `mrc` use when
   `--hash-power` is not given; see [Hash power](#hash-power).
 - **`CuckooConfig`** — all knobs for a cuckoo-cache run: nitem, item size,
-  max displacement depth, eviction policy, TTL settings, max object size.
+  max displacement depth (default 2), eviction policy, TTL settings, max
+  object size.
+- **`check_cuckoo_config()`** — whether cuckoo-cache can build a cache of
+  `nitem` slots of `item_size` bytes (at least one slot, an item size above
+  the 6-byte header, no overflow of the storage size); `simulate_cuckoo()`
+  checks it first and returns an `InvalidInput` I/O error instead of the
+  builder's panic.
 - **`SimResult`** — aggregate counters (hits, misses, inserts, insert failures,
   deletes, skipped) with `hit_rate()` / `miss_rate()`. `hash_table_full` is
   the part of `insert_failures` where segcache's hash table had no free slot
@@ -1267,8 +1273,10 @@ an existing file as it was.
 
 Before the first simulation, `mrc` refuses a segcache size that is not a
 nonzero multiple of `--segment-size` or has more than 262,142 segments, and a
-cuckoo size smaller than `--item-size`. Other engine errors stop the sweep at
-the size that causes them.
+cuckoo size smaller than `--item-size` or an `--item-size` of 6 or less.
+Other engine errors stop the sweep at the size that causes them. A
+`--max-displace` above 6 prints one warning before the sweep (see
+[`cuckoo` engine](#cuckoo-engine)).
 
 Without `--hash-power`, segcache derives the hash power for each size (see
 [Hash power](#hash-power)), and each size's progress line on stderr gives the
@@ -1344,8 +1352,8 @@ not fit `--item-size`.
 
 ```
 -p, --policy <POLICY>      Eviction policy [default: random]
-    --item-size <N>        Fixed byte size per item slot [default: 64]
-    --max-displace <N>     Max displacement chain depth [default: 16]
+    --item-size <N>        Fixed byte size per item slot, above 6 [default: 64]
+    --max-displace <N>     Max displacement depth before eviction [default: 2]
     --max-ttl <SECS>       Max TTL the cache accepts [default: 2592000]
     --default-ttl <SECS>   Default TTL, 0 = none [default: 0]
     --max-obj-size <N>     Skip objects larger than N bytes [default: 1048576]
@@ -1356,10 +1364,26 @@ not fit `--item-size`.
 | `random` | Randomly select a candidate slot for eviction |
 | `expire` | Prefer evicting items nearest to expiration |
 
-The number of item slots is derived from `cache_size / item_size`. Each slot
-is a fixed-size allocation that must fit the key, value, and internal metadata.
-Items that exceed the slot size will fail to insert (counted as insert
-failures).
+The number of item slots is `cache_size / item_size`. Each slot holds a
+6-byte item header, the 8-byte key and the value; an object that does not fit
+fails to insert (counted as an insert failure). `simulate` and `mrc` refuse an
+`--item-size` of 6 or less, and a cache size that holds no item, with an error
+that names `--item-size`.
+
+An insert into a full cache tries to free one of the key's four candidate
+slots by moving its occupant to one of the occupant's other three slots,
+searching depth first up to `--max-displace` levels; when that fails it
+evicts a candidate. Each level costs about 3 times the one before, and a
+depth above 6 prints a warning on stderr that the run may not finish. No
+upper limit is enforced. The default, 2, is cuckoo-cache's own. On the trace
+from `cachesim gen zipf --keys 20000 --theta 0.9 --requests 200000 --seed 1
+--op get --size 40` (one run per depth; random eviction varies between runs):
+
+- With a 256K cache, depth 2 ran in 0.06 s and depth 8 in 27 s, both at a
+  hit rate between 64.0% and 64.2%.
+- With a 1152000-byte cache, the hit rate was 88.8% at depth 0, 90.4% at
+  depth 2, 90.5% at depths 3 and 4, and 90.5% at depth 8, so the hit rate
+  changed little beyond depth 3 or 4.
 
 #### `oracle` engine
 
