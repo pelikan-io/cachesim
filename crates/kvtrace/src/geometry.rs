@@ -135,6 +135,9 @@ impl ModelSizes {
     ///   (`kv_lora_rank` + `qk_rope_head_dim`) × dtype bytes.
     /// * KV dtype: `kv_dtype`, else `torch_dtype` (text config, then top
     ///   level), else `dtype` (same order), else bfloat16.
+    /// * MLA with linear-attention layers is an error: vLLM's block size for
+    ///   a hybrid model is derived here from per-head attention pages
+    ///   ([`Geometry::vllm_block_size`]), which MLA does not have.
     /// * State bytes per sequence: linear layers × `linear_num_value_heads` ×
     ///   `linear_key_head_dim` × `linear_value_head_dim` × state dtype bytes.
     ///   The state dtype is `mamba_ssm_dtype` whenever the config sets it
@@ -208,6 +211,12 @@ impl ModelSizes {
             dtype_bytes(dtype).ok_or_else(|| bad_config(&format!("unknown dtype {dtype:?}")))?;
 
         let kv_lora_rank = opt_u64(t, "kv_lora_rank")?.filter(|&r| r > 0);
+        if kv_lora_rank.is_some() && linear > 0 {
+            return Err(bad_config(&format!(
+                "kv_lora_rank (MLA) with {linear} linear-attention layers: a hybrid model's \
+                 pages cannot be sized for MLA attention"
+            )));
+        }
         let mut kv_head_bytes_per_token = None;
         let kv_bytes_per_token = match kv_lora_rank {
             Some(rank) => {
@@ -348,8 +357,11 @@ fn bad_config(msg: &str) -> Error {
 // Hybrid-model state
 // ---------------------------------------------------------------------------
 
-/// When a hybrid model's recurrent-state snapshot is stored.
+/// When a hybrid model's recurrent-state snapshot is stored. A snapshot is
+/// the linear-attention layers' recurrent state at one token position, the
+/// state a later request needs to resume computing there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateMode {
     /// At the chunks where a scheduler step of the request ends, as vLLM
     /// v0.31 schedules one request alone (the default; see
@@ -381,18 +393,29 @@ impl StateMode {
 /// Where a hybrid model's recurrent-state snapshot is stored. Both are
 /// LMCache v0.5.5 multiprocess-server layouts, chosen by its
 /// `--separate-object-groups` flag (`lmcache/v1/multiprocess/config.py:401-407`).
+/// [`Geometry::new`] picks [`Separate`](Self::Separate) for a model with
+/// recurrent state, because LMCache's documentation requires that flag for
+/// hybrid models (`docs/source/mp/hybrid_models.rst:123-128`,
+/// `docs/source/mp/configuration.rst:184`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateLayout {
-    /// `--no-separate-object-groups` (LMCache's default): one object per
-    /// chunk and rank holding the attention KV and one recurrent page per
-    /// linear-attention layer, stored at every chunk whether or not the
+    /// `--no-separate-object-groups` (the server's flag default): one object
+    /// per chunk and rank holding the attention KV and one recurrent page
+    /// per linear-attention layer, stored at every chunk whether or not the
     /// page holds a snapshot ([`ObjectKind::KvWithState`](crate::ObjectKind::KvWithState)
     /// when it does, [`ObjectKind::Kv`](crate::ObjectKind::Kv) when it does
-    /// not; one size either way).
+    /// not; one size either way). Where it does not, the pages are copied
+    /// from vLLM's null block (block 0, which holds no request's data).
+    /// LMCache's lookup does not check for a snapshot with this layout, so
+    /// a hit can end at a chunk whose pages came from the null block, and
+    /// vLLM resumes from those bytes.
     Combined,
-    /// `--separate-object-groups`: the recurrent pages are their own object
-    /// ([`ObjectKind::State`](crate::ObjectKind::State)), stored only at
-    /// chunks that hold a snapshot.
+    /// `--separate-object-groups`, the default for a model with recurrent
+    /// state: the recurrent pages are their own object
+    /// ([`ObjectKind::State`](crate::ObjectKind::State)), stored at the
+    /// chunks that hold a snapshot. With two or more blocks per chunk
+    /// LMCache can also store one that holds the null block's bytes, which
+    /// is not modelled (see the [`objects`](crate::objects) module docs).
     Separate,
 }
 
@@ -411,16 +434,10 @@ impl StateLayout {
 /// `MultipleOf(16)` and vLLM's default 16-token block.
 pub const VLLM_KERNEL_ALIGNMENT: u64 = 16;
 
-/// Default [`Geometry::max_num_batched_tokens`]: vLLM v0.31's default for
-/// its OpenAI-compatible server on a GPU with at least 70 GiB that is not an
-/// A100, such as an H100 (`vllm/engine/arg_utils.py:2868-2873`). The same
-/// server defaults to 16,384 on GPUs with at least 160 GiB and 2,048 on
-/// smaller ones (`arg_utils.py:2858-2887`).
-pub const DEFAULT_MAX_NUM_BATCHED_TOKENS: u64 = 8192;
-
 /// How LMCache lays out a hybrid model's chunk objects for one geometry and
 /// chunk length; see [`Geometry::hybrid_layout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HybridLayout {
     /// vLLM's block size in tokens. A chunk is a whole number of blocks.
     pub block_tokens: u64,
@@ -458,7 +475,10 @@ pub struct HybridLayout {
 /// Per-rank sizes must be whole bytes: a KV size per token or a state size
 /// that the divisor does not divide is an error rather than rounded. MLA
 /// models are stored by the first rank only, at full size.
+///
+/// Build one with [`Geometry::new`] and assign the fields to change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Geometry {
     pub sizes: ModelSizes,
     /// Model id recorded in the metadata, e.g. `Qwen/Qwen3-8B`.
@@ -472,9 +492,22 @@ pub struct Geometry {
     pub state_mode: StateMode,
     pub state_layout: StateLayout,
     /// vLLM's `max_num_batched_tokens`: the most tokens one scheduler step
-    /// computes, which decides where [`StateMode::Steps`] puts snapshots
-    /// ([`DEFAULT_MAX_NUM_BATCHED_TOKENS`]). Unused without recurrent state.
-    pub max_num_batched_tokens: u64,
+    /// computes, which decides where [`StateMode::Steps`] puts snapshots.
+    /// Unused without recurrent state.
+    ///
+    /// `None` (the default) takes LMCache's recipe for hybrid models,
+    /// `2 × block - 1` with `block` the vLLM block size
+    /// ([`HybridLayout::block_tokens`]; 1,087 for Qwen3-Next-80B at TP 1):
+    /// LMCache v0.5.5 `docs/source/recipes/qwen3_5.rst:54-58`, `92-97` and
+    /// `kimi_linear.rst:54-58`. Each step then advances one block, so every
+    /// block boundary gets a snapshot. A deployment that does not follow
+    /// the recipe runs with vLLM v0.31's server default, which is the value
+    /// to set for it: for the OpenAI-compatible server, 16,384 on a GPU of
+    /// at least 160 GiB, 8,192 on one of at least 70 GiB that is not an
+    /// A100, and 2,048 otherwise (`vllm/engine/arg_utils.py:2858-2887`).
+    /// [`ObjectMapper::max_num_batched_tokens`](crate::ObjectMapper::max_num_batched_tokens)
+    /// gives the value used.
+    pub max_num_batched_tokens: Option<u64>,
 }
 
 /// Largest tensor-parallel degree: the rank must fit the 12 bits it has in an
@@ -482,16 +515,18 @@ pub struct Geometry {
 pub const MAX_TP: u64 = 1 << crate::objects::RANK_BITS;
 
 impl Geometry {
-    /// Geometry with the defaults: TP 1, combined layout, step budget
-    /// [`DEFAULT_MAX_NUM_BATCHED_TOKENS`], and [`StateMode::Steps`] for a
-    /// model with recurrent state. A model without one gets
-    /// [`StateMode::PerRequest`], which has no effect on its objects and is
-    /// what its `kvtrace.tiers.geometry.state_mode` records.
+    /// Geometry with the defaults: TP 1 and, for a model with recurrent
+    /// state, [`StateMode::Steps`], [`StateLayout::Separate`] and LMCache's
+    /// recipe step budget ([`max_num_batched_tokens`](Self::max_num_batched_tokens)
+    /// `None`). A model without recurrent state gets
+    /// [`StateMode::PerRequest`] and [`StateLayout::Combined`], which have no
+    /// effect on its objects and are what its
+    /// `kvtrace.tiers.geometry.state_mode` and `state_layout` record.
     pub fn new(sizes: ModelSizes) -> Self {
-        let state_mode = if sizes.state_bytes_per_sequence > 0 {
-            StateMode::Steps
+        let (state_mode, state_layout) = if sizes.state_bytes_per_sequence > 0 {
+            (StateMode::Steps, StateLayout::Separate)
         } else {
-            StateMode::PerRequest
+            (StateMode::PerRequest, StateLayout::Combined)
         };
         Self {
             sizes,
@@ -500,8 +535,8 @@ impl Geometry {
             model_config_sha256: None,
             tp: 1,
             state_mode,
-            state_layout: StateLayout::Combined,
-            max_num_batched_tokens: DEFAULT_MAX_NUM_BATCHED_TOKENS,
+            state_layout,
+            max_num_batched_tokens: None,
         }
     }
 
@@ -596,14 +631,31 @@ impl Geometry {
     /// pages per chunk object ([`HybridLayout::state_bytes`]).
     ///
     /// With explicit sizes ([`ModelSizes::explicit`]) there is no block
-    /// size: a chunk is one block, and a rank stores its
-    /// [`Sharding::state`] per chunk object.
+    /// size: any chunk length is accepted and counts as one block, and a
+    /// rank stores its [`Sharding::state`] (`state_bytes_per_sequence / tp`)
+    /// per chunk, with no rounding and no convolution state.
+    ///
+    /// Errors: the chunk is not a whole number of blocks; the model is MLA
+    /// ([`ModelSizes::mla`]); the sizes give linear-attention layers without
+    /// [`ModelSizes::hybrid_pages`]; a size overflows `u64`.
     pub fn hybrid_layout(&self, chunk_tokens: u64) -> Result<Option<HybridLayout>, Error> {
         let sharding = self.sharding()?;
         if sharding.state == 0 {
             return Ok(None);
         }
+        if self.sizes.mla {
+            return Err(Error::InvalidFormat(
+                "kvtrace: an MLA model with recurrent state cannot be sized".into(),
+            ));
+        }
         let Some((attn_per_token, row)) = self.hybrid_pages() else {
+            if self.sizes.linear_attention_layers.is_some_and(|n| n > 0) {
+                return Err(Error::InvalidFormat(
+                    "kvtrace: linear-attention layers from a config without the page sizes \
+                     (ModelSizes::hybrid_pages) to find vLLM's block size"
+                        .into(),
+                ));
+            }
             return Ok(Some(HybridLayout {
                 block_tokens: chunk_tokens,
                 state_bytes: sharding.state,
@@ -896,14 +948,16 @@ mod tests {
     fn tp_above_kv_heads_replicates_kv() {
         // 4 KV heads, 48 linear value heads. At tp 8 each rank holds 1/4 of the
         // KV (heads replicated) and 1/8 of the state.
-        let opts = qwen3_8_27b(8);
+        let mut opts = qwen3_8_27b(8);
         let shard = opts.sharding().unwrap();
         assert_eq!((shard.ranks, shard.kv_div, shard.state_div), (8, 4, 8));
         assert_eq!(shard.kv_per_token, 16_384);
         assert_eq!(shard.state, 18_874_368);
         // A 400-token chunk is one block at tp 8 (see vllm_block_size_for_hybrids).
         // Every chunk object is 400 x 16,384 of KV plus the recurrent pages,
-        // whether or not it holds a snapshot (lmcache_layout_by_hand).
+        // whether or not it holds a snapshot (lmcache_layout_by_hand), with
+        // the combined layout.
+        opts.state_layout = StateLayout::Combined;
         let mapper = ObjectMapper::new(&opts, 400).unwrap();
         let rows: Vec<(u64, u64)> = mapper
             .objects(&[1 << 8, 1 << 8 | 1, 2 << 8, 2 << 8 | 1])
@@ -1090,8 +1144,11 @@ mod tests {
             )
         };
         let layout = |g: &Geometry, chunk| g.hybrid_layout(chunk).unwrap().unwrap();
+        // The combined object: KV and recurrent pages.
         let object = |g: &Geometry, chunk| {
-            let m = ObjectMapper::new(g, chunk).unwrap();
+            let mut g = g.clone();
+            g.state_layout = StateLayout::Combined;
+            let m = ObjectMapper::new(&g, chunk).unwrap();
             let sizes: Vec<u64> = m.objects(&[1, 2, 3]).unwrap().map(|o| o.size).collect();
             assert!(sizes.iter().all(|&s| s == sizes[0]), "{sizes:?}");
             sizes[0]
@@ -1171,5 +1228,56 @@ mod tests {
         assert!(g.sharding().is_ok());
         g.tp = MAX_TP * 2;
         assert!(g.sharding().is_err());
+    }
+
+    /// Hybrid models default to the separate layout and LMCache's recipe
+    /// budget; models without recurrent state keep the combined layout.
+    #[test]
+    fn defaults_follow_the_model() {
+        let g = Geometry::new(
+            ModelSizes::from_config_file(fixture("qwen3-next-80b-a3b.json"), None).unwrap(),
+        );
+        assert_eq!(
+            (g.state_mode, g.state_layout, g.max_num_batched_tokens),
+            (StateMode::Steps, StateLayout::Separate, None)
+        );
+        let g =
+            Geometry::new(ModelSizes::from_config_file(fixture("qwen3-8b.json"), None).unwrap());
+        assert_eq!(
+            (g.state_mode, g.state_layout),
+            (StateMode::PerRequest, StateLayout::Combined)
+        );
+    }
+
+    /// MLA attention with linear-attention layers cannot be sized: there is
+    /// no per-head attention page to find vLLM's block size from.
+    #[test]
+    fn mla_with_linear_attention_is_an_error() {
+        let c = json!({
+            "num_hidden_layers": 4, "full_attention_interval": 2,
+            "kv_lora_rank": 512, "qk_rope_head_dim": 64,
+            "num_attention_heads": 8, "num_key_value_heads": 8, "head_dim": 64,
+            "linear_num_key_heads": 1, "linear_key_head_dim": 1,
+            "linear_num_value_heads": 8, "linear_value_head_dim": 1,
+        });
+        let err = config_err(c);
+        assert!(
+            err.contains("kv_lora_rank (MLA) with 2 linear-attention"),
+            "{err}"
+        );
+
+        // The same through hand-built sizes.
+        let mut sizes = ModelSizes::explicit(10, 1000);
+        sizes.mla = true;
+        let err = ObjectMapper::new(&Geometry::new(sizes), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MLA model with recurrent state"), "{err}");
+        let mut sizes = ModelSizes::explicit(10, 1000);
+        sizes.linear_attention_layers = Some(2);
+        let err = ObjectMapper::new(&Geometry::new(sizes), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("without the page sizes"), "{err}");
     }
 }

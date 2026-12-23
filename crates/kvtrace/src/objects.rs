@@ -31,26 +31,35 @@
 //! # Hybrid models
 //!
 //! Linear-attention layers keep a recurrent state per sequence instead of
-//! per-token KV. The sizes and counts here are LMCache v0.5.5's
-//! multiprocess server with vLLM v0.31.0 (db9527a), worked out from their
-//! source; nobody has run LMCache to check them.
+//! per-token KV. A snapshot is that state at one token position, which a
+//! later request needs to resume computing there; vLLM keeps one at the
+//! end of a scheduler step that ends on a block boundary. vLLM's null block
+//! is block 0 of its pool, which holds no request's data; a block table
+//! entry with no block points at it. The sizes and counts here are LMCache
+//! v0.5.5's multiprocess server with vLLM v0.31.0 (db9527a), worked out
+//! from their source; nobody has run LMCache to check them.
 //!
 //! * A chunk must be a whole number of vLLM blocks, and its recurrent pages
 //!   are one page per linear-attention layer, the chunk's last block's,
 //!   whatever the number of blocks ([`Geometry::hybrid_layout`]).
-//! * [`StateLayout::Combined`] (LMCache's default): every chunk object holds
-//!   its KV and its recurrent pages, which hold a snapshot only at some
-//!   chunks; elsewhere LMCache copies vLLM's null block. So every write of
-//!   an id has one size.
-//! * [`StateLayout::Separate`] (`--separate-object-groups`): the KV object
-//!   is stored at every chunk and the state object only at chunks with a
-//!   snapshot, because LMCache does not store an object group whose blocks
-//!   are all vLLM's null block (`all_null_chunk_masks`,
-//!   `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:136-174`).
+//! * [`StateLayout::Separate`] (`--separate-object-groups`, the default
+//!   here, because LMCache's documentation requires it for hybrid models):
+//!   the KV object is stored at every chunk and the state object at chunks
+//!   with a snapshot, because LMCache does not store an object group whose
+//!   blocks in the chunk are all the null block (`all_null_chunk_masks`,
+//!   `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:136-174`,
+//!   applied at `1141-1150`).
+//! * [`StateLayout::Combined`] (the server's flag default): every chunk
+//!   object holds its KV and its recurrent pages, which hold a snapshot
+//!   only at some chunks; elsewhere LMCache copies the null block. So
+//!   every write of an id has one size.
 //! * [`StateMode::Steps`] (the default) places snapshots where one request's
 //!   scheduler steps end ([`ObjectMapper::objects_with`]);
 //!   [`StateMode::PerRequest`] at the request's last chunk;
-//!   [`StateMode::PerChunk`] at every chunk.
+//!   [`StateMode::PerChunk`] at every chunk. With the default step budget
+//!   ([`Geometry::max_num_batched_tokens`]) each step is one block, so
+//!   `Steps` places a snapshot at every chunk through the prompt's last
+//!   block boundary.
 //!
 //! Not modelled:
 //!
@@ -60,12 +69,54 @@
 //! * A hit in the remote store, unless the consumer passes it
 //!   ([`Prefill::hit_chunks`]): `kv expand` starts each prefill at the
 //!   request's first chunk given.
-//! * vLLM options that change the block size or the steps: an attention
-//!   backend whose kernel block alignment is above 16 tokens,
+//! * A separate state object holding the null block's bytes. With two or
+//!   more blocks per chunk, LMCache tests a chunk for null on all its
+//!   blocks (`lmcache_driven_transfer.py:1141-1150`) and only then keeps
+//!   the last block (`1152`, `downsample_and_stage_block_ids` at
+//!   `177-251`). When a step ends inside a chunk, on a block boundary that
+//!   is not the chunk's end, and the step that completes the chunk does
+//!   not end at its end, that interior block is real and the last is null
+//!   (vLLM frees a state block when it schedules the second step after
+//!   the one that wrote it, `vllm/v1/core/single_type_kv_cache_manager.py:1647-1675`,
+//!   so the block is still real when the next step stores the chunk). LMCache
+//!   then stores a state object copied from the null block, and its lookup
+//!   counts it as present. This needs two or more blocks per chunk and a
+//!   step of `floor(B / b)` blocks that does not divide the blocks per
+//!   chunk (`B` the step budget, `b` the block size): Qwen3-Next-80B at
+//!   TP 1 with 1,088-token chunks (2 blocks) and `B` = 8,192 (15 blocks)
+//!   has a step end in the middle of chunks 7 and 22 of a 30-chunk prompt.
+//!   With the default budget each step is one block, so every chunk's end
+//!   is a step end and it does not happen.
+//! * Chunks completed by generated tokens. LMCache also stores a chunk that
+//!   decode fills (`lmcache/integration/vllm/lmcache_mp_metadata.py:188-280`),
+//!   and decode leaves a snapshot at each block boundary it crosses. The
+//!   request traces hold prompts only.
+//! * vLLM options and paths that change the block size or the steps: an
+//!   attention backend whose kernel block alignment is above 16 tokens,
 //!   `mamba_cache_mode="all"`, `prefix_match_unit` (fine-grained prefix
-//!   hits), the shared-prefix checkpoint, Eagle's block drop, and
-//!   speculative decoding (which also widens the convolution state,
-//!   `vllm/model_executor/layers/mamba/mamba_utils.py:289-293`).
+//!   hits, off by default), Eagle's block drop, and speculative decoding
+//!   (which also widens the convolution state,
+//!   `vllm/model_executor/layers/mamba/mamba_utils.py:289-293`). The
+//!   shared-prefix junction stop is on by default: when vLLM's own prefix
+//!   cache has a longer attention hit than the hit both groups agree on, a
+//!   step stops at the attention hit's end rounded down to a block
+//!   (`vllm/v1/core/sched/scheduler.py:496-507`,
+//!   `vllm/v1/core/kv_cache_coordinator.py:970-973`,
+//!   `vllm/v1/core/kv_cache_manager.py:312-318`). It depends on vLLM's
+//!   local cache, which a request trace does not record.
+//! * Attention backends that split a block into smaller kernel blocks.
+//!   FlashInfer, vLLM's first choice on compute capability 10.x
+//!   (`vllm/platforms/cuda.py:158-166`), supports kernel blocks of 16, 32
+//!   and 64 tokens without its large-page kernel
+//!   (`vllm/v1/attention/backends/flashinfer.py:447-449`), so a 544-token
+//!   block runs as 17 kernel blocks of 32 (`vllm/v1/worker/utils.py:371-392`).
+//!   vLLM v0.31 hands the connector a 4-D view per layer
+//!   (`vllm/v1/kv_cache_interface.py:361`), and LMCache's edit for split
+//!   blocks matches only 5-D tensors
+//!   (`lmcache/integration/vllm/kv_cache_group_edits.py:296-305`). Read
+//!   from the source, LMCache would then store 32 of every 544 attention
+//!   tokens. FlashAttention keeps the 544-token block (`MultipleOf(16)`)
+//!   and is what the sizes here assume.
 //! * The state dtype: `mamba_ssm_dtype` is applied whenever a config sets
 //!   it, which is broader than vLLM ([`ModelSizes::from_config`](crate::ModelSizes::from_config)).
 //!
@@ -281,11 +332,16 @@ pub struct Prefill {
     /// for a version 2 one.
     pub first_chunk: u64,
     /// Chunks at the start of those given that the request finds in a cache
-    /// and does not compute. Its prefill starts after them, and they carry
-    /// no snapshot from this request.
+    /// and does not compute. With [`StateMode::Steps`] its prefill starts
+    /// after them and they carry no snapshot from this request; the other
+    /// modes ignore it. The iterator still lists these chunks' objects
+    /// (without snapshots); a replayer that found the hit skips them.
     pub hit_chunks: u64,
     /// Prompt length in tokens ([`Request::input_tokens`](crate::Request::input_tokens)).
-    /// A value below the tokens of the full chunks counts as those.
+    /// A value below the tokens of the full chunks counts as those. A value
+    /// beyond them can put the prompt's last block boundary past the last
+    /// chunk given, in a partial chunk or in chunks the trace does not
+    /// list, so that chunk gets a snapshot only if a step ends there.
     pub prompt_tokens: u64,
 }
 
@@ -314,6 +370,9 @@ pub struct ObjectMapper {
     /// vLLM block size of a hybrid model ([`crate::HybridLayout::block_tokens`]);
     /// `chunk_tokens` without recurrent state.
     block_tokens: u64,
+    /// The step budget: [`Geometry::max_num_batched_tokens`], or
+    /// `2 × block_tokens - 1` when that is `None`.
+    budget: u64,
     /// Tokens one scheduler step advances a prefill by: the step budget
     /// rounded down to whole blocks.
     step_tokens: u64,
@@ -332,7 +391,8 @@ impl ObjectMapper {
     /// (LMCache refuses it); with [`StateMode::Steps`], the step budget
     /// [`Geometry::max_num_batched_tokens`] is below one block (LMCache's
     /// connector refuses it, `lmcache/integration/vllm/lmcache_mp_connector.py:332-340`,
-    /// because a step must advance a whole block).
+    /// because a step must advance a whole block). The step budget
+    /// defaults to `2 × block - 1` ([`max_num_batched_tokens`](Self::max_num_batched_tokens)).
     pub fn new(geometry: &Geometry, chunk_tokens: u64) -> Result<Self, Error> {
         if chunk_tokens == 0 {
             return Err(Error::InvalidFormat("kvtrace: chunk_tokens is 0".into()));
@@ -348,7 +408,11 @@ impl ObjectMapper {
             None => (chunk_tokens, 0),
         };
         let has_state = layout.is_some();
-        let budget = geometry.max_num_batched_tokens;
+        // block_tokens >= 1 because chunk_tokens is.
+        let budget = match geometry.max_num_batched_tokens {
+            Some(b) => b,
+            None => block_tokens.checked_mul(2).ok_or_else(overflow)? - 1,
+        };
         if has_state && geometry.state_mode == StateMode::Steps && budget < block_tokens {
             return Err(Error::InvalidFormat(format!(
                 "kvtrace: max_num_batched_tokens {budget} is below the {block_tokens}-token \
@@ -365,6 +429,7 @@ impl ObjectMapper {
             has_state,
             chunk_tokens,
             block_tokens,
+            budget,
             step_tokens: budget / block_tokens * block_tokens,
             kv_size,
             state_size,
@@ -384,6 +449,14 @@ impl ObjectMapper {
     /// vLLM's block size for a hybrid model, `None` without recurrent state.
     pub fn block_tokens(&self) -> Option<u64> {
         self.has_state.then_some(self.block_tokens)
+    }
+
+    /// The step budget [`StateMode::Steps`] places snapshots with, for a
+    /// model with recurrent state in that mode: [`Geometry::max_num_batched_tokens`],
+    /// or LMCache's recipe `2 × block - 1` when it is `None`. `None`
+    /// without recurrent state or in another mode.
+    pub fn max_num_batched_tokens(&self) -> Option<u64> {
+        (self.has_state && self.state_mode == StateMode::Steps).then_some(self.budget)
     }
 
     /// Bytes of recurrent pages one rank stores per chunk (in the chunk's
@@ -436,15 +509,22 @@ impl ObjectMapper {
     /// The objects a request whose full chunks are `chunks` writes, in prefix
     /// order, for a prompt of exactly those chunks computed from the first:
     /// [`objects_with`](Self::objects_with) with a default [`Prefill`].
+    ///
+    /// For a hybrid model with [`StateMode::Steps`] use `objects_with`
+    /// instead when the prompt is longer than the chunks (a tail after the
+    /// last full chunk that holds a whole block, or a version 2 suffix whose
+    /// prompt starts earlier) or the request has a hit: this method places
+    /// snapshots as if neither were so.
     pub fn objects<'a>(&'a self, chunks: &'a [u64]) -> Result<Objects<'a>, Error> {
         self.objects_with(chunks, Prefill::default())
     }
 
-    /// The objects a request whose full chunks are `chunks` writes, in prefix
+    /// The objects of a request whose full chunks are `chunks`, in prefix
     /// order. `prefill` places the chunks in the prompt; only
-    /// [`StateMode::Steps`] reads it. Errors if a chunk id does not fit 48
-    /// bits or there are more than `u32::MAX` chunks (a chunk index is a
-    /// `u32`).
+    /// [`StateMode::Steps`] reads it. Chunks inside [`Prefill::hit_chunks`]
+    /// are listed too, without snapshots; a replayer that found the hit
+    /// skips their objects. Errors if a chunk id does not fit 48 bits or
+    /// there are more than `u32::MAX` chunks (a chunk index is a `u32`).
     ///
     /// # Snapshots with [`StateMode::Steps`]
     ///
@@ -472,9 +552,14 @@ impl ObjectMapper {
     /// other requests in the batch, a step gets what is left of
     /// `max_num_batched_tokens` after them (`scheduler.py:680-683`), so its
     /// steps are shorter and fall elsewhere, which a request alone does not
-    /// determine. The stops for fine-grained prefix hits and shared-prefix
-    /// junctions (`scheduler.py:483-523`) are off by default and not
-    /// modelled.
+    /// determine. The stop for fine-grained prefix hits is off by default.
+    /// The shared-prefix junction stop is on, rounded down to a block
+    /// (`scheduler.py:496-507`), and depends on vLLM's local cache, so it is
+    /// not modelled.
+    ///
+    /// With the default budget, `2 × b - 1`, each step advances one block,
+    /// so every chunk from the start of the prefill to the last block
+    /// boundary carries a snapshot.
     pub fn objects_with<'a>(
         &'a self,
         chunks: &'a [u64],
@@ -614,6 +699,16 @@ mod tests {
     use super::*;
     use crate::geometry::ModelSizes;
 
+    /// Explicit hybrid sizes (a chunk is one block) with the combined
+    /// layout and an 8,192-token step budget, so that a prompt of a few
+    /// 256-token chunks is one step. Tests of the defaults build their own.
+    fn explicit_hybrid() -> Geometry {
+        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        g.state_layout = StateLayout::Combined;
+        g.max_num_batched_tokens = Some(8192);
+        g
+    }
+
     fn id(chunk: u64, kind: ObjectKind, rank: u64) -> u64 {
         obj_id(chunk, kind, rank).unwrap()
     }
@@ -664,7 +759,7 @@ mod tests {
     #[test]
     fn resumable_chunks_follow_the_state_mode() {
         let resumable = |mode, layout| -> Vec<u32> {
-            let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+            let mut g = explicit_hybrid();
             g.state_mode = mode;
             g.state_layout = layout;
             let m = ObjectMapper::new(&g, 256).unwrap();
@@ -724,7 +819,7 @@ mod tests {
 
     #[test]
     fn hybrid_state_modes_and_layouts() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        let mut g = explicit_hybrid();
         g.tp = 2;
         let rows = |g: &Geometry| -> Vec<(u64, ObjectKind, u64, u64, u32)> {
             let m = ObjectMapper::new(g, 256).unwrap();
@@ -834,7 +929,7 @@ mod tests {
 
     #[test]
     fn max_object_size() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        let mut g = explicit_hybrid();
         assert_eq!(ObjectMapper::new(&g, 256).unwrap().max_object_size(), 3560);
         // Separate: KV and state are never in one object.
         g.state_layout = StateLayout::Separate;
@@ -846,7 +941,7 @@ mod tests {
 
     #[test]
     fn lookup_ids_follow_the_layout() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        let mut g = explicit_hybrid();
         g.tp = 2;
         let m = ObjectMapper::new(&g, 256).unwrap();
         assert_eq!(
@@ -923,7 +1018,7 @@ mod tests {
     fn extending_request_reuses_the_prefix() {
         for mode in [StateMode::Steps, StateMode::PerRequest, StateMode::PerChunk] {
             for layout in [StateLayout::Combined, StateLayout::Separate] {
-                let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+                let mut g = explicit_hybrid();
                 g.tp = 2;
                 g.state_mode = mode;
                 g.state_layout = layout;
@@ -996,7 +1091,7 @@ mod tests {
     }
 
     fn hybrid(layout: StateLayout) -> ObjectMapper {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
+        let mut g = explicit_hybrid();
         g.tp = 2;
         g.state_layout = layout;
         ObjectMapper::new(&g, 256).unwrap()
@@ -1081,7 +1176,7 @@ mod tests {
     /// holds the state bytes with the combined layout.
     #[test]
     fn combined_layout_writes_each_id_at_one_size() {
-        let g = Geometry::new(ModelSizes::explicit(10, 1000));
+        let g = explicit_hybrid();
         let m = ObjectMapper::new(&g, 256).unwrap();
         let a: Vec<KvObject> = m.objects(&[1, 2, 3]).unwrap().collect();
         let b: Vec<KvObject> = m.objects(&[1, 2, 3, 4]).unwrap().collect();
@@ -1110,8 +1205,8 @@ mod tests {
     /// and one at the last block boundary of the prompt.
     #[test]
     fn steps_place_snapshots_at_step_ends() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
-        g.max_num_batched_tokens = 512;
+        let mut g = explicit_hybrid();
+        g.max_num_batched_tokens = Some(512);
         let m = ObjectMapper::new(&g, 256).unwrap();
         let six = [1, 2, 3, 4, 5, 6];
         let p = |first_chunk, hit_chunks, prompt_tokens| Prefill {
@@ -1134,7 +1229,7 @@ mod tests {
         assert_eq!(snapshots(&m, &six[..5], p(0, 0, 1536)), [1, 3]);
         // A 1000-token budget rounds down to 3 blocks (768): steps end at
         // 768 and 1536.
-        g.max_num_batched_tokens = 1000;
+        g.max_num_batched_tokens = Some(1000);
         let m = ObjectMapper::new(&g, 256).unwrap();
         assert_eq!(snapshots(&m, &six, p(0, 0, 0)), [2, 5]);
         // The budget does not matter to the other modes.
@@ -1146,24 +1241,24 @@ mod tests {
     /// LMCache refuses a step budget below one block.
     #[test]
     fn step_budget_below_a_block_is_an_error() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
-        g.max_num_batched_tokens = 255;
+        let mut g = explicit_hybrid();
+        g.max_num_batched_tokens = Some(255);
         let err = ObjectMapper::new(&g, 256).unwrap_err().to_string();
         assert!(err.contains("max_num_batched_tokens 255"), "{err}");
         // Not checked for the other modes, nor without state.
         g.state_mode = StateMode::PerChunk;
         assert!(ObjectMapper::new(&g, 256).is_ok());
         let mut g = Geometry::new(ModelSizes::explicit(10, 0));
-        g.max_num_batched_tokens = 1;
+        g.max_num_batched_tokens = Some(1);
         assert!(ObjectMapper::new(&g, 256).is_ok());
     }
 
-    /// With the separate layout a state object is written only at a chunk
-    /// with a snapshot, at the recurrent pages' size.
+    /// With the separate layout a state object is written at each chunk
+    /// with a snapshot, at the recurrent pages' size, and nowhere else.
     #[test]
-    fn separate_state_objects_only_at_snapshots() {
-        let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
-        g.max_num_batched_tokens = 512;
+    fn separate_state_objects_at_snapshots() {
+        let mut g = explicit_hybrid();
+        g.max_num_batched_tokens = Some(512);
         g.state_layout = StateLayout::Separate;
         let m = ObjectMapper::new(&g, 256).unwrap();
         let state: Vec<(u32, u64)> = m
@@ -1173,5 +1268,139 @@ mod tests {
             .map(|o| (o.chunk_index, o.size))
             .collect();
         assert_eq!(state, [(1, 1000), (3, 1000), (4, 1000)]);
+    }
+
+    fn qwen3_next(tp: u64) -> Geometry {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/models/qwen3-next-80b-a3b.json");
+        let mut g = Geometry::new(ModelSizes::from_config_file(path, None).unwrap());
+        g.tp = tp;
+        g
+    }
+
+    fn p(first_chunk: u64, hit_chunks: u64, prompt_tokens: u64) -> Prefill {
+        Prefill {
+            first_chunk,
+            hit_chunks,
+            prompt_tokens,
+        }
+    }
+
+    /// Qwen3-Next-80B at tp 1: block 544, 1,088-token chunks (two blocks).
+    /// A snapshot needs a step to end at a chunk's end, and the steps and
+    /// the last boundary are counted in blocks, not chunks.
+    #[test]
+    fn steps_with_two_blocks_per_chunk() {
+        let mut g = qwen3_next(1);
+        g.max_num_batched_tokens = Some(8192);
+        let m = ObjectMapper::new(&g, 1088).unwrap();
+        assert_eq!(m.block_tokens(), Some(544));
+        // 2,776 tokens: the 600-token tail holds a block, so the last
+        // boundary is 2,720, inside the partial chunk; the one step of 15
+        // blocks (8,160) does not end at 1,088 or 2,176. No snapshot.
+        assert_eq!(snapshots(&m, &[1, 2], p(0, 0, 2 * 1088 + 600)), [0u32; 0]);
+        // 2,276 tokens: the last boundary is 2,176, the end of chunk 1.
+        assert_eq!(snapshots(&m, &[1, 2], p(0, 0, 2 * 1088 + 100)), [1]);
+        // A 1,632-token budget is 3 blocks: steps end at 1,632, 3,264 and
+        // the last boundary 4,352. Chunk ends are 1,088, 2,176, 3,264 and
+        // 4,352, so chunks 2 and 3 carry snapshots.
+        g.max_num_batched_tokens = Some(1632);
+        let m = ObjectMapper::new(&g, 1088).unwrap();
+        assert_eq!(snapshots(&m, &[1, 2, 3, 4], p(0, 0, 4 * 1088)), [2, 3]);
+    }
+
+    /// With no budget given, the budget is 2 x block - 1, every step is one
+    /// block, and every chunk from the prefill's start to the prompt's last
+    /// block boundary carries a snapshot: with one block per chunk (544)
+    /// and with two (1,088), at tp 1 and at tp 4 (block 272).
+    #[test]
+    fn default_budget_snapshots_every_chunk() {
+        let g = qwen3_next(1);
+        assert_eq!(g.max_num_batched_tokens, None);
+        let m = ObjectMapper::new(&g, 544).unwrap();
+        assert_eq!(m.max_num_batched_tokens(), Some(1087));
+        // Five chunks and a 300-token tail (no whole block).
+        let five = [1, 2, 3, 4, 5];
+        assert_eq!(
+            snapshots(&m, &five, p(0, 0, 5 * 544 + 300)),
+            [0, 1, 2, 3, 4]
+        );
+        // After a two-chunk hit, the rest.
+        assert_eq!(snapshots(&m, &five, p(0, 2, 0)), [2, 3, 4]);
+
+        let m = ObjectMapper::new(&g, 1088).unwrap();
+        assert_eq!(m.max_num_batched_tokens(), Some(1087));
+        // Three chunks and a 600-token tail: the last boundary (3,808) is in
+        // the partial chunk, and every full chunk's end is a step end.
+        assert_eq!(
+            snapshots(&m, &[1, 2, 3], p(0, 0, 3 * 1088 + 600)),
+            [0, 1, 2]
+        );
+        // A version 2 suffix after one local chunk.
+        assert_eq!(snapshots(&m, &[2, 3], p(1, 0, 3 * 1088)), [0, 1]);
+
+        let m = ObjectMapper::new(&qwen3_next(4), 544).unwrap();
+        assert_eq!(m.block_tokens(), Some(272));
+        assert_eq!(m.max_num_batched_tokens(), Some(543));
+        assert_eq!(snapshots(&m, &[1, 2, 3], p(0, 0, 0)), [0, 1, 2]);
+
+        // A budget given is used, and no budget is reported outside steps or
+        // without recurrent state.
+        let mut g = qwen3_next(1);
+        g.max_num_batched_tokens = Some(8192);
+        assert_eq!(
+            ObjectMapper::new(&g, 544).unwrap().max_num_batched_tokens(),
+            Some(8192)
+        );
+        g.state_mode = StateMode::PerChunk;
+        assert_eq!(
+            ObjectMapper::new(&g, 544).unwrap().max_num_batched_tokens(),
+            None
+        );
+        let dense = Geometry::new(ModelSizes::explicit(10, 0));
+        assert_eq!(
+            ObjectMapper::new(&dense, 256)
+                .unwrap()
+                .max_num_batched_tokens(),
+            None
+        );
+    }
+
+    /// `Prefill::of` places a version 2 request's chunks after its local
+    /// chunks, and the snapshots follow.
+    #[test]
+    fn prefill_of_a_filtered_request() {
+        let mut r = crate::Request::new(0, 0, 4 * 544 + 100, 0, vec![3, 4]);
+        r.local_chunks = 2;
+        assert_eq!(Prefill::of(&r), p(2, 0, 4 * 544 + 100));
+        // 3-block steps from prompt position 1,088 end at 2,720, past the
+        // last boundary 2,176, which is the end of chunk index 1. Taken as
+        // prompt chunks 0 and 1 instead, the chunks end at 544 and 1,088,
+        // and neither is a step end (1,632) or the last boundary.
+        let mut g = qwen3_next(1);
+        g.max_num_batched_tokens = Some(1632);
+        let m = ObjectMapper::new(&g, 544).unwrap();
+        assert_eq!(snapshots(&m, &r.chunks, Prefill::of(&r)), [1]);
+        assert_eq!(snapshots(&m, &r.chunks, p(0, 0, 4 * 544 + 100)), [0u32; 0]);
+    }
+
+    /// The default layout's sizes for Qwen3-Next-80B (worked in
+    /// geometry's `lmcache_layout_by_hand`): a KV object per chunk and rank,
+    /// and a state object of the recurrent pages.
+    #[test]
+    fn separate_layout_sizes_by_hand() {
+        let sizes = |tp, chunk| -> Vec<(ObjectKind, u64)> {
+            let g = qwen3_next(tp);
+            assert_eq!(g.state_layout, StateLayout::Separate);
+            let m = ObjectMapper::new(&g, chunk).unwrap();
+            m.objects(&[1]).unwrap().map(|o| (o.kind, o.size)).collect()
+        };
+        use ObjectKind::{Kv, State};
+        assert_eq!(sizes(1, 544), [(Kv, 13_369_344), (State, 39_794_688)]);
+        assert_eq!(sizes(1, 1088), [(Kv, 26_738_688), (State, 39_794_688)]);
+        let tp4 = sizes(4, 272);
+        assert_eq!(tp4.len(), 8);
+        assert!(tp4[..4].iter().all(|&o| o == (Kv, 3_342_336)));
+        assert!(tp4[4..].iter().all(|&o| o == (State, 10_027_008)));
     }
 }

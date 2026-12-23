@@ -46,8 +46,8 @@ pub mod tiers;
 pub use filter::{filter_to_parquet, FilterOptions, FilterSummary};
 pub use format::{Request, RequestReader, RequestWriter, TiersGeometry, TiersMetadata};
 pub use geometry::{
-    dtype_bytes, Geometry, HybridLayout, ModelSizes, Sharding, StateLayout, StateMode,
-    DEFAULT_MAX_NUM_BATCHED_TOKENS, DTYPE_NAMES, MAX_TP, VLLM_KERNEL_ALIGNMENT,
+    dtype_bytes, Geometry, HybridLayout, ModelSizes, Sharding, StateLayout, StateMode, DTYPE_NAMES,
+    MAX_TP, VLLM_KERNEL_ALIGNMENT,
 };
 pub use objects::{
     obj_id, obj_id_fields, KvObject, LookupIds, ObjectKind, ObjectMapper, Objects, Prefill,

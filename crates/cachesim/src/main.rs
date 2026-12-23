@@ -394,7 +394,11 @@ struct GeometryArgs {
     #[arg(long, value_name = "BYTES")]
     kv_bytes_per_token: Option<u64>,
 
-    /// Recurrent-state bytes per sequence, with --kv-bytes-per-token.
+    /// Recurrent-state bytes per sequence, with --kv-bytes-per-token. Each
+    /// rank stores BYTES / tp per chunk, in every chunk object with
+    /// --state-layout combined and in the state objects with separate. There
+    /// is no block size: any chunk length is accepted and counts as one
+    /// block.
     #[arg(long, value_name = "BYTES", requires = "kv_bytes_per_token")]
     state_bytes: Option<u64>,
 
@@ -418,12 +422,18 @@ struct GeometryArgs {
     state_mode: Option<StateModeArg>,
 
     /// Hybrid models: LMCache's object layout, chosen by its
-    /// --separate-object-groups flag [default: combined].
+    /// --separate-object-groups flag, which LMCache's documentation requires
+    /// for hybrid models [default: separate]. With combined, LMCache's lookup
+    /// does not check for a snapshot.
     #[arg(long)]
     state_layout: Option<StateLayoutArg>,
 
     /// Hybrid models with --state-mode steps: vLLM's max_num_batched_tokens,
-    /// the most tokens one scheduler step computes [default: 8192].
+    /// the most tokens one scheduler step computes. The default is LMCache's
+    /// recipe, 2 x block - 1 with block vLLM's block size (1087 for
+    /// Qwen3-Next-80B at tp 1), which snapshots every block. For a deployment
+    /// on vLLM's server default pass 8192 (GPUs of 70 GiB or more, not
+    /// A100), 16384 (160 GiB or more) or 2048 (others).
     #[arg(long, value_name = "TOKENS")]
     max_num_batched_tokens: Option<u64>,
 }
@@ -477,7 +487,7 @@ impl GeometryArgs {
             g.state_layout = l.into();
         }
         if let Some(b) = self.max_num_batched_tokens {
-            g.max_num_batched_tokens = b;
+            g.max_num_batched_tokens = Some(b);
         }
         Ok(g)
     }
@@ -1622,7 +1632,7 @@ mod tests {
             "--state-mode",
             "per-chunk",
             "--state-layout",
-            "separate",
+            "combined",
             "--model-name",
             "m",
         ])
@@ -1631,14 +1641,16 @@ mod tests {
         assert_eq!(g.sizes, ModelSizes::explicit(10, 1000));
         assert_eq!(g.tp, 2);
         assert_eq!(g.state_mode, StateMode::PerChunk);
-        assert_eq!(g.state_layout, StateLayout::Separate);
+        assert_eq!(g.state_layout, StateLayout::Combined);
         assert_eq!(g.model_name.as_deref(), Some("m"));
-        // A hybrid model defaults to scheduler steps of 8192 tokens.
+        // A hybrid model defaults to scheduler steps, the separate layout and
+        // LMCache's recipe budget (resolved by ObjectMapper).
         let g = expand_args(&["--kv-bytes-per-token", "10", "--state-bytes", "1000"])
             .geometry()
             .unwrap();
         assert_eq!(g.state_mode, StateMode::Steps);
-        assert_eq!(g.max_num_batched_tokens, 8192);
+        assert_eq!(g.state_layout, StateLayout::Separate);
+        assert_eq!(g.max_num_batched_tokens, None);
         let g = expand_args(&[
             "--kv-bytes-per-token",
             "10",
@@ -1649,7 +1661,7 @@ mod tests {
         ])
         .geometry()
         .unwrap();
-        assert_eq!(g.max_num_batched_tokens, 2048);
+        assert_eq!(g.max_num_batched_tokens, Some(2048));
         let err = expand_args(&[]).geometry().unwrap_err().to_string();
         assert!(err.contains("needs one of"), "{err}");
     }
