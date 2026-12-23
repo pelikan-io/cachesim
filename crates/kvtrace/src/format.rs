@@ -172,7 +172,7 @@ impl Request {
     }
 
     /// Whether any version 2 field is nonzero.
-    fn has_tier_fields(&self) -> bool {
+    pub(crate) fn has_tier_fields(&self) -> bool {
         self.local_chunks != 0 || self.gpu_skip_chunks != 0 || self.instance != 0
     }
 }

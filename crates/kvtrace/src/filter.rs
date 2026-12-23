@@ -3,8 +3,8 @@
 //! version 2 trace of what reaches the remote store
 //! (`docs/design/local-tiers.md`, "Output format").
 //!
-//! Requests are streamed: the driver holds the tier, router and remote state
-//! and one batch of rows, not the trace.
+//! Requests are streamed: the driver holds the tier, router and remote
+//! state, one batch of rows and the Parquet writer's current row group.
 
 use std::path::Path;
 
@@ -23,6 +23,7 @@ pub const KEY_FILTER_PREFIX: &str = "kvtrace.filter.";
 /// Configuration of [`filter_to_parquet`] ("Configuration" in the design
 /// document) other than the geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilterOptions {
     /// Engine instances, at least 1.
     pub instances: u32,
@@ -80,8 +81,9 @@ pub struct FilterSummary {
 /// other fields. Requests stay in input order.
 ///
 /// Refused before the output is touched: an input that is already version
-/// 2, 0 instances, hybrid geometry, and a GPU tier that is on and holds
-/// fewer chunks than the input's `max_chunks`. Refused while reading: a
+/// 2, 0 instances, hybrid geometry, a capacity that is not 0 but holds less
+/// than one chunk, and a GPU tier that is on and holds fewer chunks than the
+/// input's `max_chunks`. Refused while reading: a
 /// request whose `chunks` holds an id twice (the error names the request),
 /// and an input that changed while it was read (its SHA-256 differs before
 /// and after). The output is written as described on [`plan_output`], so a
@@ -92,7 +94,8 @@ pub struct FilterSummary {
 /// `kvtrace.created`; `kvtrace.requests` and `kvtrace.chunks` (chunks in the
 /// output); and under [`KEY_FILTER_PREFIX`]: `input.file` and
 /// `input.sha256` (the input's file name and SHA-256), `chunks_in`,
-/// `local_chunks`, `gpu_skip_chunks` and `cpu_overflow_requests`
+/// `local_chunks`, `gpu_skip_chunks`, `cpu_overflow_requests` and
+/// `instance_requests`, comma-separated in instance order
 /// ([`FilterSummary`]).
 pub fn filter_to_parquet(
     input: impl AsRef<Path>,
@@ -101,8 +104,31 @@ pub fn filter_to_parquet(
     geometry: &Geometry,
     batch_size: usize,
 ) -> Result<FilterSummary, Error> {
-    let input = input.as_ref();
-    let output = output.as_ref();
+    filter(
+        input.as_ref(),
+        output.as_ref(),
+        opts,
+        geometry,
+        batch_size,
+        || {},
+    )
+}
+
+/// [`filter_to_parquet`], calling `after_request` after each request, which
+/// lets a test change the input while it is read.
+fn filter(
+    input: &Path,
+    output: &Path,
+    opts: &FilterOptions,
+    geometry: &Geometry,
+    batch_size: usize,
+    mut after_request: impl FnMut(),
+) -> Result<FilterSummary, Error> {
+    // Opened once to report an input that is not a request trace, then
+    // hashed, then opened again, so that the file read is the one hashed or
+    // the hash taken at the end differs.
+    drop(RequestReader::open(input)?);
+    let input_sha256 = sha256_file(input)?;
     let reader = RequestReader::open(input)?;
     if reader.version() != 1 {
         return Err(Error::Tiers(format!(
@@ -126,7 +152,6 @@ pub fn filter_to_parquet(
         TiersGeometry::from_geometry(geometry)?,
     );
     let out = plan_output(input, &std::fs::metadata(input)?, output)?;
-    let input_sha256 = sha256_file(input)?;
     let provenance: Vec<(String, String)> = reader
         .metadata()
         .iter()
@@ -176,6 +201,7 @@ pub fn filter_to_parquet(
                 u32::try_from(served.gpu_skip_chunks).expect("chunk count fits u32");
             o.instance = k;
             writer.write(&o)?;
+            after_request();
         }
         if sha256_file(input)? != input_sha256 {
             return Err(Error::InvalidFormat(format!(
@@ -194,6 +220,14 @@ pub fn filter_to_parquet(
             ("local_chunks", s.local_chunks.to_string()),
             ("gpu_skip_chunks", s.gpu_skip_chunks.to_string()),
             ("cpu_overflow_requests", s.cpu_overflow_requests.to_string()),
+            (
+                "instance_requests",
+                s.instance_requests
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
         ] {
             meta.push((format!("{KEY_FILTER_PREFIX}{k}"), v));
         }
@@ -384,7 +418,7 @@ mod tests {
         let rows = control_rows();
         let d = dir(&rows);
         let input = read(&d.input);
-        for kind in RouterKind::ALL {
+        for &kind in RouterKind::ALL {
             for n in [1, 4] {
                 let mut o = opts(0, 0, 0);
                 o.router = kind;
@@ -464,7 +498,7 @@ mod tests {
         let mut o = opts(4, 4, 0);
         o.instances = 2;
         o.router = RouterKind::Prefix;
-        o.router_seed = 9;
+        o.router_seed = 6;
         let s = filter_to_parquet(&d.input, &d.output, &o, &geometry(), 4).unwrap();
         let r = RequestReader::open(&d.output).unwrap();
         assert_eq!(r.version(), 2);
@@ -486,7 +520,7 @@ mod tests {
         let t = r.tiers().unwrap();
         assert_eq!(
             (t.instances, t.router.as_str(), t.router_seed),
-            (2, "prefix", 9)
+            (2, "prefix", 6)
         );
         assert_eq!(t.config, o.tiers);
         assert_eq!(
@@ -498,7 +532,10 @@ mod tests {
             }
         );
         assert!(t.geometry.sizes_match(&geometry()).unwrap());
-        assert_eq!(s.instance_requests.iter().sum::<u64>(), 5);
+        // Seed 6 sends first chunk 1 (2 requests) to instance 1 and first
+        // chunk 4 (3 requests) to instance 0.
+        assert_eq!(s.instance_requests, [3, 2]);
+        assert_eq!(m["kvtrace.filter.instance_requests"], "3,2");
     }
 
     /// Run `f` twice: once with no output file, once with an existing one.
@@ -558,6 +595,42 @@ mod tests {
             "fewer than the trace's max_chunks (4)",
             |i, o| filter_to_parquet(i, o, &opts(3, 4, 0), &geometry(), 4),
         );
+    }
+
+    #[test]
+    fn refuses_a_capacity_below_one_chunk() {
+        assert_refused(
+            &EXAMPLE_1,
+            "cpu_bytes 255 is less than one chunk",
+            |i, o| {
+                let mut x = opts(4, 0, 0);
+                x.tiers.cpu_bytes = 255;
+                filter_to_parquet(i, o, &x, &geometry(), 4)
+            },
+        );
+    }
+
+    /// A byte appended after the first request: the reader still reads the
+    /// rows, and the hash at the end differs.
+    #[test]
+    fn refuses_an_input_that_changes_while_read() {
+        use std::io::Write;
+        let original = std::cell::RefCell::new(None);
+        assert_refused(&EXAMPLE_1, "changed while it was read", |i, o| {
+            let bytes = original
+                .borrow_mut()
+                .get_or_insert_with(|| std::fs::read(i).unwrap())
+                .clone();
+            std::fs::write(i, bytes).unwrap();
+            let mut calls = 0;
+            filter(i, o, &opts(4, 4, 0), &geometry(), 4, || {
+                calls += 1;
+                if calls == 1 {
+                    let mut f = std::fs::OpenOptions::new().append(true).open(i).unwrap();
+                    f.write_all(b"x").unwrap();
+                }
+            })
+        });
     }
 
     #[test]

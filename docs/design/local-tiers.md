@@ -622,6 +622,8 @@ The filter refuses:
 - `gpu_chunks` below the trace's `max_chunks` when the GPU tier is on (vLLM
   cannot run a request whose prompt does not fit its KV cache);
 - hybrid geometry (Scope);
+- a capacity that is not 0 but holds less than one chunk, because rounding it
+  down would turn the tier off;
 - an input file with `kvtrace.version = "2"` (its `chunks` are already a
   suffix; see "Output format");
 - a request whose `chunks` holds the same id twice. The fixture
@@ -771,12 +773,14 @@ breaking the rule that kvtrace must not depend on cachetrace. It needs only
 cachecannon run the filter in-process on a request stream without writing a
 file.
 
-- `crates/kvtrace/src/tiers.rs`: tier and router state, the per-request step
-  (`LocalTiers::serve(&Request) -> Served`), no I/O.
+- `crates/kvtrace/src/tiers.rs`: tier state, the shared `Remote`, the
+  per-request step (`LocalTiers::serve(&Request, &mut Remote) -> Served`) and
+  `Cluster` (router, instances and remote), no I/O.
+- `crates/kvtrace/src/router.rs`: the routers and their state.
 - `crates/kvtrace/src/format.rs`: version 2, the new columns and fields, and
   the `kvtrace.tiers.*` metadata keys.
-- `crates/kvtrace/src/tiers.rs` or a small `filter.rs`: reader-to-writer
-  driver using `output::plan_output`.
+- `crates/kvtrace/src/filter.rs`: reader-to-writer driver using
+  `output::plan_output`.
 - `crates/cachesim/src/main.rs`: `cachesim kv tiers` subcommand.
 - `crates/cachesim/src/kv.rs`: the geometry check for version 2 files, and a
   test that a version 2 file expands to rows for the suffix.
@@ -842,7 +846,8 @@ the affected request and the requests after it:
   understates them for the tail LMCache never stored.
 
 T5's summary reports the number of requests whose step-6 store or step-5
-load exceeded `cpu_chunks` chunks. A request counts once. The count leaves
+load exceeded `cpu_chunks` chunks. A request counts once. The count is 0 when
+the CPU tier is off. The count leaves
 out truncation caused by writes in flight and by other requests' pins, and
 includes stores that LMCache completes in several steps without truncation.
 

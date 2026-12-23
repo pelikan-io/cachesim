@@ -48,7 +48,7 @@ crates/kvtrace/src/source.rs     Converter input checks (regular, uncompressed) 
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename
 crates/kvtrace/src/tiers.rs      Local tiers (docs/design/local-tiers.md): LruTier (insert-if-absent, pin set), GpuTier, TierCapacities (bytes → chunks, hybrid refused), Remote (chunk ids ever stored, shared by all instances), LocalTiers::serve(req, &mut Remote) (steps 2-8) → Served, Cluster (instances + one Remote + Router: steps 1-8); std only, no I/O
 crates/kvtrace/src/router.rs     Router: round-robin, session (null → round-robin counter of its own), prefix (trie on chunk ids, never evicted); SplitMix64 and session_instance defined here so routing does not depend on platform or Rust version
-crates/kvtrace/src/filter.rs     filter_to_parquet: version 1 request trace → Cluster → version 2 trace, streamed, plan_output; refuses version 2 input, hybrid, GPU < max_chunks, repeated chunk id; copies kvtrace.source.*/converter.*, writes kvtrace.filter.*; `cachesim kv tiers`
+crates/kvtrace/src/filter.rs     filter_to_parquet: version 1 request trace → Cluster → version 2 trace, streamed, plan_output; refuses version 2 input, hybrid, GPU < max_chunks, a nonzero capacity below one chunk, repeated chunk id; copies kvtrace.source.*/converter.*, writes kvtrace.filter.*; `cachesim kv tiers`
 crates/kvtrace/src/hf.rs         Hugging Face config.json fetch + cache (feature `hf-fetch`, default on)
 crates/kvtrace/tests/fixtures/   Mooncake and Qwen-Bailian traces, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
 crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Error, `pub use cachetrace as trace`, `pub use kvtrace`

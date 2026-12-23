@@ -21,6 +21,11 @@
 //! gives the same routing on every platform and Rust version. The prefix
 //! router draws from the generator only when there are two or more
 //! candidates.
+//!
+//! Requests arrive one at a time, so every trie node below the root has
+//! exactly one instance: all requests with the same first chunk go to the
+//! instance the first of them went to. A trace whose requests all start with
+//! the same chunk uses one instance.
 
 use std::collections::HashMap;
 
@@ -74,6 +79,7 @@ pub fn session_instance(session_id: u64, instances: u32) -> u32 {
 
 /// The routers the filter implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RouterKind {
     RoundRobin,
     Session,
@@ -81,11 +87,10 @@ pub enum RouterKind {
 }
 
 impl RouterKind {
-    /// Every router, in the order of [`NAMES`](Self::NAMES).
-    pub const ALL: [Self; 3] = [Self::RoundRobin, Self::Session, Self::Prefix];
-    /// The router names, as recorded in `kvtrace.tiers.router`.
-    pub const NAMES: [&'static str; 3] = ["round-robin", "session", "prefix"];
+    /// Every router.
+    pub const ALL: &'static [Self] = &[Self::RoundRobin, Self::Session, Self::Prefix];
 
+    /// The router's name, as recorded in `kvtrace.tiers.router`.
     pub fn name(self) -> &'static str {
         match self {
             Self::RoundRobin => "round-robin",
@@ -94,9 +99,9 @@ impl RouterKind {
         }
     }
 
-    /// The router named `name`, one of [`NAMES`](Self::NAMES).
+    /// The router whose [`name`](Self::name) is `name`.
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.name() == name)
+        Self::ALL.iter().copied().find(|k| k.name() == name)
     }
 }
 

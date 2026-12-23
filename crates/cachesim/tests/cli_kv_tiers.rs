@@ -108,7 +108,8 @@ fn zero_capacity_control_expands_to_the_same_rows() {
                 tiers.extend(GEOMETRY);
                 let stderr = ok(d, &tiers);
                 assert!(
-                    stderr.contains("local chunks: 0, GPU-skip chunks: 0"),
+                    stderr.contains("CPU and disk tiers: 0\n")
+                        && stderr.contains("does not load: 0\n"),
                     "{at}: {stderr}"
                 );
                 let filtered: Vec<Request> = RequestReader::open(d.join("filtered.parquet"))
@@ -136,36 +137,92 @@ fn zero_capacity_control_expands_to_the_same_rows() {
     }
 }
 
-/// The summary names every count the design asks for.
+/// The summary's counts and the router options in the footer. The expected
+/// numbers come from a separate model of the design document, not from this
+/// implementation; each router and seed gives different ones.
 #[test]
-fn summary_on_stderr() {
+fn summary_and_router_options() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     write_synthetic(&d.join("in.parquet"));
-    let mut args = vec![
-        "kv",
-        "tiers",
-        "-i",
-        "in.parquet",
-        "-o",
-        "out.parquet",
-        "--gpu-capacity-tokens",
-        "1024",
-        "--cpu-bytes",
-        "1M",
-    ];
-    args.extend(GEOMETRY);
-    let stderr = ok(d, &args);
-    // 1 MiB / (1000 B/token x 256 tokens) = 4 chunks.
-    for line in [
-        "capacity per instance: GPU 4 chunks, CPU 4 chunks, disk 0 chunks",
-        "requests: 60, chunks in: 150, chunks out: ",
-        "local chunks: ",
-        "GPU-skip chunks: ",
-        "requests whose load or store exceeded the CPU tier (A6): 0",
-        "Filtered 60 requests → out.parquet",
+    for (router, seed, out, local, gpu_skip, per_instance) in [
+        ("round-robin", "5", 123, 27, 38, "20, 20, 20"),
+        ("session", "5", 140, 10, 38, "14, 27, 19"),
+        ("prefix", "5", 110, 40, 23, "30, 20, 10"),
+        ("prefix", "0", 111, 39, 18, "30, 10, 20"),
     ] {
-        assert!(stderr.contains(line), "{line}: {stderr}");
+        // 1 MiB / (1000 B/token x 256 tokens) = 4 chunks.
+        let mut args = vec![
+            "kv",
+            "tiers",
+            "-i",
+            "in.parquet",
+            "-o",
+            "out.parquet",
+            "--gpu-capacity-tokens",
+            "1024",
+            "--cpu-bytes",
+            "1M",
+            "--instances",
+            "3",
+            "--router",
+            router,
+            "--router-seed",
+            seed,
+        ];
+        args.extend(GEOMETRY);
+        let stderr = ok(d, &args);
+        for line in [
+            "capacity per instance: GPU 4 chunks, CPU 4 chunks, disk 0 chunks".to_string(),
+            format!("requests: 60, chunks in: 150, chunks out: {out}"),
+            format!("chunks served by the CPU and disk tiers: {local}"),
+            format!("chunks out that the GPU holds and the engine does not load: {gpu_skip}"),
+            format!("requests per instance: {per_instance}"),
+            "requests that load or store more chunks than the CPU tier holds: 0".to_string(),
+            "Filtered 60 requests → out.parquet".to_string(),
+        ] {
+            assert!(
+                stderr.lines().any(|l| l.trim() == line),
+                "{router} {seed}: {line}: {stderr}"
+            );
+        }
+        let r = RequestReader::open(d.join("out.parquet")).unwrap();
+        let t = r.tiers().unwrap();
+        assert_eq!(
+            (t.instances, t.router.as_str(), t.router_seed.to_string()),
+            (3, router, seed.to_string())
+        );
+    }
+}
+
+/// More than 16 instances: the summary gives the range and the idle ones.
+#[test]
+fn summary_with_many_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_synthetic(&d.join("in.parquet"));
+    for (n, want) in [
+        (
+            "20",
+            "requests per instance: 3 to 3, 0 of 20 instances with none",
+        ),
+        (
+            "70",
+            "requests per instance: 0 to 1, 10 of 70 instances with none",
+        ),
+    ] {
+        let mut args = vec!["kv", "tiers", "-i", "in.parquet", "-o", "out.parquet"];
+        args.extend([
+            "--gpu-capacity-tokens",
+            "0",
+            "--cpu-bytes",
+            "0",
+            "--instances",
+            n,
+        ]);
+        args.extend(GEOMETRY);
+        let stderr = ok(d, &args);
+        assert!(stderr.contains(want), "{stderr}");
     }
 }
 
@@ -180,6 +237,10 @@ fn refusals_leave_no_output() {
         (
             &["--gpu-capacity-tokens", "0", "--state-bytes", "100"],
             "hybrid geometry",
+        ),
+        (
+            &["--gpu-capacity-tokens", "1024", "--cpu-bytes", "100K"],
+            "cpu_bytes 102400 is less than one chunk (256000 bytes)",
         ),
     ] {
         let mut args = vec!["kv", "tiers", "-i", "in.parquet", "-o", "out.parquet"];

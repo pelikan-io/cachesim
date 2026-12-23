@@ -257,17 +257,19 @@ struct TierArgs {
 
     /// GPU prefix-cache capacity per instance, in tokens: vLLM's
     /// num_gpu_blocks × block_size. 0 turns the GPU tier off; otherwise it
-    /// must hold the trace's longest request.
+    /// must hold the full chunks of the trace's longest request.
     #[arg(long, value_name = "TOKENS")]
     gpu_capacity_tokens: u64,
 
     /// LMCache CPU capacity per worker (max_local_cpu_size). K, M and G
-    /// mean 1024, 1024² and 1024³. 0 turns the CPU tier off.
+    /// mean 1024, 1024² and 1024³. 0 turns the CPU tier off; otherwise it
+    /// must hold at least one chunk.
     #[arg(long, value_name = "BYTES", default_value = "5G", value_parser = parse_bytes)]
     cpu_bytes: u64,
 
     /// LMCache disk capacity per worker (max_local_disk_size), with the same
-    /// suffixes. 0 turns the disk tier off.
+    /// suffixes. 0 turns the disk tier off; otherwise it must hold at least
+    /// one chunk.
     #[arg(long, value_name = "BYTES", default_value = "0", value_parser = parse_bytes)]
     disk_bytes: u64,
 
@@ -283,7 +285,8 @@ enum RouterArg {
     /// By a hash of session_id; requests without one go round-robin
     Session,
     /// production-stack's prefix-aware router on chunk ids: the instance
-    /// that was sent the longest matching prefix, ties broken by the seed
+    /// that was sent the longest matching prefix, ties broken by the seed.
+    /// Requests with the same first chunk all go to one instance
     Prefix,
 }
 
@@ -316,6 +319,22 @@ impl TierArgs {
         o.router_seed = self.router_seed;
         o
     }
+}
+
+/// Request counts per instance for the `kv tiers` summary: every count for up
+/// to 16 instances, otherwise the range.
+fn per_instance(counts: &[u64]) -> String {
+    if counts.len() <= 16 {
+        let counts: Vec<String> = counts.iter().map(u64::to_string).collect();
+        return counts.join(", ");
+    }
+    format!(
+        "{} to {}, {} of {} instances with none",
+        counts.iter().min().unwrap_or(&0),
+        counts.iter().max().unwrap_or(&0),
+        counts.iter().filter(|&&n| n == 0).count(),
+        counts.len()
+    )
 }
 
 fn parse_bytes(s: &str) -> Result<u64, String> {
@@ -1160,11 +1179,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.requests, s.chunks_in, s.chunks_out
             );
             eprintln!(
-                "  local chunks: {}, GPU-skip chunks: {}",
-                s.local_chunks, s.gpu_skip_chunks
+                "  chunks served by the CPU and disk tiers: {}",
+                s.local_chunks
             );
             eprintln!(
-                "  requests whose load or store exceeded the CPU tier (A6): {}",
+                "  chunks out that the GPU holds and the engine does not load: {}",
+                s.gpu_skip_chunks
+            );
+            eprintln!(
+                "  requests per instance: {}",
+                per_instance(&s.instance_requests)
+            );
+            eprintln!(
+                "  requests that load or store more chunks than the CPU tier holds: {}",
                 s.cpu_overflow_requests
             );
             eprintln!(
