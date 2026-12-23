@@ -908,6 +908,9 @@ mod tests {
                 "{nitem} {item_size}"
             );
         }
+        // The largest cache of 64-byte items below the bound. The builder
+        // would try to allocate it, so only the check runs.
+        assert!(check_cuckoo_config(isize::MAX as usize / 64, 64).is_ok());
     }
 
     #[test]

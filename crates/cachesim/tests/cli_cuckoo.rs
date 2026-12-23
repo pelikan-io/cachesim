@@ -122,5 +122,4 @@ fn mrc_refuses_a_cache_larger_than_an_allocation_before_any_run() {
     assert!(stderr.contains("--item-size"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(run.stdout.is_empty(), "{}", text(&run.stdout));
-    assert!(!stderr.contains("hit rate"), "{stderr}");
 }

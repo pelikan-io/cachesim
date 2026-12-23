@@ -1035,10 +1035,9 @@ fn deep_displace_warning(engine: &Engine) -> Option<String> {
         Engine::Cuckoo { max_displace, .. } if *max_displace > CUCKOO_MAX_QUIET_DISPLACE => {
             Some(format!(
                 "warning: --max-displace {max_displace} may not finish. When all of an insert's \
-             slots are occupied it searches up to 3 other slots per level, depth first, so on a \
-             full cache each level above \
-             {CUCKOO_MAX_QUIET_DISPLACE} makes the run about 3 times slower; the default is \
-             {CUCKOO_DEFAULT_MAX_DISPLACE}."
+                 candidate slots are occupied it searches up to 3 other slots per level, depth \
+                 first, so on a full cache each level above {CUCKOO_MAX_QUIET_DISPLACE} makes the \
+                 run about 3 times slower; the default is {CUCKOO_DEFAULT_MAX_DISPLACE}."
             ))
         }
         _ => None,

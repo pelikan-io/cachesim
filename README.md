@@ -1273,9 +1273,9 @@ replaces `--csv` only when every size has finished, so a failed sweep leaves
 an existing file as it was.
 
 Before the first simulation, `mrc` refuses a segcache size that is not a
-nonzero multiple of `--segment-size` or has more than 262,142 segments, and a
-cuckoo size smaller than `--item-size`, larger than `isize::MAX` bytes of
-item slots, or an `--item-size` of 6 or less.
+nonzero multiple of `--segment-size` or has more than 262,142 segments. It
+also refuses a cuckoo size that is smaller than `--item-size` or whose item
+slots total more than `isize::MAX` bytes, and an `--item-size` of 6 or less.
 Other engine errors stop the sweep at the size that causes them. A
 `--max-displace` above 6 prints one warning before the sweep (see
 [`cuckoo` engine](#cuckoo-engine)).
