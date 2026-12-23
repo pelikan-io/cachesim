@@ -1294,9 +1294,10 @@ warning on stderr with the count, its share of all inserts and the cause; the
 warning is not part of the table or the CSV.
 
 Segcache and cuckoo can give different hit counts from run to run on the same
-trace and options once they evict. That can happen in a cache larger than the
-working set: overwritten objects take segcache space until their segment is
-evicted, and cuckoo evicts when it cannot free one of an object's four slots.
+trace and options once they evict or expire objects. Eviction can happen in a
+cache larger than the working set: overwritten objects take segcache space
+until their segment is evicted, and cuckoo evicts when it cannot free one of
+an object's four slots.
 
 - Segcache `fifo` and `cte` rank segments by creation time, read from a clock
   with one-second resolution. Segments created in the same second tie, so the
@@ -1306,7 +1307,7 @@ evicted, and cuckoo evicts when it cannot free one of an object's four slots.
   has several TTLs.
 - Segcache `random` and cuckoo `random` (the cuckoo default) draw from a
   generator seeded from system entropy. So does segcache `random-fifo`, but it
-  draws only the TTL bucket, so it varies only with more than one TTL.
+  draws only the TTL bucket, so the draw matters only with more than one TTL.
 - Segcache `util` ranks segments by live bytes. With more than 8 segments it
   does not rerank on every eviction, and it also reranks when at least two
   seconds have passed on that clock, so its results can vary.
