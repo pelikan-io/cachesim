@@ -19,9 +19,10 @@ Traces are stored on disk as [Parquet](https://parquet.apache.org/) files, and
 cachesim can import libCacheSim's binary trace formats,
 [pelikan-io/cache-trace](https://github.com/pelikan-io/cache-trace) CSV files,
 Meta's key-value cache trace CSV files, and the public
-[Mooncake](https://github.com/kvcache-ai/Mooncake) LLM serving traces (as
-KV-cache request traces, which `cachesim kv expand` turns into object traces
-for a given model).
+[Mooncake](https://github.com/kvcache-ai/Mooncake) and
+[Qwen-Bailian](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon)
+LLM serving traces (as KV-cache request traces, which `cachesim kv expand`
+turns into object traces for a given model).
 
 ## Data Format
 
@@ -244,7 +245,8 @@ citations below. Hybrid (linear-attention) geometry is an approximation
 pending a follow-up; its known differences from vLLM and LMCache are listed
 under "Hybrid models" below.
 
-`cachesim convert -f mooncake` makes the first from a Mooncake trace;
+`cachesim convert -f mooncake` makes the first from a Mooncake trace, and
+`cachesim convert -f bailian` from a Qwen-Bailian trace;
 `cachesim kv expand` makes the second from the first.
 
 CLI change: `convert -f mooncake` used to write the object-level trace
@@ -310,12 +312,49 @@ Smaller chunks give more affected sub-chunks per block.
 The input must be an uncompressed regular file: directories, pipes and
 `.zst`/`.zstd`/`.gz` files (any letter case) are rejected; decompress first.
 
+#### Converting a Qwen-Bailian trace
+
+The Qwen-Bailian usage traces (alibaba-edu/qwen-bailian-usagetraces-anon) are
+JSON lines, one request per line:
+
+```json
+{"chat_id": 7, "parent_chat_id": 2, "timestamp": 61.25, "input_length": 791, "output_length": 532, "type": "text", "turn": 2, "hash_ids": [0, 1, 2]}
+```
+
+`timestamp` is in seconds from the start of the trace, and each `hash_ids`
+entry names one 16-token prompt block. `type` and `turn` are not carried
+into the request trace.
+
+Chunk ids are keyed on the whole prefix. In `qwen_traceA` and `qwen_traceB`
+a hash id names one block's content alone: the same id follows different
+blocks in different requests, so equal ids do not imply an equal prefix. The
+converter gives each distinct pair (id of the previous chunk, the chunk's
+block ids) the next id from 0, in order of first appearance. Two requests
+share a chunk id exactly when their block ids agree from the start of the
+prompt through the end of that chunk. In `qwen_coder` and `qwen_thinking`
+the ids are already prefix-chained, and this rule gives the same sharing as
+keying a chunk on its last block id.
+
+A chunk is `--chunk-tokens / 16` consecutive blocks (default 256 tokens);
+`--chunk-tokens` must be a multiple of 16. Only full chunks are kept, and the
+last block's length is clamped and counted as for Mooncake
+(`input_beyond_blocks`, `input_short_of_blocks`). A full chunk holds only
+full blocks, so the Mooncake case of one prefix with two chunk ids does not
+arise.
+
+`session_id` is the `req_id` of the first request of the request's
+`parent_chat_id` chain, so the turns of one conversation share it. A parent
+that is not an earlier line of the file starts a new session at the request
+that names it (`kvtrace.converter.parent_missing`), and a repeated `chat_id`
+is an error. `qwen_traceB` has no `parent_chat_id` links, so each of its
+requests is its own session.
+
 #### Request trace format
 
 | Column          | Arrow Type             | Nullable | Description                                         |
 |-----------------|------------------------|----------|-----------------------------------------------------|
 | `timestamp`     | `Timestamp(ns, UTC)`   | no       | Request arrival in nanoseconds since Unix epoch     |
-| `req_id`        | `UInt64`               | no       | Request id (Mooncake: index among non-empty lines)  |
+| `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines) |
 | `input_tokens`  | `UInt32`               | no       | Prompt length as the source gives it                |
 | `output_tokens` | `UInt32`               | no       | Generated tokens                                    |
 | `chunks`        | `List<UInt64>`         | no       | Full prefix chunk ids, in prefix order; each < 2^48 |
@@ -337,15 +376,17 @@ rejects such a row with the file, row and `req_id`, so a consumer can replay
 the trace while reading it. Both checks (order, and a row's chunk count
 against `kvtrace.max_chunks`) run as each row is read, so a consumer gets
 the error at the offending row, after the rows before it. `convert -f
-mooncake` fails on a Mooncake file that is out of timestamp order; the
-three traces in kvcache-ai/Mooncake `FAST25-release/traces/` (conversation,
-toolagent, synthetic) are in order.
+mooncake` and `convert -f bailian` fail on an input that is out of timestamp
+order; the three traces in kvcache-ai/Mooncake `FAST25-release/traces/`
+(conversation, toolagent, synthetic) and the four Qwen-Bailian files are in
+order.
 
 Footer key-value metadata: `kvtrace.format` = `requests`, `kvtrace.version` =
 `1`, `kvtrace.chunk_tokens` (every chunk's length), `kvtrace.max_chunks` (the
 most chunks in any request), `kvtrace.created`,
 `kvtrace.source.*` (source format, file name, SHA-256, block length),
-`kvtrace.converter.*` (chunk id rule, the counts above), `kvtrace.requests`
+`kvtrace.converter.*` (chunk id rule, session rule, the counts above),
+`kvtrace.requests`
 and `kvtrace.chunks`.
 
 #### Expanding to KV-cache objects (`cachesim kv expand`)
@@ -561,7 +602,8 @@ second pass regenerates the rows and streams them to the writer. The request
 trace's SHA-256 must match before and after. An object larger than
 `u32::MAX` bytes is an error.
 
-Output handling (both `convert -f mooncake` and `kv expand`), checked before
+Output handling (`convert -f mooncake`, `convert -f bailian` and
+`kv expand`), checked before
 any work is done:
 
 - An output that is the input file (same path, a symlink to it, or a hard
@@ -594,9 +636,12 @@ crates/
 │   │   ├── geometry.rs  # ModelSizes (config.json → sizes), Geometry, Sharding
 │   │   ├── objects.rs   # Request → objects: ObjectMapper, KvObject, obj_id
 │   │   ├── mooncake.rs  # Mooncake trace → request trace
+│   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
+│   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
+│   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of one engine instance
 │   │   └── hf.rs        # Hugging Face config.json fetch and cache (hf-fetch feature)
-│   └── tests/fixtures/  # Mooncake trace and model configs
+│   └── tests/fixtures/  # Mooncake and Qwen-Bailian traces, model configs
 └── cachesim/            # Package `cachesim-rs`: library `cachesim`, binary `cachesim`
     ├── src/
     │   ├── lib.rs       # Policy enums, Error, re-exports of cachetrace and kvtrace
@@ -616,10 +661,10 @@ object-level trace.
 
 Each crate has its own `Error`. A `cachetrace::Error` or `kvtrace::Error`
 converts into the `cachesim::Error` variant of the same name (`Io`,
-`Parquet`, `Arrow`, `InvalidFormat`, and `Fetch` from kvtrace), so `?` works
-across them. Both are `#[non_exhaustive]`; a variant added later converts to
-`cachesim::Error::InvalidFormat` with its message until it gets an arm of its
-own.
+`Parquet`, `Arrow`, `InvalidFormat`, and from kvtrace `Fetch` and `Tiers`),
+so `?` works across them. Both are `#[non_exhaustive]`; a variant added
+later converts to `cachesim::Error::InvalidFormat` with its message until it
+gets an arm of its own.
 
 Publishing: `cachesim-rs` depends on `cachetrace` and `kvtrace` by version,
 so both have to be published to crates.io before it.
@@ -734,7 +779,19 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   prefix can resume.
 - **`mooncake::convert_mooncake()`** — Mooncake JSON lines to a request
   trace; **`mooncake::chunk_id()`** is the chunk id rule.
+- **`bailian::convert_bailian()`** — Qwen-Bailian JSON lines to a request
+  trace, with `session_id` from the `parent_chat_id` chain.
 - **`output::plan_output()`** — the output handling described above.
+- **`LocalTiers`** (`tiers`) — the local cache tiers of one engine instance
+  (vLLM's GPU prefix cache, LMCache's CPU and disk backends) as specified in
+  `docs/design/local-tiers.md`. `serve(&request)` returns a **`Served`**:
+  the chunks that reach the remote store, the local hit `L`, the GPU skip
+  `g`, and the GPU, CPU and remote prefix hits. **`TierCapacities::from_config()`**
+  converts a **`TierConfig`** (GPU tokens, CPU and disk bytes) to chunks with
+  a `Geometry` and refuses hybrid geometry. `cpu()`, `disk()` and
+  `gpu()` return the tiers (**`LruTier`**, **`GpuTier`**) for reading their
+  contents. Routers, the version 2 file format and a CLI
+  are not implemented yet.
 - **`hf::fetch_config()`** — return a model's `config.json`, from the cache or
   downloaded. Built with the `hf-fetch` feature (default on).
 
@@ -809,7 +866,7 @@ theoretical upper bounds when evaluating online policies.
 | Command     | Description                                                  |
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
-| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, or Mooncake) |
+| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, or Qwen-Bailian) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
@@ -829,6 +886,9 @@ cachesim convert -i kvcache_traces_1.csv -o meta-kv-1.parquet -f meta-kv
 
 # Convert a Mooncake trace to a KV-cache request trace (256-token chunks)
 cachesim convert -i conversation_trace.jsonl -o conv-requests.parquet -f mooncake
+
+# Convert a Qwen-Bailian trace to a KV-cache request trace with sessions
+cachesim convert -i qwen_coder_blksz_16.jsonl -o coder-requests.parquet -f bailian
 
 # Expand it into KV-cache objects, model config from Hugging Face
 cachesim kv expand -i conv-requests.parquet -o conv.parquet --model Qwen/Qwen3-8B
@@ -895,16 +955,17 @@ output. Memory is one row group plus the map.
 ```
 -i, --input <PATH>         Input trace file (required)
 -o, --output <PATH>        Output Parquet file (required)
--f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake
+-f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake | bailian
                            [default: oracle-general]
 ```
 
 The output may not be the input file.
 
-Mooncake option (`-f mooncake`):
+Request trace option (`-f mooncake`, `-f bailian`):
 
 ```
-    --chunk-tokens <N>           Tokens per chunk; divides 512 [default: 256]
+    --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: divides 512,
+                                 Bailian: a multiple of 16
 ```
 
 ### `kv expand` options

@@ -7,7 +7,7 @@ Cache trace simulator (`cachesim-rs`) for the [cache-rs](https://github.com/peli
 Cargo workspace (virtual root `Cargo.toml`, shared versions in `[workspace.dependencies]`):
 
 - `crates/cachetrace` — object-level trace format: Parquet schema, `TraceEntry`, `Op`, `TraceReader`/`TraceWriter`. Importers (libCacheSim binary, cache-trace CSV, Meta key-value CSV) behind the `import` feature, default on; the core must build with `--no-default-features` with no direct dependency on `ahash`/`zstd` (both still build through arrow/parquet). `cachetrace::Error` is `#[non_exhaustive]`.
-- `crates/kvtrace` — KV-cache request traces: request-level Parquet format, model geometry (HF config → sizes, TP sharding), request → objects mapping (`ObjectMapper`), Mooncake converter, HF fetch behind `hf-fetch` (default on). Must not depend on `cachetrace`, and must build with `--no-default-features` (no HTTP client): a load generator depends on it for keys and value sizes. `kvtrace::Error` is `#[non_exhaustive]`.
+- `crates/kvtrace` — KV-cache request traces: request-level Parquet format, model geometry (HF config → sizes, TP sharding), request → objects mapping (`ObjectMapper`), Mooncake and Qwen-Bailian converters, HF fetch behind `hf-fetch` (default on). Must not depend on `cachetrace`, and must build with `--no-default-features` (no HTTP client): a load generator depends on it for keys and value sizes. `kvtrace::Error` is `#[non_exhaustive]`.
 - `crates/cachesim` — package `cachesim-rs` (published on crates.io), library `cachesim`, binary `cachesim`. Depends on both. Re-exports `cachetrace` as `cachesim::trace` (keep that path working) and `kvtrace` as `cachesim::kvtrace`. `kv::expand_to_parquet` turns a request trace into an object-level trace. Publish `cachetrace` and `kvtrace` before `cachesim-rs`.
 - Rust edition 2021, Apache-2.0
 
@@ -41,9 +41,12 @@ crates/kvtrace/src/format.rs     Request trace schema, Request, RequestReader/Wr
 crates/kvtrace/src/geometry.rs   ModelSizes (config.json → sizes), Geometry, Sharding (TP checks)
 crates/kvtrace/src/objects.rs    ObjectMapper: request chunks → KvObject (obj_id, size, rank, kind, chunk_index); lookup_ids. obj_id = chunk<<16 | slot<<12 | rank: slot 0 = the chunk's object (combined layout: KV and KV+state writes share it, so one id can have two sizes), slot 1 = separate state object
 crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chunks only, chunk_id)
+crates/kvtrace/src/bailian.rs    Qwen-Bailian JSON lines → request trace (dense prefix-keyed chunk ids, session_id from parent_chat_id)
+crates/kvtrace/src/source.rs     Converter input checks (regular, uncompressed) and the hashing reader
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename
+crates/kvtrace/src/tiers.rs      Local tiers of one instance (docs/design/local-tiers.md): LruTier (insert-if-absent, pin set), GpuTier, TierCapacities (bytes → chunks, hybrid refused), LocalTiers::serve (steps 2-8) → Served; std only, no I/O
 crates/kvtrace/src/hf.rs         Hugging Face config.json fetch + cache (feature `hf-fetch`, default on)
-crates/kvtrace/tests/fixtures/   Mooncake trace, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
+crates/kvtrace/tests/fixtures/   Mooncake and Qwen-Bailian traces, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
 crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Error, `pub use cachetrace as trace`, `pub use kvtrace`
 crates/cachesim/src/kv.rs        expand_to_parquet: request trace + Geometry → object-level trace (KV simulation mode goes here)
 crates/cachesim/src/annotate.rs  annotate_next_access(): two-pass next_access_vtime computation (backward over obj_id, then copy forward); `cachesim annotate`
