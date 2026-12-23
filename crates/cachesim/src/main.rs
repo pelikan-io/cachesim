@@ -15,8 +15,9 @@ use cachesim::kvtrace::{
 };
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
-    check_segcache_heap, default_hash_power, simulate_cuckoo, simulate_oracle, simulate_segcache,
-    CuckooConfig, SimConfig, SimResult,
+    check_cuckoo_config, check_segcache_heap, default_hash_power, simulate_cuckoo, simulate_oracle,
+    simulate_segcache, CuckooConfig, SimConfig, SimResult, DEFAULT_MAX_DISPLACE,
+    MAX_QUIET_DISPLACE,
 };
 use cachesim::synth::{generate, GenSpec, Pattern};
 use cachesim::trace::{
@@ -678,12 +679,16 @@ enum Engine {
         #[arg(short, long, default_value = "random")]
         policy: CuckooPolicyArg,
 
-        /// Fixed byte size per item slot.
+        /// Fixed byte size per item slot, above the 6-byte item header. An
+        /// object fits when the header, its 8-byte key and its value do. The
+        /// cache size must hold at least one item.
         #[arg(long, default_value_t = 64)]
         item_size: usize,
 
-        /// Maximum displacement chain depth before eviction.
-        #[arg(long, default_value_t = 16)]
+        /// Maximum displacement depth before eviction. On a full cache each
+        /// level makes an insert about 3 times slower; a depth above 6 prints
+        /// a warning that the run may not finish.
+        #[arg(long, default_value_t = DEFAULT_MAX_DISPLACE)]
         max_displace: usize,
 
         /// Maximum TTL the cache will accept (seconds).
@@ -885,7 +890,7 @@ fn run_engine(
             max_obj_size,
         } => {
             let config = CuckooConfig {
-                nitem: cache_size / item_size,
+                nitem: cache_size.checked_div(*item_size).unwrap_or(0),
                 item_size: *item_size,
                 max_displace: *max_displace,
                 eviction: policy.clone().into(),
@@ -1008,10 +1013,27 @@ fn check_size(engine: &Engine, cache_size: usize) -> Result<(), String> {
     match engine {
         Engine::Segcache { segment_size, .. } => check_segcache_heap(cache_size, *segment_size)
             .map_err(|m| format!("{m} (--segment-size)")),
-        Engine::Cuckoo { item_size, .. } if *item_size == 0 || cache_size < *item_size => Err(
-            format!("{cache_size} holds no item of --item-size {item_size}"),
-        ),
+        Engine::Cuckoo { item_size, .. } => {
+            check_cuckoo_config(1, *item_size).map_err(|e| format!("{e} (--item-size)"))?;
+            check_cuckoo_config(cache_size / item_size, *item_size).map_err(|_| {
+                format!("cache size {cache_size} holds no item of --item-size {item_size}")
+            })
+        }
         _ => Ok(()),
+    }
+}
+
+/// The warning `simulate` and `mrc` print once before they run a cuckoo
+/// cache with a `--max-displace` above [`MAX_QUIET_DISPLACE`], else `None`.
+fn deep_displace_warning(engine: &Engine) -> Option<String> {
+    match engine {
+        Engine::Cuckoo { max_displace, .. } if *max_displace > MAX_QUIET_DISPLACE => Some(format!(
+            "warning: --max-displace {max_displace} may not finish. On a full cache an insert \
+             searches up to 3 other slots per level, depth first, so each level above \
+             {MAX_QUIET_DISPLACE} makes the run about 3 times slower; the default is \
+             {DEFAULT_MAX_DISPLACE}."
+        )),
+        _ => None,
     }
 }
 
@@ -1126,6 +1148,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cache_size =
                 parse_size(&sim.cache_size).map_err(|e| format!("bad --cache-size: {e}"))?;
 
+            check_size(&sim.engine, cache_size)?;
+            if let Some(w) = deep_displace_warning(&sim.engine) {
+                eprintln!("{w}");
+            }
             let result = run_engine(&sim.trace, cache_size, &sim.engine, true)?;
             println!("{result}");
             if let Some(w) = insert_failure_warning(&sim.engine, cache_size, &result) {
@@ -1138,6 +1164,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sizes = parse_sizes(&mrc.sizes).map_err(|e| format!("bad --sizes: {e}"))?;
             for &size in &sizes {
                 check_size(&mrc.engine, size).map_err(|e| format!("bad --sizes: {e}"))?;
+            }
+            if let Some(w) = deep_displace_warning(&mrc.engine) {
+                eprintln!("{w}");
             }
             run_sweep(
                 &mrc.trace,
@@ -1894,6 +1923,58 @@ mod tests {
         let w = insert_failure_warning(&m.engine, 1 << 20, &r).unwrap();
         assert!(w.contains("3 of 4 inserts failed (75.00%)"), "{w}");
         assert!(w.contains("2 failed for another reason"), "{w}");
+    }
+
+    #[test]
+    fn cuckoo_max_displace_defaults_to_2() {
+        let m = mrc_cmd(Path::new("t"), "1M", None, &["cuckoo"]);
+        assert!(matches!(
+            m.engine,
+            Engine::Cuckoo {
+                max_displace: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_deep_displace_warns_above_6() {
+        for (depth, warns) in [("2", false), ("6", false), ("7", true), ("16", true)] {
+            let m = mrc_cmd(
+                Path::new("t"),
+                "1M",
+                None,
+                &["cuckoo", "--max-displace", depth],
+            );
+            let w = deep_displace_warning(&m.engine);
+            assert_eq!(w.is_some(), warns, "{depth}");
+            if let Some(w) = w {
+                assert!(
+                    w.starts_with(&format!("warning: --max-displace {depth} may not finish")),
+                    "{w}"
+                );
+                assert!(w.contains("about 3 times slower"), "{w}");
+            }
+        }
+        let m = mrc_cmd(Path::new("t"), "1M", None, &["segcache"]);
+        assert_eq!(deep_displace_warning(&m.engine), None);
+    }
+
+    #[test]
+    fn check_size_refuses_a_cuckoo_cache_without_an_item() {
+        for (size, item, text) in [
+            (63, "64", "cache size 63 holds no item of --item-size 64"),
+            (1 << 20, "0", "item size 0 is not above"),
+            (1 << 20, "6", "item size 6 is not above"),
+        ] {
+            let m = mrc_cmd(Path::new("t"), "1M", None, &["cuckoo", "--item-size", item]);
+            let e = check_size(&m.engine, size).unwrap_err();
+            assert!(e.contains(text) && e.contains("--item-size"), "{e}");
+        }
+        for (size, item) in [(64, "64"), (7, "7")] {
+            let m = mrc_cmd(Path::new("t"), "1M", None, &["cuckoo", "--item-size", item]);
+            check_size(&m.engine, size).unwrap();
+        }
     }
 
     #[test]
