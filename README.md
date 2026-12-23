@@ -596,6 +596,7 @@ crates/
 │   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
 │   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
+│   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of one engine instance
 │   │   └── hf.rs        # Hugging Face config.json fetch and cache (hf-fetch feature)
 │   └── tests/fixtures/  # Mooncake and Qwen-Bailian traces, model configs
 └── cachesim/            # Package `cachesim-rs`: library `cachesim`, binary `cachesim`
@@ -617,10 +618,10 @@ object-level trace.
 
 Each crate has its own `Error`. A `cachetrace::Error` or `kvtrace::Error`
 converts into the `cachesim::Error` variant of the same name (`Io`,
-`Parquet`, `Arrow`, `InvalidFormat`, and `Fetch` from kvtrace), so `?` works
-across them. Both are `#[non_exhaustive]`; a variant added later converts to
-`cachesim::Error::InvalidFormat` with its message until it gets an arm of its
-own.
+`Parquet`, `Arrow`, `InvalidFormat`, and from kvtrace `Fetch` and `Tiers`),
+so `?` works across them. Both are `#[non_exhaustive]`; a variant added
+later converts to `cachesim::Error::InvalidFormat` with its message until it
+gets an arm of its own.
 
 Publishing: `cachesim-rs` depends on `cachetrace` and `kvtrace` by version,
 so both have to be published to crates.io before it.
@@ -738,6 +739,16 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
 - **`bailian::convert_bailian()`** — Qwen-Bailian JSON lines to a request
   trace, with `session_id` from the `parent_chat_id` chain.
 - **`output::plan_output()`** — the output handling described above.
+- **`LocalTiers`** (`tiers`) — the local cache tiers of one engine instance
+  (vLLM's GPU prefix cache, LMCache's CPU and disk backends) as specified in
+  `docs/design/local-tiers.md`. `serve(&request)` returns a **`Served`**:
+  the chunks that reach the remote store, the local hit `L`, the GPU skip
+  `g`, and the GPU, CPU and remote prefix hits. **`TierCapacities::from_config()`**
+  converts a **`TierConfig`** (GPU tokens, CPU and disk bytes) to chunks with
+  a `Geometry` and refuses hybrid geometry. `cpu()`, `disk()` and
+  `gpu()` return the tiers (**`LruTier`**, **`GpuTier`**) for reading their
+  contents. Routers, the version 2 file format and a CLI
+  are not implemented yet.
 - **`hf::fetch_config()`** — return a model's `config.json`, from the cache or
   downloaded. Built with the `hf-fetch` feature (default on).
 
