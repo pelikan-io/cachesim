@@ -39,7 +39,7 @@ pub struct SimConfig {
     pub cache_size: usize,
     /// Segment size in bytes (segcache granularity).
     pub segment_size: i32,
-    /// Hash table power – the table will have 2^`hash_power` buckets.
+    /// Hash table power – the table holds at most 2^`hash_power` objects.
     pub hash_power: u8,
     /// Eviction policy.
     pub eviction: SegcachePolicy,
@@ -381,6 +381,20 @@ mod tests {
     use super::*;
     use crate::trace::{TraceEntry, TraceWriter};
 
+    /// A row with no ttl and no key or value size.
+    fn row(
+        timestamp: i64,
+        obj_id: u64,
+        obj_size: u32,
+        next_access_vtime: i64,
+        op: Option<u8>,
+    ) -> TraceEntry {
+        let mut e = TraceEntry::new(timestamp, obj_id, obj_size);
+        e.next_access_vtime = next_access_vtime;
+        e.op = op;
+        e
+    }
+
     /// Helper: write a small synthetic trace to a temp Parquet file and return
     /// the path.
     fn write_synthetic_trace(entries: &[TraceEntry]) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -398,14 +412,7 @@ mod tests {
     fn all_hits_after_warmup() {
         // Access the same object twice – second access should be a hit.
         let entries: Vec<TraceEntry> = (0..2)
-            .map(|i| TraceEntry {
-                timestamp: i,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: if i == 0 { 1 } else { -1 },
-                op: None,
-                ttl: None,
-            })
+            .map(|i| row(i, 1, 64, if i == 0 { 1 } else { -1 }, None))
             .collect();
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -426,14 +433,7 @@ mod tests {
 
     #[test]
     fn oversized_objects_are_skipped() {
-        let entries = vec![TraceEntry {
-            timestamp: 0,
-            obj_id: 1,
-            obj_size: 2_000_000, // > default max_obj_size
-            next_access_vtime: -1,
-            op: None,
-            ttl: None,
-        }];
+        let entries = vec![row(0, 1, 2_000_000, -1, None)]; // > default max_obj_size
 
         let (_dir, path) = write_synthetic_trace(&entries);
         let config = SimConfig::default();
@@ -445,22 +445,8 @@ mod tests {
     #[test]
     fn delete_operations() {
         let entries = vec![
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: 1,
-                op: Some(Op::Get as u8),
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 1,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: -1,
-                op: Some(Op::Delete as u8),
-                ttl: None,
-            },
+            row(0, 1, 64, 1, Some(Op::Get as u8)),
+            row(1, 1, 64, -1, Some(Op::Delete as u8)),
         ];
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -480,22 +466,8 @@ mod tests {
     #[test]
     fn write_operations_dont_count_as_hits() {
         let entries = vec![
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: 1,
-                op: Some(Op::Set as u8),
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 1,
-                obj_id: 1,
-                obj_size: 64,
-                next_access_vtime: -1,
-                op: Some(Op::Get as u8),
-                ttl: None,
-            },
+            row(0, 1, 64, 1, Some(Op::Set as u8)),
+            row(1, 1, 64, -1, Some(Op::Get as u8)),
         ];
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -512,6 +484,125 @@ mod tests {
         assert_eq!(result.misses, 0);
     }
 
+    /// The engines charge `obj_size` and ignore `key_size` and
+    /// `value_size`: a trace gives the same results with the two columns as
+    /// without them.
+    #[test]
+    fn size_columns_do_not_change_results() {
+        use arrow::array::{
+            ArrayRef, Int32Array, Int64Array, TimestampNanosecondArray, UInt32Array, UInt64Array,
+            UInt8Array,
+        };
+        use arrow::datatypes::Schema;
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        // 3000 requests over 200 ids with sizes from 40 to 1039 bytes, mixed
+        // ops, next accesses filled in.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rows: Vec<TraceEntry> = (0..3000)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let id = x % 200;
+                let size = 40 + (id as u32 * 37) % 1000;
+                let op = [Op::Get, Op::Get, Op::Set, Op::Delete][(x >> 20) as usize % 4];
+                let mut e = row(i, id, size, -1, Some(op as u8));
+                // Keys are half the object, so charging the value alone would
+                // change the results.
+                e.key_size = Some(size / 2);
+                e.value_size = (op != Op::Get || i % 2 == 0).then(|| size - e.key_size.unwrap());
+                e
+            })
+            .collect();
+        for i in 0..rows.len() {
+            rows[i].next_access_vtime = (i + 1..rows.len())
+                .find(|&j| rows[j].obj_id == rows[i].obj_id)
+                .map_or(-1, |j| j as i64);
+        }
+        let (dir, with) = write_synthetic_trace(&rows);
+
+        // The same rows in the six columns of a file made before the size
+        // columns existed.
+        let without = dir.path().join("without.parquet");
+        let schema = Arc::new(Schema::new(
+            crate::trace::trace_schema().fields()[..6].to_vec(),
+        ));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(
+                TimestampNanosecondArray::from(
+                    rows.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+                )
+                .with_timezone("UTC"),
+            ),
+            Arc::new(UInt64Array::from(
+                rows.iter().map(|r| r.obj_id).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt32Array::from(
+                rows.iter().map(|r| r.obj_size).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.next_access_vtime).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt8Array::from(
+                rows.iter().map(|r| r.op).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|r| r.ttl).collect::<Vec<_>>(),
+            )),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&without).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let read_back: Vec<TraceEntry> = crate::trace::TraceReader::open(&without)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(read_back.iter().all(|r| r.value_size.is_none()));
+
+        let key = |r: SimResult| {
+            (
+                r.total_requests,
+                r.hits,
+                r.misses,
+                r.inserts,
+                r.insert_failures,
+                r.deletes,
+                r.skipped,
+            )
+        };
+        // Both engines are small enough that sizes matter: segcache evicts and
+        // cuckoo refuses items past its 600-byte slots.
+        let seg = SimConfig {
+            cache_size: 128 * 1024,
+            segment_size: 16 * 1024,
+            ..Default::default()
+        };
+        let a = key(simulate_segcache(&with, &seg).unwrap());
+        assert!(a.1 > 0 && a.2 > 0, "segcache: {a:?}");
+        assert_eq!(a, key(simulate_segcache(&without, &seg).unwrap()));
+        let cuckoo = CuckooConfig {
+            nitem: 1024,
+            item_size: 600,
+            ..Default::default()
+        };
+        let a = key(simulate_cuckoo(&with, &cuckoo).unwrap());
+        assert!(a.1 > 0 && a.2 > 0, "cuckoo: {a:?}");
+        assert_eq!(a, key(simulate_cuckoo(&without, &cuckoo).unwrap()));
+        for policy in [OraclePolicy::Belady, OraclePolicy::BeladySize] {
+            let a = key(simulate_oracle(&with, 20_000, policy).unwrap());
+            assert!(a.1 > 0 && a.2 > 0, "oracle: {a:?}");
+            assert_eq!(a, key(simulate_oracle(&without, 20_000, policy).unwrap()));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Cuckoo-cache tests
     // -----------------------------------------------------------------------
@@ -519,14 +610,7 @@ mod tests {
     #[test]
     fn cuckoo_all_hits_after_warmup() {
         let entries: Vec<TraceEntry> = (0..2)
-            .map(|i| TraceEntry {
-                timestamp: i,
-                obj_id: 1,
-                obj_size: 8,
-                next_access_vtime: if i == 0 { 1 } else { -1 },
-                op: None,
-                ttl: None,
-            })
+            .map(|i| row(i, 1, 8, if i == 0 { 1 } else { -1 }, None))
             .collect();
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -546,14 +630,7 @@ mod tests {
 
     #[test]
     fn cuckoo_oversized_objects_are_skipped() {
-        let entries = vec![TraceEntry {
-            timestamp: 0,
-            obj_id: 1,
-            obj_size: 2_000_000,
-            next_access_vtime: -1,
-            op: None,
-            ttl: None,
-        }];
+        let entries = vec![row(0, 1, 2_000_000, -1, None)];
 
         let (_dir, path) = write_synthetic_trace(&entries);
         let config = CuckooConfig::default();
@@ -565,22 +642,8 @@ mod tests {
     #[test]
     fn cuckoo_delete_operations() {
         let entries = vec![
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 1,
-                obj_size: 8,
-                next_access_vtime: 1,
-                op: Some(Op::Get as u8),
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 1,
-                obj_id: 1,
-                obj_size: 8,
-                next_access_vtime: -1,
-                op: Some(Op::Delete as u8),
-                ttl: None,
-            },
+            row(0, 1, 8, 1, Some(Op::Get as u8)),
+            row(1, 1, 8, -1, Some(Op::Delete as u8)),
         ];
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -599,22 +662,8 @@ mod tests {
     #[test]
     fn cuckoo_write_operations_dont_count_as_hits() {
         let entries = vec![
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 1,
-                obj_size: 8,
-                next_access_vtime: 1,
-                op: Some(Op::Set as u8),
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 1,
-                obj_id: 1,
-                obj_size: 8,
-                next_access_vtime: -1,
-                op: Some(Op::Get as u8),
-                ttl: None,
-            },
+            row(0, 1, 8, 1, Some(Op::Set as u8)),
+            row(1, 1, 8, -1, Some(Op::Get as u8)),
         ];
 
         let (_dir, path) = write_synthetic_trace(&entries);
@@ -638,14 +687,7 @@ mod tests {
     fn unannotated_rows(ids: &[u64], op: Option<Op>) -> Vec<TraceEntry> {
         ids.iter()
             .enumerate()
-            .map(|(i, &id)| TraceEntry {
-                timestamp: i as i64,
-                obj_id: id,
-                obj_size: 8,
-                next_access_vtime: -1,
-                op: op.map(|o| o as u8),
-                ttl: None,
-            })
+            .map(|(i, &id)| row(i as i64, id, 8, -1, op.map(|o| o as u8)))
             .collect()
     }
 
@@ -708,38 +750,10 @@ mod tests {
         //   Let's redo: A(nav=4), B(nav=3). Insert C → evict A (nav=4 > 3).
         //   vtime 3: obj B → hit
         let entries = vec![
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 1,
-                obj_size: 50,
-                next_access_vtime: 4, // far
-                op: None,
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 2,
-                obj_size: 50,
-                next_access_vtime: 3, // sooner
-                op: None,
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 3,
-                obj_size: 50,
-                next_access_vtime: -1,
-                op: None,
-                ttl: None,
-            },
-            TraceEntry {
-                timestamp: 0,
-                obj_id: 2,
-                obj_size: 50,
-                next_access_vtime: -1,
-                op: None,
-                ttl: None,
-            },
+            row(0, 1, 50, 4, None), // far
+            row(0, 2, 50, 3, None), // sooner
+            row(0, 3, 50, -1, None),
+            row(0, 2, 50, -1, None),
         ];
 
         let (_dir, path) = write_synthetic_trace(&entries);

@@ -4,7 +4,7 @@ Object-level cache trace format used by
 [cachesim](https://github.com/pelikan-io/cachesim): one row per cache request,
 stored as Parquet with a schema compatible with libCacheSim's `oracleGeneral`
 format (`timestamp`, `obj_id`, `obj_size`, `next_access_vtime`, plus optional
-`op` and `ttl`).
+`op`, `ttl`, `key_size` and `value_size`).
 
 - `trace_schema()`, `TraceEntry`, `Op`
 - `TraceReader`: streams rows one record batch at a time

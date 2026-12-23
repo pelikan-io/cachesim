@@ -72,6 +72,10 @@ impl BinFormat {
 
 /// Stream-convert a libCacheSim binary trace file into Parquet.
 ///
+/// `obj_size` is copied with the source's meaning (key + value in the
+/// published Twitter files, the value alone in the published Meta key-value
+/// files); `key_size` and `value_size` are null.
+///
 /// Returns the number of records converted. An `output` that is the input
 /// file is an error.
 pub fn convert_bin_to_parquet(
@@ -113,31 +117,32 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Parse a 24-byte oracleGeneral record (little-endian, packed).
 /// The on-wire timestamp is u32 seconds; we widen to i64 nanoseconds.
+/// `key_size` and `value_size` are null: the format records only `obj_size`.
 fn parse_oracle_general(buf: &[u8]) -> TraceEntry {
     let secs = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    TraceEntry {
-        timestamp: secs as i64 * NANOS_PER_SEC,
-        obj_id: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-        obj_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-        next_access_vtime: i64::from_le_bytes(buf[16..24].try_into().unwrap()),
-        op: None,
-        ttl: None,
-    }
+    let mut entry = TraceEntry::new(
+        secs as i64 * NANOS_PER_SEC,
+        u64::from_le_bytes(buf[4..12].try_into().unwrap()),
+        u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+    );
+    entry.next_access_vtime = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+    entry
 }
 
 /// Parse a 27-byte oracleGeneralOpNs record (little-endian, packed).
 /// The on-wire timestamp is u32 seconds; we widen to i64 nanoseconds.
+/// `key_size` and `value_size` are null: the format records only `obj_size`.
 fn parse_oracle_general_opns(buf: &[u8]) -> TraceEntry {
     let secs = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    TraceEntry {
-        timestamp: secs as i64 * NANOS_PER_SEC,
-        obj_id: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-        obj_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-        op: Some(buf[16]),
-        // bytes 17..19 = u16 namespace (not stored as a separate column)
-        next_access_vtime: i64::from_le_bytes(buf[19..27].try_into().unwrap()),
-        ttl: None,
-    }
+    let mut entry = TraceEntry::new(
+        secs as i64 * NANOS_PER_SEC,
+        u64::from_le_bytes(buf[4..12].try_into().unwrap()),
+        u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+    );
+    entry.op = Some(buf[16]);
+    // bytes 17..19 = u16 namespace (not stored as a separate column)
+    entry.next_access_vtime = i64::from_le_bytes(buf[19..27].try_into().unwrap());
+    entry
 }
 
 // ---------------------------------------------------------------------------
@@ -151,7 +156,13 @@ fn parse_oracle_general_opns(buf: &[u8]) -> TraceEntry {
 ///
 /// * `timestamp` (seconds) is widened to u64 nanoseconds.
 /// * `key` is hashed to a deterministic `u64` via ahash (fixed seed).
-/// * `obj_size` = `key_size + value_size`.
+/// * `obj_size` = `key_size + value_size`; a sum past `u32::MAX` is an
+///   error.
+/// * `key_size` is written as recorded.
+/// * `value_size` is written as recorded when it is not 0. The source records
+///   0 for a miss, so a 0 is written as `Some(0)` only for `set`, `add`,
+///   `replace`, `cas`, `append` and `prepend`, and as null for every other
+///   op.
 /// * `next_access_vtime` is set to `-1` (not available in CSV).
 /// * Files with a `.zst` extension are decompressed automatically.
 ///
@@ -237,14 +248,23 @@ fn parse_cache_trace_line(
         .checked_mul(NANOS_PER_SEC)
         .ok_or_else(|| bad_csv(&format!("timestamp '{ts_str}' is out of range")))?;
 
-    Ok(TraceEntry {
-        timestamp,
-        obj_id,
-        obj_size: key_size.saturating_add(value_size),
-        next_access_vtime: -1,
-        op: Some(op as u8),
-        ttl: if ttl > 0 { Some(ttl) } else { None },
-    })
+    let obj_size = key_size.checked_add(value_size).ok_or_else(|| {
+        bad_csv(&format!(
+            "key_size {key_size} + value_size {value_size} is larger than u32::MAX"
+        ))
+    })?;
+    // The source records value_size 0 for a miss, so a 0 is a known length
+    // only on an op that stores a value.
+    let stores = matches!(
+        op,
+        Op::Set | Op::Add | Op::Replace | Op::Cas | Op::Append | Op::Prepend
+    );
+    let mut entry = TraceEntry::new(timestamp, obj_id, obj_size);
+    entry.op = Some(op as u8);
+    entry.ttl = if ttl > 0 { Some(ttl) } else { None };
+    entry.key_size = Some(key_size);
+    entry.value_size = (value_size != 0 || stores).then_some(value_size);
+    Ok(entry)
 }
 
 fn bad_csv(msg: &str) -> Error {
@@ -273,10 +293,14 @@ const META_KV_HEADER: &str =
 ///   hashed via ahash (fixed seed).
 /// * `GET` and `GET_LEASE` become [`Op::Get`], `SET` and `SET_LEASE`
 ///   [`Op::Set`], `DELETE` [`Op::Delete`]; anything else [`Op::Invalid`].
-/// * `obj_size` = `key_size + size`. A GET miss and every DELETE record
-///   `size` 0. Any row with `size` 0, whatever its op, takes the key's size
-///   from its most recent row with a size, or, if it has none yet, from the
-///   first one after it. A key that never has a size keeps 0.
+/// * A GET miss and every DELETE record `size` 0. Any row with `size` 0,
+///   whatever its op, takes the key's size from its most recent row with a
+///   size, or, if it has none yet, from the first one after it.
+/// * `key_size` is written as recorded. `value_size` is the recorded or
+///   filled `size`, and null for a key that never has a size.
+/// * `obj_size` = `key_size + value_size`, or `key_size` alone when
+///   `value_size` is null. A sum past `u32::MAX` is an error.
+/// * All `op_count` copies of a row get the same values.
 /// * `ttl` 0 becomes null. `cache_hits`, `usecase` and `sub_usecase` are
 ///   dropped; `next_access_vtime` is `-1`.
 /// * Files with a `.zst` extension are decompressed automatically.
@@ -315,18 +339,26 @@ pub fn convert_meta_kv_to_parquet(
     for_each_meta_kv_row(path, &hash_state, |row| {
         let value_size = if row.value_size > 0 {
             sizes.insert(row.obj_id, row.value_size);
-            row.value_size
+            Some(row.value_size)
         } else {
-            sizes.get(&row.obj_id).copied().unwrap_or(0)
+            sizes.get(&row.obj_id).copied()
         };
-        let entry = TraceEntry {
-            timestamp: row.timestamp_ns,
-            obj_id: row.obj_id,
-            obj_size: row.key_size.saturating_add(value_size),
-            next_access_vtime: -1,
-            op: Some(row.op as u8),
-            ttl: row.ttl,
-        };
+        let obj_size = row
+            .key_size
+            .checked_add(value_size.unwrap_or(0))
+            .ok_or_else(|| {
+                bad_meta_kv(&format!(
+                    "key {:016x}: key_size {} + size {} is larger than u32::MAX",
+                    row.obj_id,
+                    row.key_size,
+                    value_size.unwrap_or(0)
+                ))
+            })?;
+        let mut entry = TraceEntry::new(row.timestamp_ns, row.obj_id, obj_size);
+        entry.op = Some(row.op as u8);
+        entry.ttl = row.ttl;
+        entry.key_size = Some(row.key_size);
+        entry.value_size = value_size;
         for _ in 0..row.op_count {
             writer.write(&entry)?;
         }
@@ -476,6 +508,7 @@ mod tests {
         assert_eq!(parsed.next_access_vtime, next_vtime);
         assert!(parsed.op.is_none());
         assert!(parsed.ttl.is_none());
+        assert_eq!((parsed.key_size, parsed.value_size), (None, None));
     }
 
     #[test]
@@ -494,6 +527,7 @@ mod tests {
         assert_eq!(parsed.obj_size, 512);
         assert_eq!(parsed.op, Some(1));
         assert_eq!(parsed.next_access_vtime, -1);
+        assert_eq!((parsed.key_size, parsed.value_size), (None, None));
     }
 
     #[test]
@@ -535,6 +569,8 @@ mod tests {
 
         assert_eq!(entry.timestamp, 1_583_990_400 * NANOS_PER_SEC);
         assert_eq!(entry.obj_size, 22 + 304);
+        assert_eq!(entry.key_size, Some(22));
+        assert_eq!(entry.value_size, Some(304));
         assert_eq!(entry.op, Some(Op::Get as u8));
         assert_eq!(entry.ttl, None); // ttl=0 → None
         assert_eq!(entry.next_access_vtime, -1);
@@ -552,6 +588,35 @@ mod tests {
         assert_eq!(entry.obj_size, 10 + 512);
         assert_eq!(entry.op, Some(Op::Set as u8));
         assert_eq!(entry.ttl, Some(3600));
+    }
+
+    /// The source records value_size 0 for a miss: 0 is a length only on an
+    /// op that stores a value.
+    #[test]
+    fn cache_trace_value_size_zero_is_null_unless_the_op_stores() {
+        let state = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        let sizes = |op: &str| {
+            let e = parse_cache_trace_line(&format!("1,k,7,0,c,{op},0"), &state).unwrap();
+            assert_eq!(e.obj_size, 7, "{op}");
+            (e.key_size, e.value_size)
+        };
+        for op in ["get", "gets", "delete", "incr", "decr", "other"] {
+            assert_eq!(sizes(op), (Some(7), None), "{op}");
+        }
+        for op in ["set", "add", "replace", "cas", "append", "prepend"] {
+            assert_eq!(sizes(op), (Some(7), Some(0)), "{op}");
+        }
+    }
+
+    #[test]
+    fn cache_trace_sum_past_u32_is_an_error() {
+        let state = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        let line = format!("1,k,{},1,c,set,0", u32::MAX);
+        let err = parse_cache_trace_line(&line, &state).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
+        let line = format!("1,k,1,{},c,set,0", u32::MAX - 1);
+        let e = parse_cache_trace_line(&line, &state).unwrap();
+        assert_eq!(e.obj_size, u32::MAX);
     }
 
     #[test]
@@ -602,6 +667,8 @@ mod tests {
         assert_eq!(entries[0].op, Some(Op::Get as u8));
         assert_eq!(entries[1].op, Some(Op::Set as u8));
         assert_eq!(entries[1].ttl, Some(7200));
+        assert_eq!(entries[1].key_size, Some(15));
+        assert_eq!(entries[1].value_size, Some(500));
         assert_eq!(entries[2].op, Some(Op::Delete as u8));
     }
 
@@ -713,6 +780,9 @@ mod tests {
         let err =
             convert_meta_kv_to_parquet(&input, dir.path().join("no/t.parquet"), 16).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+        // An output whose parent is a file.
+        let err = convert_meta_kv_to_parquet(&input, input.join("t.parquet"), 16).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
     }
 
     #[test]
@@ -734,6 +804,35 @@ mod tests {
             convert_cache_trace_to_parquet(cache_trace, &out, 16).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn meta_kv_sum_past_u32_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("trace.csv");
+        let out = dir.path().join("t.parquet");
+        // The second row's size is filled from the first, and its key_size
+        // pushes the sum past u32.
+        let max = u32::MAX;
+        std::fs::write(
+            &csv_path,
+            format!(
+                "{META_KV_HEADER}\n1,000000000000000a,1,SET,1,{},0,0,1,1\n\
+                 2,000000000000000a,2,GET,1,0,0,0,1,1\n",
+                max - 1
+            ),
+        )
+        .unwrap();
+        let err = convert_meta_kv_to_parquet(&csv_path, &out, 16).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
+
+        std::fs::write(
+            &csv_path,
+            format!("{META_KV_HEADER}\n1,000000000000000a,{max},SET,1,1,0,0,1,1\n"),
+        )
+        .unwrap();
+        let err = convert_meta_kv_to_parquet(&csv_path, &out, 16).unwrap_err();
+        assert!(err.to_string().contains("u32::MAX"), "{err}");
     }
 
     #[test]
@@ -773,8 +872,16 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        // (seconds, obj_id, obj_size, op, ttl)
-        type Row = (i64, u64, u32, Option<u8>, Option<i32>);
+        // (seconds, obj_id, obj_size, key_size, value_size, op, ttl)
+        type Row = (
+            i64,
+            u64,
+            u32,
+            Option<u32>,
+            Option<u32>,
+            Option<u8>,
+            Option<i32>,
+        );
         let got: Vec<Row> = entries
             .iter()
             .map(|e| {
@@ -782,6 +889,8 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
                     e.timestamp / NANOS_PER_SEC,
                     e.obj_id,
                     e.obj_size,
+                    e.key_size,
+                    e.value_size,
                     e.op,
                     e.ttl,
                 )
@@ -792,6 +901,7 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
             Some(Op::Set as u8),
             Some(Op::Delete as u8),
         );
+        let k8 = Some(8);
         let c = {
             let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
             h.write(b"c");
@@ -800,16 +910,20 @@ op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase
         assert_eq!(
             got,
             vec![
-                (10, 0xa, 108, get, None),
-                (10, 0xa, 108, get, None),
-                (11, 0xa, 108, set, Some(3600)),
-                (12, 0xa, 108, get, None),
-                (13, 0xa, 208, set, None),
-                (13, 0xb, 8, del, None),
-                (14, 0xa, 208, get, None),
-                (14, 0xa, 208, get, None),
-                (14, 0xa, 208, get, None),
-                (14, c, 6, get, None),
+                // Filled from the first row after it with a size.
+                (10, 0xa, 108, k8, Some(100), get, None),
+                (10, 0xa, 108, k8, Some(100), get, None),
+                // Recorded.
+                (11, 0xa, 108, k8, Some(100), set, Some(3600)),
+                // Filled from the most recent row.
+                (12, 0xa, 108, k8, Some(100), get, None),
+                (13, 0xa, 208, k8, Some(200), set, None),
+                // Never known.
+                (13, 0xb, 8, k8, None, del, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, 0xa, 208, k8, Some(200), get, None),
+                (14, c, 6, Some(1), Some(5), get, None),
             ]
         );
         assert!(entries.iter().all(|e| e.next_access_vtime == -1));

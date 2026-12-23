@@ -34,27 +34,67 @@ Each row in a trace file represents a single cache request:
 |--------------------|------------|----------|---------------------------------------------------|
 | `timestamp`        | `Timestamp(ns, UTC)` | no | Request time in **nanoseconds** since Unix epoch |
 | `obj_id`           | `UInt64`   | no       | Object identifier                                  |
-| `obj_size`         | `UInt32`   | no       | Object size in bytes                               |
+| `obj_size`         | `UInt32`   | no       | Object size in bytes, as the source defines it (see [Sizes](#sizes)) |
 | `next_access_vtime`| `Int64`    | no       | Virtual time of the next access (`-1` = no reuse)  |
 | `op`               | `UInt8`    | yes      | Operation type (see below)                         |
 | `ttl`              | `Int32`    | yes      | Time-to-live in seconds                            |
+| `key_size`         | `UInt32`   | yes      | Key length in bytes; null when unknown             |
+| `value_size`       | `UInt32`   | yes      | Value length in bytes; null when unknown           |
 
 Parquet files are compressed with ZSTD by default.
 
 The first four columns correspond directly to libCacheSim's **oracleGeneral**
 binary format. `op` and `ttl` are extension columns that support richer trace
-data (e.g. the **oracleGeneralOpNs** format).
+data (e.g. the **oracleGeneralOpNs** format). `key_size` and `value_size` hold
+the key and value lengths when the source records them, for a replay tool that
+makes its own keys and needs the value length. A file without them (one
+written before they existed) reads them as null.
+
+### Sizes
+
+- `obj_size` is the object's size as the source defines it. The CSV importers
+  write key + value. A libCacheSim binary trace keeps its own meaning: the
+  published Twitter files hold key + value, and the published Meta key-value
+  files hold the value alone. `kv expand` writes the object's bytes, with no
+  key.
+- `key_size` and `value_size` are lengths in bytes. Null means unknown; 0
+  means a length of zero. Either may be null without the other.
+- The size rule: when both are set, `key_size + value_size` (summed as a
+  64-bit integer) equals `obj_size`; when one is set, it is not larger than
+  `obj_size`. The writer refuses a row that breaks it, and reading such a row
+  fails with an error naming the row's `obj_id` and the three values.
+- Do not compute a missing part by subtracting the other from `obj_size`,
+  because `obj_size` may not include the key.
+- A consumer that finds `value_size` null may use `obj_size` as an
+  approximation of the value length, and should say that it does.
+
+What each source writes:
+
+| Source | `key_size` | `value_size` |
+|--------|------------|--------------|
+| cache-trace CSV | as recorded | as recorded when not 0; a 0 is 0 for `set`, `add`, `replace`, `cas`, `append` and `prepend` and null for every other op, because the source records 0 for a miss |
+| Meta key-value CSV | as recorded | `size` as recorded, or filled from another row of the key as `obj_size` is; null for a key that never has a size |
+| libCacheSim binary | null | null |
+| `cachesim gen` | null | null |
+| `cachesim kv expand` | null | `obj_size` |
+| `cachesim annotate` | copied | copied |
+
+Both CSV importers fail when `key_size + value_size` is larger than
+`u32::MAX`. The simulator charges `obj_size`; it uses `key_size` and
+`value_size` only for the size-rule check.
 
 Readers check a file against this schema:
 
 - `timestamp`, `obj_id` and `obj_size` must be present. A missing
-  `next_access_vtime` reads as `-1`, and a missing `op` or `ttl` as null.
+  `next_access_vtime` reads as `-1`, and a missing `op`, `ttl`, `key_size` or
+  `value_size` as null.
 - A column named in the table must have the type shown (`timestamp` may carry
-  any timezone, and `op` and `ttl` may have the Arrow type `Null`, which
-  reads as null). Otherwise opening the file fails with an error naming the
+  any timezone, and the nullable columns may have the Arrow type `Null`,
+  which reads as null). Otherwise opening the file fails with an error naming the
   column, the type found and the type expected.
 - A null in `timestamp`, `obj_id`, `obj_size` or `next_access_vtime` fails the
   read with an error naming the column.
+- A row that breaks the size rule (see [Sizes](#sizes)) fails the read.
 - Columns that are not in the table are ignored by `simulate` and `info`.
   `annotate` refuses a file that has one, because it cannot write it to the
   output.
@@ -134,8 +174,8 @@ Field mapping during import:
 |---------------|----------------------|---------------------------------------------|
 | `timestamp`   | `timestamp`          | seconds -> nanoseconds (`* 1_000_000_000`)  |
 | `key`         | `obj_id`             | deterministic hash (ahash, fixed seed)      |
-| `key_size`    | `obj_size` (partial) | `key_size + value_size`                     |
-| `value_size`  | `obj_size` (partial) | `key_size + value_size`                     |
+| `key_size`    | `key_size`, `obj_size` | as recorded; `obj_size = key_size + value_size`, past `u32::MAX` is an error |
+| `value_size`  | `value_size`, `obj_size` | as recorded when not 0; 0 -> 0 on `set`, `add`, `replace`, `cas`, `append`, `prepend`, null on other ops |
 | `client_id`   | —                    | not stored                                  |
 | `operation`   | `op`                 | string -> `req_op_e` integer                |
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                       |
@@ -165,10 +205,10 @@ written as `op_count` rows with the same timestamp.
 |---------------|----------------------|--------------------------------------------------|
 | `op_time`     | `timestamp`          | seconds -> nanoseconds (`* 1_000_000_000`); negative or past i64 ns is an error |
 | `key`         | `obj_id`             | the 16-digit hex value; other keys hashed (ahash, fixed seed) |
-| `key_size`    | `obj_size` (partial) | `key_size + size`                                |
+| `key_size`    | `key_size`, `obj_size` | as recorded; `obj_size = key_size + size`, past `u32::MAX` is an error |
 | `op`          | `op`                 | `GET`, `GET_LEASE` -> GET; `SET`, `SET_LEASE` -> SET; `DELETE` -> DELETE |
 | `op_count`    | —                    | number of rows written                           |
-| `size`        | `obj_size` (partial) | 0 -> the key's size, see below                   |
+| `size`        | `value_size`, `obj_size` | 0 -> the key's size, see below; null when the key never has one |
 | `cache_hits`  | —                    | not stored                                       |
 | `ttl`         | `ttl`                | 0 -> null, >0 -> Some                            |
 | `usecase`, `sub_usecase` | —         | not stored                                       |
@@ -177,7 +217,8 @@ written as `op_count` rows with the same timestamp.
 A GET miss and every DELETE record `size` 0. Any row with `size` 0, whatever
 its op, takes the key's value size from its most recent row with a size, or,
 when there is none yet, from the first row after it with one. A key that
-never has a size keeps 0, so its `obj_size` is `key_size`. The importer reads
+never has a size has a null `value_size`, and its `obj_size` is `key_size`.
+All `op_count` copies of a row get the same values. The importer reads
 the input twice to do this, so the input must be a regular file, not a pipe.
 It holds one map entry per key with a size.
 
@@ -454,6 +495,8 @@ Columns of the expanded trace:
 | `next_access_vtime` | row index of the next access to the `obj_id`, or `-1`  |
 | `op`                | `1` (GET) on every row                                 |
 | `ttl`               | null                                                   |
+| `key_size`          | null (the object has no key; the store makes one)     |
+| `value_size`        | `obj_size`                                             |
 
 Object ids are what the store keys objects on. With `combined`, LMCache has
 one object group per chunk when `separate_object_groups` is off (the
@@ -658,6 +701,11 @@ The trace format on its own, for programs that read or write object-level
 traces without the simulator. `cachesim` re-exports it as `cachesim::trace`,
 so every `cachesim::trace::*` item path from earlier releases still resolves.
 
+`TraceEntry` is `#[non_exhaustive]`: a struct literal or `..base` outside the
+crate does not compile (E0639), and a pattern needs `..` (E0638). Build one
+with `TraceEntry::new(timestamp, obj_id, obj_size)` and assign the other
+fields.
+
 The trace functions and `TraceReader`'s iterator now return
 `cachetrace::Error` (`cachesim::trace::Error`), not `cachesim::Error`.
 
@@ -859,6 +907,7 @@ theoretical upper bounds when evaluating online policies.
 | Command     | Description                                                  |
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
+| `mrc`       | Sweep cache sizes: one simulation per size, as a table and CSV |
 | `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, or Qwen-Bailian) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
@@ -910,6 +959,10 @@ cachesim simulate -t trace.parquet -c 64M oracle -p belady
 
 # Run a size-aware optimal simulation
 cachesim simulate -t trace.parquet -c 64M oracle -p belady-size
+
+# Sweep cache sizes (one simulation per size, one after another)
+cachesim mrc -t trace.parquet -s 64M,128M,1G --csv mrc.csv segcache -p fifo
+cachesim mrc -t trace.parquet -s 64M,128M,1G oracle -p belady
 
 # Fill in next_access_vtime (needed by the oracle engine for CSV imports)
 cachesim annotate -i trace.parquet -o annotated.parquet
@@ -1043,6 +1096,39 @@ cachesim gen sequential -o punch.parquet --op del --start 1 --stride 2 --count 1
     --size 4096 --size 1048576
 ```
 
+### `mrc` options
+
+```
+-t, --trace <PATH>         Parquet trace file (required)
+-s, --sizes <SIZES>        Comma-separated cache sizes with K/M/G suffixes (required)
+    --csv <PATH>           Also write the curve as CSV
+```
+
+The engine subcommands and their options are the ones `simulate` takes. The
+table on stdout has `hit_rate`, `miss_rate`, `hits`, `misses` and
+`insert_failures` for each size. The CSV columns are
+`cache_size,hit_rate,miss_rate,requests,hits,misses,inserts,insert_failures,deletes,skipped`.
+
+The CSV may not be the trace file. It is written to a temporary file and
+replaces `--csv` only when every size has finished, so a failed sweep leaves
+an existing file as it was.
+
+Before the first simulation, `mrc` refuses a segcache size that is not a
+nonzero multiple of `--segment-size`, and a cuckoo size smaller than
+`--item-size`. Other engine errors, such as too many segments, stop the sweep
+at the size that causes them.
+
+With segcache's default `--hash-power 16` the hash table holds at most 65,536
+objects. Once it is full, inserts fail and a larger cache raises the hit rate
+very little. If `insert_failures` is nonzero, run again with a larger
+`--hash-power`. If the count does not change, the inserts fail for another
+reason: objects larger than a segment or a cuckoo item slot, too few segments,
+or `-p none` with a full cache.
+
+Segcache with `fifo` or `random` eviction, and cuckoo, give slightly different
+hit counts from run to run when the cache is smaller than the working set. The
+oracle gives the same result every time.
+
 ### Simulate options
 
 Shared options (before the engine subcommand):
@@ -1057,7 +1143,7 @@ Shared options (before the engine subcommand):
 ```
 -p, --policy <POLICY>      Eviction policy [default: fifo]
 -s, --segment-size <N>     Segment size in bytes [default: 1048576]
-    --hash-power <N>       Hash table buckets = 2^N [default: 16]
+    --hash-power <N>       Hash table holds at most 2^N objects [default: 16]
     --default-ttl <SECS>   Default TTL, 0 = none [default: 0]
     --max-obj-size <N>     Skip objects larger than N bytes [default: 1048576]
     --admission-ratio <F>  S3-FIFO admission-pool ratio [default: 0.10]
