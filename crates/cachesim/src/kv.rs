@@ -10,7 +10,7 @@ use std::path::Path;
 
 use cachetrace::{Op, TraceEntry, TraceWriter};
 use kvtrace::output::plan_output;
-use kvtrace::{Geometry, ObjectMapper, RequestReader, StateLayout, StateMode};
+use kvtrace::{Geometry, ObjectMapper, Prefill, RequestReader, StateLayout, StateMode};
 
 use crate::Error;
 
@@ -28,30 +28,30 @@ pub struct ExpandSummary {
     pub requests: usize,
     /// Distinct object ids.
     pub objects: usize,
-    /// Ids written at more than one size. With the combined state layout a
-    /// chunk's id is written with and without a state snapshot at different
-    /// sizes. That is an artefact of kvtrace's simplified hybrid sizing:
-    /// LMCache writes every chunk object of a hybrid model at one size (see
-    /// the `kvtrace::objects` docs). Zero for dense and MLA models.
+    /// Ids written at more than one size. [`ObjectMapper`] writes every id
+    /// at one size, so this is 0; it is counted from the rows as a check.
     pub multi_size_objects: usize,
 }
 
 /// Expand a request trace into an object-level trace.
 ///
-/// Each request becomes the rows of its objects ([`ObjectMapper::objects`]),
-/// in request order and, within a request, in prefix order. Every row is a
+/// Each request becomes the rows of its objects ([`ObjectMapper::objects_with`]
+/// with [`Prefill::of`] the request: a hybrid model's snapshots fall where
+/// its scheduler steps would end if it computed its chunks from the first,
+/// with no hit in the remote store), in request order and, within a
+/// request, in prefix order. Every row is a
 /// GET (`op = 1`) at the request's timestamp with a null `ttl`; a serving
 /// engine reads each prefix chunk and stores it on a miss, so writes in a
 /// replay come from the replayer's fill on miss. `next_access_vtime` is the
 /// row index of the next row with the same `obj_id`, or -1.
 ///
-/// `obj_size` is the size of this request's write of the object. With the
-/// combined state layout one id is written with and without a state
-/// snapshot, so its rows can carry two sizes (an artefact of the simplified
-/// hybrid sizing; LMCache uses one size). The count of such ids is
-/// [`ExpandSummary::multi_size_objects`] and `kvtrace.multi_size_objects`.
-/// The object has no key, so `key_size` is null and `value_size` equals
-/// `obj_size`.
+/// `obj_size` is the object's size, the same on every row of an id (with
+/// the combined layout a hybrid chunk object holds its recurrent pages
+/// whether or not they hold a snapshot). The count of ids written at more
+/// than one size is [`ExpandSummary::multi_size_objects`] and
+/// `kvtrace.multi_size_objects`, 0 by construction. The object has no key,
+/// so `key_size` is null and `value_size` equals `obj_size`.
+///
 /// Whether a later write replaces a stored object depends on the store's
 /// write rule (SET or insert-if-absent; see the `kvtrace::objects` docs). A
 /// replay with the object-level engines fills on a miss and keeps the
@@ -82,11 +82,10 @@ pub fn expand_to_parquet(
     let output = output.as_ref();
     let reader = RequestReader::open(input)?;
     let chunk_tokens = reader.chunk_tokens();
-    let mapper = ObjectMapper::new(geometry, u64::from(chunk_tokens))?;
     if let Some(tiers) = reader.tiers() {
         let g = &tiers.geometry;
         if !g.sizes_match(geometry)? {
-            let shard = mapper.sharding();
+            let shard = geometry.sharding()?;
             let describe = |ranks, kv, tp, mla, state, mode: StateMode, layout: StateLayout| {
                 format!(
                     "{ranks} objects per chunk of {kv} KV bytes per token each (tp {tp}, mla \
@@ -120,6 +119,7 @@ pub fn expand_to_parquet(
             )));
         }
     }
+    let mapper = ObjectMapper::new(geometry, u64::from(chunk_tokens))?;
     let max = mapper.max_object_size();
     if max > u64::from(u32::MAX) {
         return Err(Error::InvalidFormat(format!(
@@ -139,7 +139,7 @@ pub fn expand_to_parquet(
     for req in reader {
         let req = req?;
         requests += 1;
-        for o in mapper.objects(&req.chunks)? {
+        for o in mapper.objects_with(&req.chunks, Prefill::of(&req))? {
             let e = sizes.entry(o.obj_id).or_insert((o.size, false));
             e.1 |= e.0 != o.size;
             next_access.push(o.obj_id);
@@ -176,7 +176,7 @@ pub fn expand_to_parquet(
         let mut row = 0usize;
         for req in RequestReader::open(input)? {
             let req = req?;
-            for o in mapper.objects(&req.chunks)? {
+            for o in mapper.objects_with(&req.chunks, Prefill::of(&req))? {
                 let next = *next_access.get(row).ok_or_else(changed)?;
                 // Checked against max_object_size() above.
                 let size = o.size as u32;
@@ -302,6 +302,20 @@ fn object_metadata(
         "kvtrace.state_layout",
         none_without_state(geometry.state_layout.as_str()),
     );
+    if let Some(block) = mapper.block_tokens() {
+        // Hybrid models only, so dense and MLA footers keep their keys.
+        set("kvtrace.block_tokens", block.to_string());
+        set(
+            "kvtrace.state_bytes_per_object",
+            mapper.state_size().to_string(),
+        );
+        set(
+            "kvtrace.max_num_batched_tokens",
+            mapper
+                .max_num_batched_tokens()
+                .map_or("none".to_string(), |b| b.to_string()),
+        );
+    }
     set(
         "kvtrace.mla_first_rank_only",
         if sizes.mla { "True" } else { "False" }.to_string(),
@@ -488,40 +502,57 @@ mod tests {
     fn hybrid_tp() {
         let mut g = Geometry::new(ModelSizes::explicit(10, 1000));
         g.tp = 2;
+        g.state_layout = StateLayout::Combined;
         let (summary, rows, meta) = expand(&g);
-        use ObjectKind::{Kv, KvWithState};
         let mut expect: Vec<(u64, u32)> = Vec::new();
-        let mut both = |b, s, kind, size| expect.extend((0..2).map(|r| (id(b, s, kind, r), size)));
-        // The last full chunk of each request carries the state:
-        // (2560 + 1000) / 2 = 1780 per rank.
-        both(0, 0, Kv, 1280);
-        both(0, 1, KvWithState, 1780);
-        both(0, 0, Kv, 1280);
-        both(0, 1, Kv, 1280); // the same ids as request 0's state-carrying write
-        both(1, 0, Kv, 1280);
-        both(1, 1, KvWithState, 1780);
-        both(3, 0, Kv, 1280);
-        both(3, 1, KvWithState, 1780);
-        both(4, 0, Kv, 1280);
-        both(4, 1, KvWithState, 1780);
+        let mut both = |b, s| expect.extend((0..2).map(|r| (id(b, s, ObjectKind::Kv, r), 1780)));
+        // Combined: every chunk object holds the KV and the state bytes,
+        // (2560 + 1000) / 2 = 1780 per rank, with or without a snapshot.
+        for (b, s) in [
+            (0, 0),
+            (0, 1),
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (3, 0),
+            (3, 1),
+            (4, 0),
+            (4, 1),
+        ] {
+            both(b, s);
+        }
         let got: Vec<(u64, u32)> = rows.iter().map(|r| (r.obj_id, r.obj_size)).collect();
         assert_eq!(got, expect);
         let next: Vec<i64> = rows.iter().map(|r| r.next_access_vtime).collect();
         let mut want = vec![-1i64; 20];
         want[..4].copy_from_slice(&[4, 5, 6, 7]);
         assert_eq!(next, want);
-        // 8 chunks x 2 ranks; chunk (0, 1) is written with and without state.
+        // 8 chunks x 2 ranks, each at one size.
         assert_eq!(summary.objects, 16);
-        assert_eq!(summary.multi_size_objects, 2);
-        assert_eq!(meta["kvtrace.multi_size_objects"], "2");
-        assert_eq!(meta["kvtrace.state_mode"], "per-request");
+        assert_eq!(summary.multi_size_objects, 0);
+        assert_eq!(meta["kvtrace.multi_size_objects"], "0");
+        assert_eq!(meta["kvtrace.state_mode"], "steps");
+        // Explicit sizes: the 256-token chunk is one block, and the default
+        // budget is 2 x 256 - 1.
+        assert_eq!(meta["kvtrace.max_num_batched_tokens"], "511");
+        assert_eq!(meta["kvtrace.block_tokens"], "256");
+        assert_eq!(meta["kvtrace.state_bytes_per_object"], "500");
         assert_eq!(meta["kvtrace.state_layout"], "combined");
         assert_eq!(meta["kvtrace.state_tp_divisor"], "2");
 
+        // The budget given is recorded.
+        g.max_num_batched_tokens = Some(2048);
+        let (_, _, meta) = expand(&g);
+        assert_eq!(meta["kvtrace.max_num_batched_tokens"], "2048");
+
         // Separate per-chunk state: each chunk is KV rank 0, 1, state rank 0, 1.
+        // Outside steps no budget is recorded.
         g.state_layout = StateLayout::Separate;
         g.state_mode = StateMode::PerChunk;
-        let (_, rows, _) = expand(&g);
+        let (_, rows, meta) = expand(&g);
+        assert_eq!(meta["kvtrace.max_num_batched_tokens"], "none");
+        assert_eq!(meta["kvtrace.state_layout"], "separate");
         assert_eq!(rows.len(), 40);
         for chunk in rows.chunks(4) {
             let fields: Vec<(u64, u64, u32)> = chunk
@@ -569,6 +600,95 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, [(1, 1), (1, 4), (2, 3), (2, -1), (1, 5), (1, -1)]);
+    }
+
+    /// Qwen3-Next-80B at tp 1 (block 544; see kvtrace's
+    /// `lmcache_layout_by_hand`), on requests that share a prefix and end at
+    /// different chunks, with 544- and 1,088-token chunks, both layouts, and
+    /// the default and an 8,192-token budget. No id is written at two sizes.
+    /// Sizes: KV 24,576 B/token x chunk; recurrent pages 39,794,688 per
+    /// chunk whatever its length.
+    ///
+    /// Default budget (2 x 544 - 1): every chunk carries a snapshot, so the
+    /// separate layout writes a state object after every chunk. Budget
+    /// 8,192 (15 blocks): these prompts are shorter than one step, so a
+    /// snapshot falls only at each prompt's last block boundary when that
+    /// is a chunk end: the last chunk of [1, 2, 3], [1, 2] and [1, 2, 3, 4,
+    /// 5] (a 100-token tail holds no block), and not [1, 6] at 1,088-token
+    /// chunks, whose 600-token tail holds a block, so its last boundary
+    /// (2,720) is inside the partial chunk.
+    #[test]
+    fn hybrid_ids_have_one_size_at_a_valid_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |chunk_tokens: u32, tail: [u32; 4]| {
+            let input = dir.path().join(format!("req-{chunk_tokens}.parquet"));
+            let mut w = kvtrace::RequestWriter::create(&input, chunk_tokens, 5).unwrap();
+            let chunks: [&[u64]; 4] = [&[1, 2, 3], &[1, 2], &[1, 2, 3, 4, 5], &[1, 6]];
+            for (i, (c, t)) in chunks.iter().zip(tail).enumerate() {
+                let tokens = c.len() as u32 * chunk_tokens + t;
+                let r = kvtrace::Request::new(i as i64, i as u64, tokens, 0, c.to_vec());
+                w.write(&r).unwrap();
+            }
+            w.finish().unwrap();
+            input
+        };
+        let sizes =
+            ModelSizes::from_config_file(fixture("models/qwen3-next-80b-a3b.json"), None).unwrap();
+        let run = |input: &Path, g: &Geometry| {
+            let out = dir.path().join("out.parquet");
+            let s = expand_to_parquet(input, &out, g, 4).unwrap();
+            let rows: Vec<(u64, u64, u32)> = TraceReader::open(&out)
+                .unwrap()
+                .map(|r| {
+                    r.map(|r| {
+                        let (chunk, slot, _) = kvtrace::obj_id_fields(r.obj_id);
+                        (chunk, slot, r.obj_size)
+                    })
+                })
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut by_id: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
+            for &(chunk, slot, size) in &rows {
+                by_id.entry((chunk, slot)).or_default().push(size);
+            }
+            assert_eq!(s.multi_size_objects, 0);
+            for (id, sizes) in &by_id {
+                assert!(sizes.iter().all(|&x| x == sizes[0]), "{id:?}: {sizes:?}");
+            }
+            // Chunk 1 is in every request's prefix.
+            assert_eq!(by_id[&(1, 0)].len(), 4);
+            rows
+        };
+        const STATE: u32 = 39_794_688;
+        let every: Vec<u64> = vec![1, 2, 3, 1, 2, 1, 2, 3, 4, 5, 1, 6];
+        for (chunk_tokens, tail) in [(544u32, [0, 100, 0, 300]), (1088, [0, 100, 0, 600])] {
+            let input = write(chunk_tokens, tail);
+            let kv = chunk_tokens * 24_576;
+            for budget in [None, Some(8192)] {
+                let mut g = Geometry::new(sizes.clone());
+                g.max_num_batched_tokens = budget;
+                assert_eq!(g.state_layout, StateLayout::Separate);
+                let rows = run(&input, &g);
+                let state: Vec<u64> = rows
+                    .iter()
+                    .filter(|r| r.1 == 1)
+                    .inspect(|r| assert_eq!(r.2, STATE))
+                    .map(|r| r.0)
+                    .collect();
+                let want = match (budget, chunk_tokens) {
+                    (None, _) => every.clone(),
+                    (Some(_), 544) => vec![3, 2, 5, 6],
+                    (Some(_), _) => vec![3, 2, 5],
+                };
+                assert_eq!(state, want, "{chunk_tokens} {budget:?}");
+                assert!(rows.iter().filter(|r| r.1 == 0).all(|r| r.2 == kv));
+
+                g.state_layout = StateLayout::Combined;
+                let rows = run(&input, &g);
+                assert_eq!(rows.len(), 12);
+                assert!(rows.iter().all(|r| r.1 == 0 && r.2 == kv + STATE));
+            }
+        }
     }
 
     /// A version 2 file expands to rows for its suffixes, and only with a

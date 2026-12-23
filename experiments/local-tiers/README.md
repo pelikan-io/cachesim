@@ -520,8 +520,7 @@ Relative change from zero duration, one instance, GPU off:
 | synthetic | slow, pins not held | −1.4% | −1.9% | −1.9% | −2.0% | +3.8% |
 
 With the GPU off and pins held, duration raises local hits on conversation
-and toolagent and lowers the first-round EXISTS and GET, which is the
-opposite of the direction the design gives for A1. On conversation the
+and toolagent and lowers the first-round EXISTS and GET. On conversation the
 direction depends on the pin choice: with pins released at arrival,
 `local_chunks` falls by 2.8% at prefill+decode. On toolagent with one instance,
 releasing the pins reduces the rise there from 4.4% to 0.55%. A pinned

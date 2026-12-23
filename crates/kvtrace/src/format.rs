@@ -221,8 +221,12 @@ pub struct TiersGeometry {
 
 impl TiersGeometry {
     /// The recorded form of `geometry`. Errors if [`Geometry::sharding`]
-    /// does.
+    /// does, or if the model has recurrent state: the local tiers do not
+    /// model hybrid models (`kv tiers` refuses them too), and these fields
+    /// do not record what sizes a hybrid model's objects (its block size,
+    /// recurrent pages per chunk and step budget).
     pub fn from_geometry(geometry: &Geometry) -> Result<Self, Error> {
+        refuse_state(geometry.sizes.state_bytes_per_sequence)?;
         let sharding = geometry.sharding()?;
         Ok(Self {
             model: geometry.model_name.clone(),
@@ -244,9 +248,12 @@ impl TiersGeometry {
     /// [`ObjectMapper::new`](crate::ObjectMapper::new). The config fields that
     /// are not recorded (`attention_heads`, `state_heads`, `state_conv_dim`,
     /// `hybrid_pages` and the layer counts) are
-    /// `None`. Errors if [`Geometry::sharding`] does, or if it gives another
-    /// `ranks` or `kv_bytes_per_token_per_rank` than the recorded ones.
+    /// `None`. Errors if `state_bytes_per_sequence` is not 0 (see
+    /// [`from_geometry`](Self::from_geometry)), if [`Geometry::sharding`]
+    /// does, or if it gives another `ranks` or `kv_bytes_per_token_per_rank`
+    /// than the recorded ones.
     pub fn to_geometry(&self) -> Result<Geometry, Error> {
+        refuse_state(self.state_bytes_per_sequence)?;
         let mut sizes =
             ModelSizes::explicit(self.kv_bytes_per_token, self.state_bytes_per_sequence);
         sizes.mla = self.mla;
@@ -271,17 +278,25 @@ impl TiersGeometry {
 
     /// Whether `geometry` gives every chunk the same objects at the same
     /// sizes as the recorded one. The model name, revision and config hash
-    /// are not compared, nor are the state mode and layout when there is no
-    /// recurrent state. Errors if either geometry's sharding does.
+    /// are not compared, nor are the state mode and layout, which have no
+    /// effect without recurrent state. A `geometry` with recurrent state
+    /// does not match. Errors if [`to_geometry`](Self::to_geometry) does or
+    /// if `geometry`'s sharding does.
     pub fn sizes_match(&self, geometry: &Geometry) -> Result<bool, Error> {
         let (a, b) = (self.to_geometry()?.sharding()?, geometry.sharding()?);
-        Ok(
-            (a.ranks, a.kv_per_token, a.state) == (b.ranks, b.kv_per_token, b.state)
-                && (a.state == 0
-                    || (self.state_mode, self.state_layout)
-                        == (geometry.state_mode, geometry.state_layout)),
-        )
+        Ok((a.ranks, a.kv_per_token, a.state) == (b.ranks, b.kv_per_token, b.state))
     }
+}
+
+fn refuse_state(state_bytes_per_sequence: u64) -> Result<(), Error> {
+    if state_bytes_per_sequence == 0 {
+        return Ok(());
+    }
+    Err(Error::InvalidFormat(format!(
+        "kvtrace: {KEY_TIERS_PREFIX}geometry for a model with recurrent state \
+         ({state_bytes_per_sequence} state bytes per sequence) is not supported: the local \
+         tiers do not model hybrid models"
+    )))
 }
 
 /// The `kvtrace.tiers.*` footer metadata of a version 2 file: the filter's
@@ -424,12 +439,13 @@ impl TiersMetadata {
             )));
         }
         let state_mode = match req("geometry.state_mode")?.as_str() {
+            "steps" => StateMode::Steps,
             "per-request" => StateMode::PerRequest,
             "per-chunk" => StateMode::PerChunk,
             v => {
                 return Err(Error::InvalidFormat(format!(
-                    "kvtrace: {KEY_TIERS_PREFIX}geometry.state_mode {v:?} is not per-request \
-                     or per-chunk"
+                    "kvtrace: {KEY_TIERS_PREFIX}geometry.state_mode {v:?} is not steps, \
+                     per-request or per-chunk"
                 )))
             }
         };
@@ -1895,7 +1911,6 @@ mod tests {
         t.geometry.mla = true;
         t.geometry.state_mode = StateMode::PerChunk;
         t.geometry.state_layout = StateLayout::Separate;
-        t.geometry.state_bytes_per_sequence = 5;
         // An MLA model has one storing rank at any tp, so tp and ranks differ.
         t.geometry.tp = 4;
         t.geometry.ranks = 1;
@@ -1905,6 +1920,23 @@ mod tests {
         let kv: BTreeMap<String, String> = t.to_metadata().into_iter().collect();
         assert_eq!(kv["kvtrace.tiers.geometry.model_config_sha256"], "ff");
         assert_eq!(TiersMetadata::from_metadata(&kv).unwrap(), t);
+        t.geometry.state_mode = StateMode::Steps;
+        let kv: BTreeMap<String, String> = t.to_metadata().into_iter().collect();
+        assert_eq!(kv["kvtrace.tiers.geometry.state_mode"], "steps");
+        assert_eq!(TiersMetadata::from_metadata(&kv).unwrap(), t);
+
+        // A footer that records recurrent state is refused: these keys do
+        // not hold what sizes a hybrid model's objects.
+        t.geometry.mla = false;
+        t.geometry.tp = 2;
+        t.geometry.ranks = 2;
+        t.geometry.kv_bytes_per_token_per_rank = 2048;
+        assert!(TiersMetadata::from_metadata(&t.to_metadata().into_iter().collect()).is_ok());
+        t.geometry.state_bytes_per_sequence = 80;
+        let err = TiersMetadata::from_metadata(&t.to_metadata().into_iter().collect())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recurrent state (80 state bytes"), "{err}");
     }
 
     #[test]
@@ -1989,10 +2021,8 @@ mod tests {
         assert_eq!(TiersGeometry::from_geometry(&g).unwrap(), want);
 
         g.sizes.mla = false;
-        g.sizes.state_bytes_per_sequence = 80;
         let want = TiersGeometry {
             mla: false,
-            state_bytes_per_sequence: 80,
             ranks: 8,
             kv_bytes_per_token_per_rank: 512,
             ..want
@@ -2003,11 +2033,22 @@ mod tests {
             TiersGeometry::from_geometry(&t.to_geometry().unwrap()).unwrap(),
             want
         );
+
+        // A model with recurrent state is refused in both directions.
+        g.sizes.state_bytes_per_sequence = 80;
+        let err = TiersGeometry::from_geometry(&g).unwrap_err().to_string();
+        assert!(err.contains("recurrent state (80 state bytes"), "{err}");
+        let t = TiersGeometry {
+            state_bytes_per_sequence: 80,
+            ..want
+        };
+        assert!(t.to_geometry().is_err());
+        assert!(t.sizes_match(&g).is_err());
     }
 
     #[test]
     fn sizes_match_compares_object_sizes() {
-        let mut g = Geometry::new(ModelSizes::explicit(4096, 80));
+        let mut g = Geometry::new(ModelSizes::explicit(4096, 0));
         g.tp = 2;
         let t = TiersGeometry::from_geometry(&g).unwrap();
         let matches = |change: &dyn Fn(&mut Geometry)| {
@@ -2020,23 +2061,20 @@ mod tests {
         assert!(matches(&|g| g.model_name = Some("other".into())));
         assert!(matches(&|g| g.sizes.kv_heads = Some(8)));
         assert!(!matches(&|g| g.sizes.kv_bytes_per_token = 4098));
-        assert!(!matches(&|g| g.sizes.state_bytes_per_sequence = 82));
         assert!(!matches(&|g| g.tp = 1));
-        // The same per-rank KV and state from twice the ranks.
+        // The same per-rank KV from twice the ranks.
         assert!(!matches(&|g| {
             g.tp = 4;
             g.sizes.kv_bytes_per_token = 8192;
-            g.sizes.state_bytes_per_sequence = 160;
         }));
-        assert!(!matches(&|g| g.state_mode = StateMode::PerChunk));
-        assert!(!matches(&|g| g.state_layout = StateLayout::Separate));
+        // A geometry with recurrent state never matches a recorded one.
+        assert!(!matches(&|g| g.sizes.state_bytes_per_sequence = 82));
 
         // Without state, its mode and layout do not change any object.
-        let mut dense = Geometry::new(ModelSizes::explicit(4096, 0));
-        let t = TiersGeometry::from_geometry(&dense).unwrap();
-        dense.state_mode = StateMode::PerChunk;
-        dense.state_layout = StateLayout::Separate;
-        assert!(t.sizes_match(&dense).unwrap());
+        assert!(matches(&|g| {
+            g.state_mode = StateMode::PerChunk;
+            g.state_layout = StateLayout::Separate;
+        }));
     }
 
     /// The writer refuses metadata the reader would refuse.

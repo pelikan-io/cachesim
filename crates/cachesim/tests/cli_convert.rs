@@ -45,10 +45,11 @@ fn run(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
 }
 
 /// Qwen3-Next-80B at TP 1 needs 544-token chunks (a multiple of its
-/// 544-token block); a Mooncake trace converted at 544 expands without a
-/// chunk-length warning, and one converted at 256 is told to use 544.
+/// 544-token block); a Mooncake trace converted at 544 expands to KV and
+/// recurrent-state objects of the sizes in the README, and one converted at
+/// 256 is refused with the length to use.
 #[test]
-fn kv_expand_warning_follows_the_mooncake_chunk_length() {
+fn kv_expand_of_a_hybrid_follows_the_mooncake_chunk_length() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let trace = concat!(
@@ -59,7 +60,7 @@ fn kv_expand_warning_follows_the_mooncake_chunk_length() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/models/qwen3-next-80b-a3b.json"
     );
-    for (chunk, warned) in [("544", false), ("256", true)] {
+    for (chunk, valid) in [("544", true), ("256", false)] {
         let req = format!("req{chunk}.parquet");
         let (ok, err) = run(
             d,
@@ -91,14 +92,23 @@ fn kv_expand_warning_follows_the_mooncake_chunk_length() {
                 "1",
             ],
         );
-        assert!(ok, "{err}");
-        assert_eq!(err.contains("warning: chunk_tokens"), warned, "{err}");
-        if warned {
+        assert_eq!(ok, valid, "{err}");
+        let out = d.join(format!("obj{chunk}.parquet"));
+        if valid {
+            let mut sizes: Vec<u32> = TraceReader::open(&out)
+                .unwrap()
+                .map(|e| e.unwrap().obj_size)
+                .collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            assert_eq!(sizes, [13_369_344, 39_794_688]);
+        } else {
             assert!(
                 err.contains("is not a multiple of 544")
                     && err.contains("convert -f mooncake --chunk-tokens 544"),
                 "{err}"
             );
+            assert!(!out.exists());
         }
     }
 }
@@ -128,9 +138,9 @@ fn convert_mooncake_refuses_an_odd_chunk_length() {
 }
 
 /// `kv tiers` refuses hybrid models, so a filtered file is refused for one.
-/// The error is about the geometry, with no chunk length advice before it.
+/// The error is about the geometry and not about the chunk length.
 #[test]
-fn kv_expand_of_a_filtered_trace_gives_no_chunk_length_warning() {
+fn kv_expand_of_a_filtered_trace_reports_the_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let trace = concat!(
@@ -152,6 +162,6 @@ fn kv_expand_of_a_filtered_trace_gives_no_chunk_length_warning() {
     let (ok, err) = run(d, &[&expand[..], &["--model-config", cfg]].concat());
     assert!(!ok, "{err}");
     assert!(err.contains("was filtered for"), "{err}");
-    assert!(!err.contains("warning: chunk_tokens"), "{err}");
+    assert!(!err.contains("is not a multiple of"), "{err}");
     assert!(!d.join("o.parquet").exists());
 }

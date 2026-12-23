@@ -267,14 +267,66 @@ pub fn simulate_segcache(
 // Cuckoo-cache simulation
 // ---------------------------------------------------------------------------
 
+/// Bytes of cuckoo-cache's per-item header (keyvalue's `TINY_ITEM_HDR_SIZE`,
+/// which cuckoo-cache does not re-export). The builder requires an item size
+/// above it.
+pub const CUCKOO_ITEM_HEADER_SIZE: usize = 6;
+
+/// The `max_displace` of [`CuckooConfig::default`] and of cuckoo-cache's
+/// builder.
+pub const CUCKOO_DEFAULT_MAX_DISPLACE: usize = 2;
+
+/// The deepest `max_displace` the CLI runs without a warning. Displacement
+/// runs when all of an insert's candidate slots are occupied, which can
+/// happen in a cache with free slots. It searches an occupant's up to three
+/// other slots per level (fewer when hashes collide), depth first, so on a
+/// full cache each level beyond this makes the run about 3 times slower. A
+/// very large depth can also overflow the stack.
+pub const CUCKOO_MAX_QUIET_DISPLACE: usize = 6;
+
+/// Check that cuckoo-cache can build a cache of `nitem` slots of `item_size`
+/// bytes. [`simulate_cuckoo`] calls it before it builds the cache (after it
+/// opens the trace), because the builder panics on these configurations. A
+/// refusal is an `InvalidInput` error. The check does not test that the
+/// memory is available: a total below `isize::MAX` bytes can still fail to
+/// allocate.
+pub fn check_cuckoo_config(nitem: usize, item_size: usize) -> std::io::Result<()> {
+    let refuse = |m: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, m));
+    if item_size <= CUCKOO_ITEM_HEADER_SIZE {
+        return refuse(format!(
+            "item size {item_size} is not above cuckoo-cache's \
+             {CUCKOO_ITEM_HEADER_SIZE}-byte item header"
+        ));
+    }
+    if nitem == 0 {
+        return refuse(format!(
+            "a cuckoo cache needs at least one item slot of {item_size} bytes; nitem is 0"
+        ));
+    }
+    if nitem
+        .checked_mul(item_size)
+        .is_none_or(|total| total > isize::MAX as usize)
+    {
+        return refuse(format!(
+            "{nitem} items of {item_size} bytes exceed the largest allocation (isize::MAX bytes)"
+        ));
+    }
+    Ok(())
+}
+
 /// Parameters for a cuckoo-cache simulation run.
 #[derive(Debug, Clone)]
 pub struct CuckooConfig {
-    /// Number of item slots in the cache.
+    /// Number of item slots in the cache; at least 1.
     pub nitem: usize,
-    /// Fixed byte size per item slot (must accommodate key + value + metadata).
+    /// Fixed byte size per item slot, above [`CUCKOO_ITEM_HEADER_SIZE`]. An
+    /// object fits when the header, its 8-byte key and its value do.
     pub item_size: usize,
-    /// Maximum displacement chain depth before eviction.
+    /// Maximum displacement depth before eviction. When all of an insert's
+    /// candidate slots are occupied, which can happen in a cache with free
+    /// slots, it searches the occupant's up to three other slots per level,
+    /// depth first, so on a full cache each level costs about 3 times the
+    /// one before. A very large depth can overflow the stack.
     pub max_displace: usize,
     /// Eviction policy.
     pub eviction: CuckooPolicy,
@@ -292,7 +344,7 @@ impl Default for CuckooConfig {
         Self {
             nitem: 65_536,
             item_size: 64,
-            max_displace: 16,
+            max_displace: CUCKOO_DEFAULT_MAX_DISPLACE,
             eviction: CuckooPolicy::Random,
             default_ttl: 0,
             max_ttl: 2_592_000, // 30 days
@@ -302,11 +354,15 @@ impl Default for CuckooConfig {
 }
 
 /// Run a cache simulation by replaying `trace_path` against cuckoo-cache.
+/// A configuration [`check_cuckoo_config`] refuses is an `Error::Io` of kind
+/// `InvalidInput`.
 pub fn simulate_cuckoo(
     trace_path: impl AsRef<Path>,
     config: &CuckooConfig,
 ) -> Result<SimResult, Error> {
     let reader = TraceReader::open(trace_path)?;
+
+    check_cuckoo_config(config.nitem, config.item_size)?;
 
     let mut cache = CuckooCache::builder()
         .nitem(config.nitem)
@@ -832,6 +888,77 @@ mod tests {
         assert_eq!(result.misses, 1);
         assert_eq!(result.hits, 1);
         assert!((result.hit_rate() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cuckoo_max_displace_defaults_to_2() {
+        assert_eq!(CuckooConfig::default().max_displace, 2);
+        assert_eq!(CUCKOO_DEFAULT_MAX_DISPLACE, 2);
+    }
+
+    /// `check_cuckoo_config` agrees with the cuckoo-cache builder, which
+    /// panics where the check refuses, so a change of a limit in the crate
+    /// in either direction fails here.
+    #[test]
+    fn the_cuckoo_check_agrees_with_the_builder() {
+        let sizes = (0..=16).flat_map(|item_size| [(0, item_size), (1, item_size), (3, item_size)]);
+        for (nitem, item_size) in sizes.chain([
+            (usize::MAX, 7),
+            (usize::MAX / 7 + 1, 7),
+            (isize::MAX as usize / 7 + 1, 7),
+        ]) {
+            let built = std::panic::catch_unwind(|| {
+                CuckooCache::builder()
+                    .nitem(nitem)
+                    .item_size(item_size)
+                    .build();
+            });
+            assert_eq!(
+                check_cuckoo_config(nitem, item_size).is_ok(),
+                built.is_ok(),
+                "{nitem} {item_size}"
+            );
+        }
+        // The largest cache of 64-byte items below the bound. The builder
+        // would try to allocate it, so only the check runs.
+        assert!(check_cuckoo_config(isize::MAX as usize / 64, 64).is_ok());
+    }
+
+    #[test]
+    fn cuckoo_refuses_a_configuration_the_builder_panics_on() {
+        let (_dir, path) = write_synthetic_trace(&[row(0, 1, 8, -1, None)]);
+        for (nitem, item_size, text) in [
+            (1024, 0, "item size 0 is not above"),
+            (1024, CUCKOO_ITEM_HEADER_SIZE, "item size 6 is not above"),
+            (0, 64, "at least one item slot"),
+            (usize::MAX, 64, "exceed the largest allocation"),
+            (
+                isize::MAX as usize / 64 + 1,
+                64,
+                "exceed the largest allocation",
+            ),
+        ] {
+            let config = CuckooConfig {
+                nitem,
+                item_size,
+                ..Default::default()
+            };
+            match simulate_cuckoo(&path, &config) {
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+                    assert!(e.to_string().contains(text), "{nitem} {item_size}: {e}");
+                }
+                other => panic!("{nitem} {item_size}: {other:?}"),
+            }
+        }
+        // The smallest accepted item holds no object; the insert fails.
+        let config = CuckooConfig {
+            nitem: 1,
+            item_size: CUCKOO_ITEM_HEADER_SIZE + 1,
+            ..Default::default()
+        };
+        let r = simulate_cuckoo(&path, &config).unwrap();
+        assert_eq!((r.misses, r.insert_failures), (1, 1));
     }
 
     #[test]
