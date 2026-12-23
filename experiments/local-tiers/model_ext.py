@@ -17,7 +17,15 @@ completes before the next arrives and the model is the design's (and
 tiers_model's) exactly. Queueing is not modelled: when pins and reservations
 leave no evictable entry, the GPU goes over capacity and `gpu_overcommit`
 counts it. With hold_pins=False (a diagnostic), the CPU pins end after the
-request's loads, at arrival, as they do at zero duration.
+request's loads, at arrival, as they do at zero duration. With
+pin_stores=True (a diagnostic for A5), the CPU pins end after the request's
+stores instead of before them, so a store cannot evict the request's own CPU
+hits; the design (and hold_pins=True) releases them before the stores.
+
+Diagnostic counters, taken at each arrival before the lookup: `first_in_gpu`
+and `first_in_cpu` count requests whose first chunk is in the routed
+instance's GPU or CPU tier; `load_over_cpu` counts requests that load more
+chunks than the CPU tier holds.
 
 A5, finite remote. With remote_chunks set, the remote is an LRU of that many
 chunks: the remote lookup reads the prefix without changing recency, each GET
@@ -105,8 +113,13 @@ class Instance:
 class ExtModel:
     def __init__(self, router, n, seed, gpu, cpu, disk,
                  prefill_rate=None, decode_rate=None, remote_chunks=None,
-                 chunk_tokens=common.CHUNK_TOKENS, hold_pins=True, exists_touches=False):
+                 chunk_tokens=common.CHUNK_TOKENS, hold_pins=True, exists_touches=False,
+                 pin_stores=False):
         self.hold_pins = hold_pins
+        self.pin_stores = pin_stores
+        self.first_in_gpu = 0
+        self.first_in_cpu = 0
+        self.load_over_cpu = 0
         self.exists_touches = exists_touches
         self.r = tm.Router(router, n, seed)
         self.ct, self.cpu_cap = chunk_tokens, cpu
@@ -144,7 +157,7 @@ class ExtModel:
 
     def _complete(self, k, c, Lc, stored, present, need):
         inst = self.inst[k]
-        if self.hold_pins:
+        if self.hold_pins and not self.pin_stores:
             _unpin(inst.cpu_pins, c[:Lc])
         for x in stored:
             inst.cpu.insert(x, inst.cpu_pins)
@@ -153,6 +166,8 @@ class ExtModel:
             else:
                 inst.disk.insert(x)
             self.remote.put(x)
+        if self.hold_pins and self.pin_stores:
+            _unpin(inst.cpu_pins, c[:Lc])
         if inst.gpu.cap:
             inst.gpu_reserved -= need
             _unpin(inst.gpu_pins, present)
@@ -176,6 +191,9 @@ class ExtModel:
         self.per_instance[k] += 1
         inst = self.inst[k]
         gpu, cpu, disk = inst.gpu, inst.cpu, inst.disk
+        if c:
+            self.first_in_gpu += c[0] in gpu.d
+            self.first_in_cpu += c[0] in cpu.d
         G = min(gpu.prefix(c), n, max(T - 1, 0) // self.ct)
         present, need = [], 0
         if gpu.cap:
@@ -212,6 +230,8 @@ class ExtModel:
         stored = c[L + r:]
         if self.cpu_cap and (loads > self.cpu_cap or len(stored) > self.cpu_cap):
             self.overflow += 1
+        if self.cpu_cap and loads > self.cpu_cap:
+            self.load_over_cpu += 1
         self.local_chunks += L
         self.gpu_skip_chunks += g
         self.chunks_out += n - L

@@ -68,6 +68,7 @@ def ceiling(chunks):
 
 def with_bytes(cnt):
     out = dict(cnt)
+    out["exists_total"] = cnt["exists"] + cnt["exists2"]
     out["get_bytes"] = cnt["get"] * CHUNK_BYTES
     out["put_bytes"] = cnt["put"] * CHUNK_BYTES
     out["get_tib"] = round(out["get_bytes"] / 2**40, 2)

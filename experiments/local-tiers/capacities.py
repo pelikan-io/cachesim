@@ -7,15 +7,16 @@ non-torch memory, divided by the KV bytes per token, rounded down to whole
 16-token blocks.
 
 - Total memory: 79.19 GiB for an H100 80 GB and 139.8 GiB for an H200 141 GB.
-  These are the totals vLLM's memory-profiling log line commonly shows for
-  those cards; they were not read from a device here.
+  Both are assumed: no source is cited for them, and they were not read from
+  a device.
 - Weights: 16,381,549,654 bytes, `totalFileSize` of Qwen/Qwen3-8B at revision
   b968826d9c46dd6066d109eabc6255188de91218 on the Hugging Face API (BF16,
   8,190,735,360 parameters).
 - 4 GiB of non-KV memory is an assumption. vLLM measures it by profiling.
 - KV bytes per token: 2 x 36 layers x 8 KV heads x 128 x 2 bytes = 147,456.
 
-Prints `name,tokens,chunks` lines; run.sh reads them.
+run.py imports the constants. Run as a script, it prints `name,tokens,chunks`
+lines.
 """
 
 GIB = 2**30

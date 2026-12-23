@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate every T7 table: experiments/local-tiers/run.sh DATA_DIR [STAGE...]
+# Regenerate every local-tier table: experiments/local-tiers/run.sh DATA_DIR [STAGE...]
 #
 # DATA_DIR is a directory outside the repository. The three Mooncake traces
 # are downloaded into DATA_DIR/mooncake at the pinned commit if absent, and
@@ -9,17 +9,36 @@
 set -euo pipefail
 
 MOONCAKE_COMMIT=7edef3e44903c6414ce0ad900871b7caec9c05dd
-HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
+ROOT="$(cd "$HERE/../.." && pwd -P)"
 DATA="${1:?usage: run.sh DATA_DIR [STAGE...]}"
 shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
-  STAGES=(prepare examples controls sweep gpu instances a1 a5 a5x diag summary)
+  STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
+          diag sizes summary)
 fi
 
-case "$(cd "$(dirname "$DATA")" 2>/dev/null && pwd)/" in
-  "$ROOT"/*) echo "DATA_DIR must be outside the repository" >&2; exit 1 ;;
+# The absolute physical path DATA_DIR names, without creating anything: the
+# deepest existing ancestor resolved with pwd -P, then the components that do
+# not exist yet. A missing component of "." or ".." is refused.
+resolve() {
+  local p="$1" rest="" b
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  while [ ! -d "$p" ]; do
+    b="$(basename "$p")"
+    case "$b" in .|..) return 1 ;; esac
+    rest="/$b$rest"
+    p="$(dirname "$p")"
+  done
+  p="$(cd "$p" && pwd -P)" || return 1
+  printf '%s%s\n' "${p%/}" "$rest"
+}
+if ! DATA="$(resolve "$DATA")"; then
+  echo "DATA_DIR: cannot resolve the path" >&2; exit 1
+fi
+case "$DATA/" in
+  "$ROOT"/*) echo "DATA_DIR must be outside the repository: $DATA" >&2; exit 1 ;;
 esac
 
 mkdir -p "$DATA/mooncake"
