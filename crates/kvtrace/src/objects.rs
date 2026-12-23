@@ -72,7 +72,7 @@
 //! * A separate state object holding the null block's bytes. With two or
 //!   more blocks per chunk, LMCache tests a chunk for null on all its
 //!   blocks (`lmcache_driven_transfer.py:1141-1150`) and only then keeps
-//!   the last block (`1152`, `downsample_and_stage_block_ids` at
+//!   the last block (`1152-1154`, `downsample_and_stage_block_ids` at
 //!   `177-251`). When a step ends inside a chunk, on a block boundary that
 //!   is not the chunk's end, and the step that completes the chunk does
 //!   not end at its end, that interior block is real and the last is null

@@ -655,7 +655,7 @@ Not modelled:
 - Separate state objects that hold the null block's bytes. With two or more
   blocks per chunk, LMCache tests a chunk for null on all its blocks
   (`lmcache_driven_transfer.py:1141-1150`) and then keeps only the last
-  (`1152`). When a step ends inside a chunk, on a block boundary that is not
+  (`1152-1154`). When a step ends inside a chunk, on a block boundary that is not
   the chunk's end, and the next step completes the chunk without ending at
   its end, the interior block is real and the last is null, so LMCache
   stores a state object copied from the null block and its lookup counts it
