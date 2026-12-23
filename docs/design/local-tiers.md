@@ -1,6 +1,8 @@
 # Local cache tiers in front of the remote KV store
 
-Status: design, not implemented. Tracks GitHub issue #16 (task CACHESIM-56).
+Status: partly implemented. `crates/kvtrace/src/tiers.rs` has the tiers and
+steps 2 to 8 for one instance; the routers, format version 2 and the CLI are
+not implemented. Tracks GitHub issue #16.
 
 `convert -f mooncake` followed by `kv expand` sends every request's full-chunk
 prefix to the remote store. A serving engine first serves what it can from

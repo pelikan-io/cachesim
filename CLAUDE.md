@@ -44,6 +44,7 @@ crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chu
 crates/kvtrace/src/bailian.rs    Qwen-Bailian JSON lines → request trace (dense prefix-keyed chunk ids, session_id from parent_chat_id)
 crates/kvtrace/src/source.rs     Converter input checks (regular, uncompressed) and the hashing reader
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename
+crates/kvtrace/src/tiers.rs      Local tiers of one instance (docs/design/local-tiers.md): LruTier (insert-if-absent, pin set), GpuTier, TierCapacities (bytes → chunks, hybrid refused), LocalTiers::serve (steps 2-8) → Served; std only, no I/O
 crates/kvtrace/src/hf.rs         Hugging Face config.json fetch + cache (feature `hf-fetch`, default on)
 crates/kvtrace/tests/fixtures/   Mooncake and Qwen-Bailian traces, model configs (incl. DeepSeek-V3), a pyarrow-written request trace
 crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Error, `pub use cachetrace as trace`, `pub use kvtrace`
