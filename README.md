@@ -1321,14 +1321,16 @@ fails when both are full, which happens before every slot is used.
 Without `--hash-power`, the power is the smallest N with 2^N >= cache size /
 64, from 16 to 35: a table with at least one slot per 64 bytes of heap. The
 power rounds up, so the table takes between an eighth and a quarter of the
-cache size (more below 4 MiB, where the power stays at 16). 16 MiB gives 18,
+cache size (more below 2 MiB, because the power is at least 16). 16 MiB gives 18,
 64 MiB 20, 1 GiB 24 and 64 GiB 30, an 8 GiB table. 35 covers the largest heap
 segcache's locations can address: 2^18 - 2 segments of 8 MiB, just under
 2 TiB. The table is allocated and zeroed when the cache is built, so all of it
-is resident memory even when the trace fills little of the heap. To simulate a
-large cache on a machine without that much memory, give a smaller
-`--hash-power`. Traces of objects under about 100 bytes can still fill the
-table; the warning says so, and a larger `--hash-power` fixes it.
+is resident memory even when the trace fills little of the heap. A smaller
+`--hash-power` reduces this. On Linux segcache also makes the whole heap
+resident when the cache is built, so the machine needs memory for the full
+cache size; on macOS heap pages become resident as objects are written.
+Traces of objects under about 100 bytes can still fill the table; the warning
+says so, and a `--hash-power` one to four steps larger fixes it.
 
 `simulate` prints the power on stderr with `(derived from the cache size)` or
 `(--hash-power)`. When inserts fail, `simulate` and `mrc` print a warning on

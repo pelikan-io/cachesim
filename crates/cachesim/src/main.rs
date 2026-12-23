@@ -654,8 +654,8 @@ enum Engine {
         segment_size: i32,
 
         /// Hash table power: the table holds at most 2^N objects and takes
-        /// 2^(N+3) bytes. [default: derived from the cache size, the smallest
-        /// N with 2^N >= cache size / 64, from 16 to 35]. A given power is 7 to 40
+        /// 2^(N+3) bytes. N is 7 to 40. [default: derived from the cache size,
+        /// the smallest N with 2^N >= cache size / 64, from 16 to 35]
         #[arg(long, value_parser = clap::value_parser!(u8).range(7..=40))]
         hash_power: Option<u8>,
 

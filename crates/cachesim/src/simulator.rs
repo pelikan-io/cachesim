@@ -56,7 +56,7 @@ pub struct SimConfig {
 pub const MIN_DEFAULT_HASH_POWER: u8 = 16;
 
 /// Largest hash power [`default_hash_power`] returns. Segcache's locations
-/// address at most [`MAX_SEGCACHE_SEGMENTS`] segments of 8 MiB, just under
+/// address at most 2^18 - 2 segments of 8 MiB, just under
 /// 2 TiB (2^41 bytes); 2^41 / 64 is 2^35.
 pub const MAX_DEFAULT_HASH_POWER: u8 = 35;
 
@@ -77,28 +77,30 @@ pub fn default_hash_power(cache_size: usize) -> u8 {
 
 /// The most segments a segcache heap can have (segcache's
 /// `Location::MAX_SEGMENTS`, which is private).
-pub const MAX_SEGCACHE_SEGMENTS: usize = (1 << 18) - 2;
+const MAX_SEGCACHE_SEGMENTS: usize = (1 << 18) - 2;
 
 /// Check that segcache can build a heap of `cache_size` bytes in segments of
 /// `segment_size` bytes. [`simulate_segcache`] calls it before it builds the
 /// cache, because segcache allocates the hash table before it checks the heap.
-pub fn check_segcache_heap(cache_size: usize, segment_size: i32) -> Result<(), String> {
+/// A refusal is an `InvalidInput` error.
+pub fn check_segcache_heap(cache_size: usize, segment_size: i32) -> std::io::Result<()> {
+    let refuse = |m: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, m));
     let seg = match usize::try_from(segment_size) {
-        Ok(seg) if seg > 0 && seg.is_multiple_of(8) => seg,
+        Ok(seg) if seg >= 16 && seg.is_multiple_of(8) => seg,
         _ => {
-            return Err(format!(
-                "segment size {segment_size} is not a positive multiple of 8"
+            return refuse(format!(
+                "segment size {segment_size} is not a multiple of 8 of at least 16"
             ))
         }
     };
     if cache_size == 0 || !cache_size.is_multiple_of(seg) {
-        return Err(format!(
+        return refuse(format!(
             "cache size {cache_size} is not a nonzero multiple of the segment size {seg}"
         ));
     }
     let segments = cache_size / seg;
     if segments > MAX_SEGCACHE_SEGMENTS {
-        return Err(format!(
+        return refuse(format!(
             "cache size {cache_size} has {segments} segments of {seg} bytes, more than \
              segcache's limit of {MAX_SEGCACHE_SEGMENTS}; use a larger segment size"
         ));
@@ -199,8 +201,7 @@ pub fn simulate_segcache(
 ) -> Result<SimResult, Error> {
     let reader = TraceReader::open(trace_path)?;
 
-    check_segcache_heap(config.cache_size, config.segment_size)
-        .map_err(|m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m))?;
+    check_segcache_heap(config.cache_size, config.segment_size)?;
     let cache = Segcache::builder()
         .heap_size(config.cache_size)
         .segment_size(config.segment_size)
@@ -515,9 +516,10 @@ mod tests {
             ),
             (1000, 64, "is not a nonzero multiple of the segment size"),
             (0, 64, "is not a nonzero multiple of the segment size"),
-            (1000, 100, "is not a positive multiple of 8"),
-            (1024, 0, "is not a positive multiple of 8"),
-            (1024, -8, "is not a positive multiple of 8"),
+            (1000, 100, "is not a multiple of 8 of at least 16"),
+            (1024, 8, "is not a multiple of 8 of at least 16"),
+            (1024, 0, "is not a multiple of 8 of at least 16"),
+            (1024, -8, "is not a multiple of 8 of at least 16"),
         ] {
             let config = SimConfig {
                 cache_size,
@@ -536,6 +538,28 @@ mod tests {
             ..Default::default()
         };
         simulate_segcache(&path, &config).unwrap();
+    }
+
+    /// `check_segcache_heap` agrees with segcache's own checks, so a change
+    /// of a limit in segcache in either direction fails here.
+    #[test]
+    fn the_heap_check_agrees_with_segcache() {
+        let max = MAX_SEGCACHE_SEGMENTS;
+        let sizes = (1..=64).map(|seg| (seg as usize * 4, seg));
+        for (cache_size, segment_size) in
+            sizes.chain([(0, 64), (1000, 64), (max * 64, 64), ((max + 1) * 64, 64)])
+        {
+            let built = Segcache::builder()
+                .heap_size(cache_size)
+                .segment_size(segment_size)
+                .hash_power(7)
+                .build();
+            assert_eq!(
+                check_segcache_heap(cache_size, segment_size).is_ok(),
+                built.is_ok(),
+                "{cache_size} {segment_size}"
+            );
+        }
     }
 
     /// Distinct objects beyond the table's slots fail as `hash_table_full`;
