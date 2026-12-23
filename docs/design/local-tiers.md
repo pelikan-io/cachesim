@@ -734,14 +734,15 @@ kvtrace is 0.x, so the change takes a minor-version bump.
 
 What each consumer must do:
 
-- `kv expand` then `cachesim simulate`: `kv expand` reads through the new
+- `kv expand` then `cachesim simulate`: `kv expand` reads through the
   reader and maps whatever is in `chunks`. Object ids do not
   depend on position, so trimming does not change them.
   `KvObject::chunk_index` from `ObjectMapper::objects(&req.chunks)` is a
   position within the suffix; the prompt position is `local_chunks +
   chunk_index`. `kv expand` does not use it.
   `kv expand` compares its geometry with the one recorded under
-  `kvtrace.tiers.*` and refuses a version 2 file when they differ, because
+  `kvtrace.tiers.*` and refuses a version 2 file when they give different
+  objects or sizes, because
   the filter converted byte capacities with the recorded geometry.
   Every row stays a GET with fill on miss, which matches the remote's
   EXISTS-then-PUT sequence on a miss. On a hit inside the first
@@ -1000,8 +1001,8 @@ Each is reviewable alone, in this order.
   flags; README section; a summary on stderr (requests, chunks in, chunks
   out, local and GPU-skip counts, and the A6 count of requests whose store
   or load exceeded `cpu_chunks`).
-- T6 `kv expand`: refuse a version 2 file whose recorded geometry differs
-  from the one given; a test that a version 2 file expands to rows for the
+- T6 `kv expand`: refuse a version 2 file whose recorded geometry gives
+  other objects or sizes than the one given; a test that a version 2 file expands to rows for the
   suffix only; README text on the GET-byte overstatement for the first
   `gpu_skip_chunks` rows of a request.
 - T7 Validation run on the Mooncake traces: control equality, the CPU sweep

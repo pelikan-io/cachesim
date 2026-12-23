@@ -10,7 +10,7 @@ use std::path::Path;
 
 use cachetrace::{Op, TraceEntry, TraceWriter};
 use kvtrace::output::plan_output;
-use kvtrace::{Geometry, ObjectMapper, RequestReader};
+use kvtrace::{Geometry, ObjectMapper, RequestReader, StateLayout, StateMode};
 
 use crate::Error;
 
@@ -87,24 +87,36 @@ pub fn expand_to_parquet(
         let g = &tiers.geometry;
         if !g.sizes_match(geometry)? {
             let shard = mapper.sharding();
+            let describe = |ranks, kv, tp, mla, state, mode: StateMode, layout: StateLayout| {
+                format!(
+                    "{ranks} objects per chunk of {kv} KV bytes per token each (tp {tp}, mla \
+                     {mla}, {state} state bytes over all ranks, {}, {})",
+                    mode.as_str(),
+                    layout.as_str()
+                )
+            };
             return Err(Error::InvalidFormat(format!(
-                "kv expand: {} was filtered for {} ranks of {} KV bytes per token (model {}, tp \
-                 {}, state {} bytes, {}, {}); the geometry given has {} ranks of {} (tp {}, state \
-                 {} bytes, {}, {})",
+                "kv expand: {} was filtered for {}, model {}; the geometry given has {}",
                 input.display(),
-                g.ranks,
-                g.kv_bytes_per_token_per_rank,
+                describe(
+                    g.ranks,
+                    g.kv_bytes_per_token_per_rank,
+                    g.tp,
+                    g.mla,
+                    g.state_bytes_per_sequence,
+                    g.state_mode,
+                    g.state_layout
+                ),
                 g.model.as_deref().unwrap_or("not recorded"),
-                g.tp,
-                g.state_bytes_per_sequence,
-                g.state_mode.as_str(),
-                g.state_layout.as_str(),
-                shard.ranks,
-                shard.kv_per_token,
-                geometry.tp,
-                geometry.sizes.state_bytes_per_sequence,
-                geometry.state_mode.as_str(),
-                geometry.state_layout.as_str(),
+                describe(
+                    shard.ranks,
+                    shard.kv_per_token,
+                    geometry.tp,
+                    geometry.sizes.mla,
+                    geometry.sizes.state_bytes_per_sequence,
+                    geometry.state_mode,
+                    geometry.state_layout
+                ),
             )));
         }
     }
@@ -307,7 +319,7 @@ mod tests {
     use super::*;
     use cachetrace::TraceReader;
     use kvtrace::mooncake::{chunk_id, convert_mooncake, MooncakeOptions};
-    use kvtrace::{obj_id, ModelSizes, ObjectKind, StateLayout, StateMode};
+    use kvtrace::{obj_id, ModelSizes, ObjectKind};
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
     /// Copies of kvtrace's fixtures, so the packaged crate's tests have them.
@@ -603,8 +615,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("filtered for 2 ranks of 2048 KV bytes per token")
-                && err.contains("the geometry given has 1 ranks of 4096"),
+            err.contains("filtered for 2 objects per chunk of 2048 KV bytes per token each (tp 2")
+                && err.contains("the geometry given has 1 objects per chunk of 4096"),
             "{err}"
         );
         assert!(!out.exists());

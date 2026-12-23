@@ -421,9 +421,10 @@ A version 2 (filtered) request trace expands to rows for its `chunks` column
 only. `kv expand` refuses it unless the geometry given produces the same
 objects per chunk at the same sizes as the recorded one, because the filter
 converted byte capacities to chunks with that geometry; the model name is not
-compared. The engine does not load the first `gpu_skip_chunks` chunks of a
-request on a hit, but their rows are GETs like the others, so a simulation
-overstates the bytes read for them.
+compared. The engine does not load the first `gpu_skip_chunks` entries of
+`chunks` from the remote store, but their rows are GETs like the others, so a
+replayer that counts hit bytes overstates them. `cachesim simulate` reports
+hit and miss counts only.
 
 Objects (defaults follow LMCache v0.5.5):
 

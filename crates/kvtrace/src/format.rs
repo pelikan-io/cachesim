@@ -242,7 +242,8 @@ impl TiersGeometry {
 
     /// A [`Geometry`] with the recorded sizes, for
     /// [`ObjectMapper::new`](crate::ObjectMapper::new). The config fields that
-    /// are not recorded (layer, attention-head and hybrid page counts) are
+    /// are not recorded (`attention_heads`, `state_heads`, `state_conv_dim`,
+    /// `hybrid_pages` and the layer counts) are
     /// `None`. Errors if [`Geometry::sharding`] does, or if it gives another
     /// `ranks` or `kv_bytes_per_token_per_rank` than the recorded ones.
     pub fn to_geometry(&self) -> Result<Geometry, Error> {
