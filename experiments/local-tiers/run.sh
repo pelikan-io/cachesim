@@ -16,7 +16,7 @@ shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
   STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
-          diag sizes summary)
+          diag sizes summary a1c)
 fi
 
 # The absolute physical path DATA_DIR names, without creating anything: the

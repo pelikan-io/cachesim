@@ -1,0 +1,8 @@
+prediction,statement,rows,value,bound,held
+1,"GPU off, 1 and 4 instances, all traces, switch 2 on: |deviation| <= 0.3% at every W",126,-0.258% (toolagent 1x-gpuoff-cpu5G prefill W=8),0.3%,True
+2,"4 instances, W=1, GPU off and H100, all traces, switch 2 on: |deviation| <= 0.1%",18,0.001% (conversation 4x-rr-gpuoff-cpu5G prefill W=1),0.1%,True
+3,"toolagent 1x H100 prefill+decode, W unbounded: switch 2 on deviation <= half of off",2,"off 15.083%, on 16.844%",on <= 7.542%,False
+3,"toolagent 1x H100 slow, W unbounded: switch 2 on deviation <= half of off",2,"off 4.806%, on 15.413%",on <= 2.403%,False
+4a,"toolagent 1x H100 prefill+decode, switch 2 on: deviation >= 1% at W=8",1,0.112%,1%,False
+4b,"toolagent 1x H100 prefill+decode, switch 2 on: deviation non-decreasing in W within 0.05% per step",7,W=1: 0.0%; W=2: 0.003%; W=4: 0.002%; W=8: 0.112%; W=16: 1.818%; W=32: 12.859%; W=unbounded: 16.844%; largest fall 0.001% (W=2 to W=4),0.05%,True
+5,"H100, 1 and 4 instances, conversation and synthetic, switch 2 off and on: |deviation| <= 0.2% at every W",168,0.159% (synthetic 1x-gpuh100-cpu5G slow W=32) switch2=True,0.2%,True

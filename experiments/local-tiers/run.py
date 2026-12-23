@@ -23,6 +23,8 @@ tables go to results/ next to this file. Stages, in order:
              and loads larger than the CPU tier
   sizes      part 3 diagnostic: only requests up to a number of chunks
   summary    relative changes quoted in the doc, and the A1 load ratios
+  a1c        A1 with bounded concurrency (run_conc.py, model_conc.py); reads
+             the outputs of gpu and instances
 
 Every command run is also run through tiers_model.py; a run whose output
 differs from the model is reported in the `model_diffs` column and fails the
@@ -635,6 +637,11 @@ def summary(ctx):
     common.write_csv(os.path.join(RESULTS, "a1-load.csv"), load, list(load[0]))
 
 
+def a1c(ctx):
+    import run_conc
+    run_conc.stage(ctx.data)
+
+
 def a5_exists_touch(ctx):
     a5(ctx, exists_touches=True, csv_name="a5-exists-touch.csv")
 
@@ -648,7 +655,7 @@ def a5_pin_stores(ctx):
 STAGES = dict(prepare=prepare, examples=examples, controls=controls, sweep=sweep,
               cpugpu=cpugpu, gpu=gpu_stage, instances=instances, perinst=perinst, a1=a1,
               a1g=a1g, a5=a5, a5x=a5_exists_touch, a5p=a5_pin_stores, diag=diag, sizes=sizes,
-              summary=summary)
+              summary=summary, a1c=a1c)
 
 if __name__ == "__main__":
     stage, data, binary = sys.argv[1:4]
