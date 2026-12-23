@@ -512,7 +512,7 @@ mod tests {
                 // Keys are half the object, so charging the value alone would
                 // change the results.
                 e.key_size = Some(size / 2);
-                e.value_size = (op != Op::Get).then(|| size - e.key_size.unwrap());
+                e.value_size = (op != Op::Get || i % 2 == 0).then(|| size - e.key_size.unwrap());
                 e
             })
             .collect();

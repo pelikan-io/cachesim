@@ -306,8 +306,8 @@ pub struct TraceReader {
     metadata: BTreeMap<String, String>,
     current: Option<Columns>,
     row_idx: usize,
-    /// Set once a batch fails to decode; the iterator is exhausted afterwards
-    /// rather than skipping to the next row group and silently dropping rows.
+    /// Set once a batch fails to decode or a row breaks the size rule; the
+    /// iterator is exhausted afterwards rather than skipping to the next row group and silently dropping rows.
     failed: bool,
 }
 

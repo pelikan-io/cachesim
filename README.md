@@ -68,7 +68,7 @@ written before they existed) reads them as null.
 - A consumer that finds `value_size` null may use `obj_size` as an
   approximation of the value length, and should say that it does.
 
-What each importer writes:
+What each source writes:
 
 | Source | `key_size` | `value_size` |
 |--------|------------|--------------|
@@ -80,8 +80,8 @@ What each importer writes:
 | `cachesim annotate` | copied | copied |
 
 Both CSV importers fail when `key_size + value_size` is larger than
-`u32::MAX`. The simulator charges `obj_size` and does not read `key_size` or
-`value_size`.
+`u32::MAX`. The simulator charges `obj_size`; it uses `key_size` and
+`value_size` only for the size-rule check.
 
 Readers check a file against this schema:
 
@@ -674,6 +674,11 @@ so both have to be published to crates.io before it.
 The trace format on its own, for programs that read or write object-level
 traces without the simulator. `cachesim` re-exports it as `cachesim::trace`,
 so every `cachesim::trace::*` item path from earlier releases still resolves.
+
+`TraceEntry` is `#[non_exhaustive]`: a struct literal or `..base` outside the
+crate does not compile (E0639), and a pattern needs `..` (E0638). Build one
+with `TraceEntry::new(timestamp, obj_id, obj_size)` and assign the other
+fields.
 
 The trace functions and `TraceReader`'s iterator now return
 `cachetrace::Error` (`cachesim::trace::Error`), not `cachesim::Error`.
