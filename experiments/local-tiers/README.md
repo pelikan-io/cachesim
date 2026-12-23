@@ -92,11 +92,11 @@ where `m` is the number of chunks in the output `chunks` (`n - L`):
 - GET: `max(0, r - g)`;
 - PUT: `m - r`.
 
-The first round is the lookup's existence check on the chunks after the
-local hit. The second round happens when the hits span the CPU tier and the
-remote: LMCache's retrieve then checks the backends again for the chunks it
-will fetch (the design's `get_block_mapping`). A re-PUT (Part 6) is a PUT of a chunk the remote held before and has
-since evicted.
+The first round is the lookup's existence check on the chunks after the local
+hit. The second round happens when the hits span the CPU tier and the remote:
+LMCache's retrieve then checks the backends again for the chunks it will fetch
+(the design's `get_block_mapping`). A re-PUT (Part 6) is a PUT of a chunk the
+remote held before and has since evicted.
 
 `batched_exists` is the number of requests that ask the remote at all, which
 is the EXISTS count with a batched connector. GET and PUT bytes are the
@@ -243,11 +243,11 @@ than every trace's distinct chunks) the command gives exactly the ceiling.
 
 Conversation's curve has two steps. 1 to 5 GiB captures the shared first
 chunks; it then stays between 4.07% and 4.89% from 5 to 100 GiB, and rises
-from 200 GiB. Which requests the hits above 200 GiB come from was not
-checked; earlier turns of the same conversation are a guess. It is within 1% of its
+from 200 GiB. Which requests the hits above 200 GiB come from was not checked;
+earlier turns of the same conversation are a guess. It is within 1% of its
 ceiling at 8 TiB (0.9969 of it) and not at 4 TiB (0.9798). Toolagent is at
-half its ceiling by 5 GiB. Synthetic serves 0.23% at 5 GiB and needs about
-2 TiB to approach its ceiling.
+half its ceiling by 5 GiB. Synthetic serves 0.23% at 5 GiB and needs about 2
+TiB to approach its ceiling.
 
 Remote counts at three CPU sizes:
 
@@ -268,9 +268,9 @@ an unbounded remote. When the CPU tier holds a shared first chunk, most
 requests have `L > 0` and `r > g`, so most GETs are repeated in a second
 EXISTS round: at 5 GiB, 176,186 second-round EXISTS against 188,507 GETs on
 conversation and 164,216 against 221,367 on toolagent. Synthetic, with no
-first chunk most requests share, has 5. As a result the 5 GiB CPU tier alone raises conversation's
-EXISTS total from 222,921 to 376,356, while it lowers the first round from
-222,921 to 200,170.
+first chunk most requests share, has 5. As a result the 5 GiB CPU tier alone
+raises conversation's EXISTS total from 222,921 to 376,356, while it lowers
+the first round from 222,921 to 200,170.
 
 The design's real-trace check (conversation; 0, 1, 5, 20 GiB; GPU off):
 `local_chunks` is 0, 12,947, 22,751 and 24,181, rising with capacity, and the
@@ -310,16 +310,17 @@ Step 5 then writes to the CPU only chunks from `max(Lc, G)` on, and step 6
 only chunks the remote lacks; `c[0]` is in the remote after the first request.
 So once `c[0]` is evicted from the CPU tier, nothing writes it back. It is
 evicted when at least as many chunks as the tier holds are written into it
-between two lookups of `c[0]`. Later chunks of the shared prefix are evicted
-by slightly smaller bursts. With the GPU off, `G = 0`, the next load writes
+between two lookups of `c[0]`. A later chunk of the shared prefix can be
+evicted by a smaller burst (`c[1]` at a largest write of 141 chunks, in the
+request-size rows below). With the GPU off, `G = 0`, the next load writes
 `c[0]` back, and the tier recovers after each eviction. `c[0]` was in the
 CPU at lookup for 11,393 of 12,031 conversation requests with the GPU off and
 for 11 with the H100 (toolagent 20,345 against 19).
 
 The condition is therefore a CPU tier no larger than the largest burst of
-chunks written into it between two lookups of the shared prefix. The CPU sweep with
-the H100 on shows it (`cpu-gpu.csv`; one instance; EXISTS is the total over
-both rounds):
+chunks written into it between two lookups of the shared prefix. The CPU sweep
+with the H100 on shows it (`cpu-gpu.csv`; one instance; EXISTS is the total
+over both rounds):
 
 | Trace | CPU | CPU chunks | local_chunks, GPU off | local_chunks, H100 | EXISTS, GPU off | EXISTS, H100 | GET, GPU off | GET, H100 |
 |-------|-----|------------|-----------------------|--------------------|-----------------|--------------|--------------|-----------|
@@ -347,14 +348,14 @@ both rounds):
 
 On conversation every request looks up `c[0]`, so the burst between two
 lookups is what one request writes: at most 490 chunks (`max_cpu_write` in
-`request-size.csv`). The
-collapse holds at 15 GiB (426 chunks) and is gone at 20 GiB (568 chunks). On
-toolagent, four first chunks share one CPU tier, so requests with the other
-prefixes also write between two lookups of a given prefix; the collapse is
-partial at 20 and 30 GiB, and `local_chunks` with the H100 is 268,304 against
-277,899 with the GPU off at 50 GiB and equal at 100 GiB. Synthetic has no prefix that
-most requests share, and with the H100 its CPU hits stay close to the GPU-off
-values at every size (the largest gap is at 50 GiB: 14,975 against 16,168).
+`request-size.csv`). The collapse holds at 15 GiB (426 chunks) and is gone at
+20 GiB (568 chunks). On toolagent, four first chunks share one CPU tier, so
+requests with the other prefixes also write between two lookups of a given
+prefix; the collapse is partial at 20 and 30 GiB, and `local_chunks` with the
+H100 is 268,304 against 277,899 with the GPU off at 50 GiB and equal at 100
+GiB. Synthetic has no prefix that most requests share, and with the H100 its
+CPU hits stay close to the GPU-off values at every size (the largest gap is at
+50 GiB: 14,975 against 16,168).
 
 The same condition, tested by request size (`request-size.csv`; one
 instance, 5 GiB; the trace restricted to requests of at most N chunks; run
@@ -557,13 +558,13 @@ At prefill+decode the CPU hits come back on conversation (22 to 24,048 with
 one instance, 174 to 17,657 with four), and the cause is the held CPU pins,
 not the GPU. With one instance `c[0]` is in the GPU at 12,021 of 12,031
 arrivals; a GPU of 400,000 chunks, which never evicts and never overcommits,
-gives the same 24,048 (`a1-gpu-noevict.csv`, and 17,657 with four
-instances); releasing the CPU pins at arrival gives 102 (four instances: 118
-instead of 17,657). The same holds at slow: the never-evicting GPU gives
-24,288 against 24,146 with one instance and 24,272 against 24,272 with four. With pins held, `c[0]` stays pinned
-in the CPU tier while any request that hit it is in flight; it is in the CPU
-tier at 12,021 of the 12,031 arrivals (`first_in_cpu`), so after the first
-requests it is not evicted.
+gives the same 24,048 (`a1-gpu-noevict.csv`, and 17,657 with four instances);
+releasing the CPU pins at arrival gives 102 (four instances: 118 instead of
+17,657). The same holds at slow: the never-evicting GPU gives 24,288 against
+24,146 with one instance and 24,272 against 24,272 with four. With pins held,
+`c[0]` stays pinned in the CPU tier while any request that hit it is in
+flight; it is in the CPU tier at 12,021 of the 12,031 arrivals
+(`first_in_cpu`), so after the first requests it is not evicted.
 
 On toolagent both causes contribute, and how much each gives depends on
 the setting and the instance count (`a1.csv`, `a1-gpu-noevict.csv`):
@@ -691,9 +692,10 @@ Inferred from reading the model, and supported by the diagnostics:
   GPU-held prefix ageing out of an LRU remote when EXISTS does not refresh
   it), supported by the pinned-stores rows and the EXISTS-refresh variant.
 
-Read in the LMCache v0.5.5 and vLLM v0.31.0 source and not run: that LMCache would show the same collapse; that it releases CPU pins
-before the store; that it cannot complete a load larger than the free CPU
-tier; and how vLLM's GPU cache admits and evicts blocks.
+Read in the LMCache v0.5.5 and vLLM v0.31.0 source and not run: that LMCache
+would show the same collapse; that it releases CPU pins before the store; that
+it cannot complete a load larger than the free CPU tier; and how vLLM's GPU
+cache admits and evicts blocks.
 
 Not measured: anything about a real deployment. No vLLM, LMCache or remote
 store was run. The GPU capacities and the prefill and decode rates are
@@ -741,16 +743,15 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 ```
 
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
-builds `cachesim` with `cargo build --release`, and runs the stages
-`prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x
-a5p diag sizes summary` (RUNTIME_PLACEHOLDER). A subset of stages runs
-with `run.sh DATA STAGE...`, given what each reads: every stage after
-`examples` needs `prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs of
-`gpu` and `instances`; `perinst` reads those of `instances`; and `summary`
-reads the tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The
-data directory is refused if it resolves to the repository or a path inside
-it, compared by inode as well as by name, so a path that differs only in
-letter case is refused too. Every `cachesim` command line is appended to `DATA/commands.log`. The
-tables are rewritten in `experiments/local-tiers/results/`;
-`git diff experiments/local-tiers/results` is empty when the numbers
-reproduce.
+builds `cachesim` with `cargo build --release`, and runs the stages `prepare
+examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
+sizes summary` (RUNTIME_PLACEHOLDER). A subset of stages runs with `run.sh
+DATA STAGE...`, given what each reads: every stage after `examples` needs
+`prepare`; `a1`, `a5`, `a5x` and `a5p` read the outputs of `gpu` and
+`instances`; `perinst` reads those of `instances`; and `summary` reads the
+tables of `prepare`, `sweep`, `gpu`, `a1`, `a5` and `a5x`. The data directory
+is refused if it resolves to the repository or a path inside it, compared by
+inode as well as by name, so a path that differs only in letter case is
+refused too. Every `cachesim` command line is appended to `DATA/commands.log`.
+The tables are rewritten in `experiments/local-tiers/results/`; `git diff
+experiments/local-tiers/results` is empty when the numbers reproduce.
