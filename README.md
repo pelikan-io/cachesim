@@ -699,8 +699,9 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   the chunks that reach the remote store, the local hit `L`, the GPU skip
   `g`, and the GPU, CPU and remote prefix hits. **`TierCapacities::from_config()`**
   converts a **`TierConfig`** (GPU tokens, CPU and disk bytes) to chunks with
-  a `Geometry` and refuses hybrid geometry. **`LruTier`** and **`GpuTier`**
-  are the tiers themselves. Routers, the version 2 file format and a CLI
+  a `Geometry` and refuses hybrid geometry. `cpu()`, `disk()` and
+  `gpu()` return the tiers (**`LruTier`**, **`GpuTier`**) for reading their
+  contents. Routers, the version 2 file format and a CLI
   are not implemented yet.
 - **`hf::fetch_config()`** — return a model's `config.json`, from the cache or
   downloaded. Built with the `hf-fetch` feature (default on).

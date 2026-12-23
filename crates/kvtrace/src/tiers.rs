@@ -39,7 +39,7 @@ struct Node {
     id: u64,
     prev: usize,
     next: usize,
-    /// In the pin set: not evictable until [`LruTier::unpin_all`].
+    /// In the pin set: not evictable until `unpin_all`.
     pinned: bool,
     /// On the parked list rather than the main list (see [`LruTier`]).
     parked: bool,
@@ -76,7 +76,7 @@ pub(crate) enum Insert {
 /// the tier already holds leaves it where it is (answers 2 and 3 of the
 /// design document).
 ///
-/// A pin set ([`pin`](Self::pin), [`unpin_all`](Self::unpin_all)) makes its
+/// A pin set (`pin`, `unpin_all`) makes its
 /// ids unevictable, including ids inserted after they were pinned. Eviction
 /// takes the least recent entry that is not pinned; an insert into a full
 /// tier with no such entry is declined.
@@ -88,7 +88,7 @@ pub(crate) enum Insert {
 /// intrusive list. A pinned entry that eviction passes over is moved to a
 /// second ("parked") list, so the next eviction does not scan it again; the
 /// parked entries were the least recent when parked and stay ahead of the
-/// main list, so [`unpin_all`](Self::unpin_all) puts the parked list back in
+/// main list, so `unpin_all` puts the parked list back in
 /// front of the main list unchanged. Its cost is proportional to the largest
 /// pin set the tier has had.
 #[derive(Debug, Clone)]
@@ -221,7 +221,7 @@ impl LruTier {
     }
 
     /// Add `id` to the pin set. It is not evictable until
-    /// [`unpin_all`](Self::unpin_all), whether the tier holds it now or
+    /// `unpin_all`, whether the tier holds it now or
     /// inserts it later.
     pub(crate) fn pin(&mut self, id: u64) {
         if self.pins.insert(id) {
@@ -327,7 +327,7 @@ impl LruTier {
 
 /// vLLM's GPU prefix cache, in whole chunks (approximation A3 of the design
 /// document). A capacity of 0 is off: it holds nothing and
-/// [`update`](Self::update) does nothing.
+/// `update` does nothing.
 #[derive(Debug, Clone)]
 pub struct GpuTier {
     lru: LruTier,
