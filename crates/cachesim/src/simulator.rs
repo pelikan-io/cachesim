@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use cuckoo_cache::CuckooCache;
-use segcache::Segcache;
+use segcache::{Segcache, SegcacheError};
 
 use crate::oracle::{OracleCache, OraclePolicy};
 use crate::trace::{Op, TraceReader};
@@ -35,11 +35,13 @@ use crate::{CuckooPolicy, Error, SegcachePolicy};
 /// Parameters for a simulation run.
 #[derive(Debug, Clone)]
 pub struct SimConfig {
-    /// Total cache heap size in bytes.
+    /// Total cache heap size in bytes. When changing it, set `hash_power` to
+    /// [`default_hash_power`]`(cache_size)` too.
     pub cache_size: usize,
     /// Segment size in bytes (segcache granularity).
     pub segment_size: i32,
-    /// Hash table power – the table holds at most 2^`hash_power` objects.
+    /// Hash table power: the table has 2^`hash_power` slots, one per object,
+    /// and takes 2^(`hash_power` + 3) bytes. See [`default_hash_power`].
     pub hash_power: u8,
     /// Eviction policy.
     pub eviction: SegcachePolicy,
@@ -50,12 +52,72 @@ pub struct SimConfig {
     pub max_obj_size: u32,
 }
 
+/// Smallest hash power [`default_hash_power`] returns.
+pub const MIN_DEFAULT_HASH_POWER: u8 = 16;
+
+/// Largest hash power [`default_hash_power`] returns. Segcache's locations
+/// address at most 2^18 - 2 segments of 8 MiB, just under
+/// 2 TiB (2^41 bytes); 2^41 / 64 is 2^35.
+pub const MAX_DEFAULT_HASH_POWER: u8 = 35;
+
+/// The hash power for a segcache heap of `cache_size` bytes: the smallest
+/// power whose table holds `cache_size / 64` objects, clamped to
+/// [`MIN_DEFAULT_HASH_POWER`]..=[`MAX_DEFAULT_HASH_POWER`].
+///
+/// A table of power N has 2^N slots (2^(N - 3) buckets of eight 8-byte
+/// slots), so it holds at most 2^N objects and takes 2^(N + 3) bytes: between
+/// an eighth and a quarter of the heap's size when the rule is not clamped.
+/// Each key may use a slot in one of two buckets; an insert fails when both
+/// are full, which can happen before every slot is used.
+pub fn default_hash_power(cache_size: usize) -> u8 {
+    let objects = (cache_size / 64) as u64;
+    let power = objects.next_power_of_two().trailing_zeros();
+    power.clamp(MIN_DEFAULT_HASH_POWER as u32, MAX_DEFAULT_HASH_POWER as u32) as u8
+}
+
+/// The most segments a segcache heap can have (segcache's
+/// `Location::MAX_SEGMENTS`, which is private).
+const MAX_SEGCACHE_SEGMENTS: usize = (1 << 18) - 2;
+
+/// Check that segcache can build a heap of `cache_size` bytes in segments of
+/// `segment_size` bytes. [`simulate_segcache`] calls it before it builds the
+/// cache, because segcache allocates the hash table before it checks the heap.
+/// A refusal is an `InvalidInput` error.
+pub fn check_segcache_heap(cache_size: usize, segment_size: i32) -> std::io::Result<()> {
+    let refuse = |m: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, m));
+    let seg = match usize::try_from(segment_size) {
+        Ok(seg) if seg >= 16 && seg.is_multiple_of(8) => seg,
+        _ => {
+            return refuse(format!(
+                "segment size {segment_size} is not a multiple of 8 of at least 16"
+            ))
+        }
+    };
+    if cache_size == 0 || !cache_size.is_multiple_of(seg) {
+        return refuse(format!(
+            "cache size {cache_size} is not a nonzero multiple of the segment size {seg}"
+        ));
+    }
+    let segments = cache_size / seg;
+    if segments > MAX_SEGCACHE_SEGMENTS {
+        return refuse(format!(
+            "cache size {cache_size} has {segments} segments of {seg} bytes, more than \
+             segcache's limit of {MAX_SEGCACHE_SEGMENTS}; use a larger segment size"
+        ));
+    }
+    Ok(())
+}
+
+/// `cache_size` is 64 MiB and `hash_power` is
+/// `default_hash_power(cache_size)`, which is 20. A caller that changes
+/// `cache_size` keeps power 20 unless it sets `hash_power` too.
 impl Default for SimConfig {
     fn default() -> Self {
+        let cache_size = 64 * 1024 * 1024; // 64 MiB
         Self {
-            cache_size: 64 * 1024 * 1024, // 64 MiB
-            segment_size: 1024 * 1024,    // 1 MiB
-            hash_power: 16,
+            cache_size,
+            segment_size: 1024 * 1024, // 1 MiB
+            hash_power: default_hash_power(cache_size),
             eviction: SegcachePolicy::Fifo,
             default_ttl: 0,
             max_obj_size: 1024 * 1024, // 1 MiB
@@ -75,6 +137,10 @@ pub struct SimResult {
     pub misses: u64,
     pub inserts: u64,
     pub insert_failures: u64,
+    /// The part of `insert_failures` where the hash table had no free slot for
+    /// the key (segcache's `HashTableInsertEx`); a larger hash power reduces
+    /// it. Always 0 for the other engines.
+    pub hash_table_full: u64,
     pub deletes: u64,
     /// Requests skipped because `obj_size > max_obj_size`.
     pub skipped: u64,
@@ -88,6 +154,19 @@ impl SimResult {
             return 0.0;
         }
         self.hits as f64 / lookups as f64
+    }
+
+    /// Count one segcache insert by its outcome.
+    fn count_segcache_insert(&mut self, outcome: Result<(), SegcacheError>) {
+        match outcome {
+            Ok(()) => self.inserts += 1,
+            Err(e) => {
+                self.insert_failures += 1;
+                if e == SegcacheError::HashTableInsertEx {
+                    self.hash_table_full += 1;
+                }
+            }
+        }
     }
 
     /// Miss rate (`1.0 − hit_rate`).
@@ -105,6 +184,7 @@ impl std::fmt::Display for SimResult {
         writeln!(f, "  hit rate:        {:.4}%", self.hit_rate() * 100.0)?;
         writeln!(f, "  inserts:         {}", self.inserts)?;
         writeln!(f, "  insert failures: {}", self.insert_failures)?;
+        writeln!(f, "    hash table:    {}", self.hash_table_full)?;
         writeln!(f, "  deletes:         {}", self.deletes)?;
         write!(f, "  skipped:         {}", self.skipped)
     }
@@ -121,6 +201,7 @@ pub fn simulate_segcache(
 ) -> Result<SimResult, Error> {
     let reader = TraceReader::open(trace_path)?;
 
+    check_segcache_heap(config.cache_size, config.segment_size)?;
     let cache = Segcache::builder()
         .heap_size(config.cache_size)
         .segment_size(config.segment_size)
@@ -165,20 +246,16 @@ pub fn simulate_segcache(
             cache.delete(&key);
             result.deletes += 1;
         } else if op.is_write() {
-            match cache.insert(&key, value, None, ttl) {
-                Ok(()) => result.inserts += 1,
-                Err(_) => result.insert_failures += 1,
-            }
+            let inserted = cache.insert(&key, value, None, ttl);
+            result.count_segcache_insert(inserted);
         } else {
             // Read / demand-fetch: lookup, insert on miss.
             if cache.get(&key).is_some() {
                 result.hits += 1;
             } else {
                 result.misses += 1;
-                match cache.insert(&key, value, None, ttl) {
-                    Ok(()) => result.inserts += 1,
-                    Err(_) => result.insert_failures += 1,
-                }
+                let inserted = cache.insert(&key, value, None, ttl);
+                result.count_segcache_insert(inserted);
             }
         }
     }
@@ -406,6 +483,124 @@ mod tests {
         }
         w.finish().unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn default_hash_power_holds_a_64_byte_object_per_64_bytes() {
+        // Lower bound: 4 MiB / 64 is 2^16, and anything smaller stays at 16.
+        assert_eq!(default_hash_power(0), MIN_DEFAULT_HASH_POWER);
+        assert_eq!(default_hash_power(1 << 20), 16);
+        assert_eq!(default_hash_power(4 << 20), 16);
+        // A power-of-two boundary: 2^18 objects fit power 18, one more needs 19.
+        assert_eq!(default_hash_power(16 << 20), 18);
+        assert_eq!(default_hash_power((16 << 20) + 64), 19);
+        assert_eq!(default_hash_power((16 << 20) + 63), 18);
+        assert_eq!(default_hash_power(64 << 30), 30);
+        // Upper bound: 2 TiB / 64 is 2^35; larger sizes stay at 35.
+        assert_eq!(default_hash_power(2 << 40), MAX_DEFAULT_HASH_POWER);
+        assert_eq!(default_hash_power((2 << 40) + 64), 35);
+        assert_eq!(default_hash_power(usize::MAX), 35);
+        assert_eq!(SimConfig::default().hash_power, 20);
+    }
+
+    /// The heap is refused by `check_segcache_heap`, whose text differs from
+    /// segcache's, so segcache has not allocated the hash table.
+    #[test]
+    fn an_invalid_heap_is_refused_before_the_table_is_built() {
+        let (_dir, path) = write_synthetic_trace(&[row(0, 1, 64, -1, None)]);
+        for (cache_size, segment_size, text) in [
+            (
+                (MAX_SEGCACHE_SEGMENTS + 1) * 64,
+                64,
+                "use a larger segment size",
+            ),
+            (1000, 64, "is not a nonzero multiple of the segment size"),
+            (0, 64, "is not a nonzero multiple of the segment size"),
+            (1000, 100, "is not a multiple of 8 of at least 16"),
+            (1024, 8, "is not a multiple of 8 of at least 16"),
+            (1024, 0, "is not a multiple of 8 of at least 16"),
+            (1024, -8, "is not a multiple of 8 of at least 16"),
+        ] {
+            let config = SimConfig {
+                cache_size,
+                segment_size,
+                hash_power: 8,
+                ..Default::default()
+            };
+            let e = simulate_segcache(&path, &config).unwrap_err().to_string();
+            assert!(e.contains(text), "{cache_size} {segment_size}: {e}");
+        }
+        // The largest number of segments is accepted, by segcache too.
+        let config = SimConfig {
+            cache_size: MAX_SEGCACHE_SEGMENTS * 64,
+            segment_size: 64,
+            hash_power: 8,
+            ..Default::default()
+        };
+        simulate_segcache(&path, &config).unwrap();
+    }
+
+    /// `check_segcache_heap` agrees with segcache's own checks, so a change
+    /// of a limit in segcache in either direction fails here.
+    #[test]
+    fn the_heap_check_agrees_with_segcache() {
+        let max = MAX_SEGCACHE_SEGMENTS;
+        let sizes = (1..=64).map(|seg| (seg as usize * 4, seg));
+        for (cache_size, segment_size) in
+            sizes.chain([(0, 64), (1000, 64), (max * 64, 64), ((max + 1) * 64, 64)])
+        {
+            let built = Segcache::builder()
+                .heap_size(cache_size)
+                .segment_size(segment_size)
+                .hash_power(7)
+                .build();
+            assert_eq!(
+                check_segcache_heap(cache_size, segment_size).is_ok(),
+                built.is_ok(),
+                "{cache_size} {segment_size}"
+            );
+        }
+    }
+
+    /// Distinct objects beyond the table's slots fail as `hash_table_full`;
+    /// with the derived power for the same heap none fail.
+    #[test]
+    fn a_full_hash_table_is_counted() {
+        let entries: Vec<TraceEntry> = (0..2000).map(|i| row(i, i as u64, 64, -1, None)).collect();
+        let (_dir, path) = write_synthetic_trace(&entries);
+        let small = SimConfig {
+            cache_size: 4 * 1024 * 1024,
+            hash_power: 8,
+            ..Default::default()
+        };
+        let r = simulate_segcache(&path, &small).unwrap();
+        assert!(r.hash_table_full >= 2000 - 256, "{r:?}");
+        assert_eq!(r.hash_table_full, r.insert_failures);
+        assert!(
+            r.to_string()
+                .contains(&format!("    hash table:    {}\n", r.hash_table_full)),
+            "{r}"
+        );
+        let derived = SimConfig {
+            hash_power: default_hash_power(small.cache_size),
+            ..small
+        };
+        let r = simulate_segcache(&path, &derived).unwrap();
+        assert_eq!((r.insert_failures, r.hash_table_full), (0, 0), "{r:?}");
+    }
+
+    /// An object larger than a segment fails without counting as a full
+    /// hash table.
+    #[test]
+    fn other_insert_failures_are_not_hash_table_full() {
+        let (_dir, path) = write_synthetic_trace(&[row(0, 1, 4096, -1, None)]);
+        let config = SimConfig {
+            cache_size: 1024 * 1024,
+            segment_size: 1024,
+            ..Default::default()
+        };
+        let r = simulate_segcache(&path, &config).unwrap();
+        assert_eq!((r.insert_failures, r.hash_table_full), (1, 0), "{r:?}");
     }
 
     #[test]

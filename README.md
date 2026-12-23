@@ -999,10 +999,19 @@ theoretical upper bounds when evaluating online policies.
 
 - **`SimConfig`** — all knobs for a segcache run: cache size, segment size,
   hash power, eviction policy, default TTL, max object size.
+  `SimConfig::default()` has a 64 MiB cache and hash power 20; a caller that
+  changes `cache_size` sets `hash_power` too, usually to
+  `default_hash_power(cache_size)`.
+- **`check_segcache_heap()`** — whether segcache can build a cache of a given
+  size and segment size; `simulate_segcache()` checks it first.
+- **`default_hash_power()`** — the hash power `simulate` and `mrc` use when
+  `--hash-power` is not given; see [Hash power](#hash-power).
 - **`CuckooConfig`** — all knobs for a cuckoo-cache run: nitem, item size,
   max displacement depth, eviction policy, TTL settings, max object size.
 - **`SimResult`** — aggregate counters (hits, misses, inserts, insert failures,
-  deletes, skipped) with `hit_rate()` / `miss_rate()`.
+  deletes, skipped) with `hit_rate()` / `miss_rate()`. `hash_table_full` is
+  the part of `insert_failures` where segcache's hash table had no free slot
+  for the key.
 - **`simulate_segcache()`** — reads a Parquet trace, builds a `segcache::Segcache`
   instance, and replays every request:
   - *Read* ops → lookup; on miss, insert (demand-fetch).
@@ -1257,16 +1266,15 @@ replaces `--csv` only when every size has finished, so a failed sweep leaves
 an existing file as it was.
 
 Before the first simulation, `mrc` refuses a segcache size that is not a
-nonzero multiple of `--segment-size`, and a cuckoo size smaller than
-`--item-size`. Other engine errors, such as too many segments, stop the sweep
-at the size that causes them.
+nonzero multiple of `--segment-size` or has more than 262,142 segments, and a
+cuckoo size smaller than `--item-size`. Other engine errors stop the sweep at
+the size that causes them.
 
-With segcache's default `--hash-power 16` the hash table holds at most 65,536
-objects. Once it is full, inserts fail and a larger cache raises the hit rate
-very little. If `insert_failures` is nonzero, run again with a larger
-`--hash-power`. If the count does not change, the inserts fail for another
-reason: objects larger than a segment or a cuckoo item slot, too few segments,
-or `-p none` with a full cache.
+Without `--hash-power`, segcache derives the hash power for each size (see
+[Hash power](#hash-power)), and each size's progress line on stderr gives the
+power and whether it was derived or given. A size with failed inserts prints a
+warning on stderr with the count, its share of all inserts and the cause; the
+warning is not part of the table or the CSV.
 
 Segcache with `fifo` or `random` eviction, and cuckoo, give slightly different
 hit counts from run to run when the cache is smaller than the working set. The
@@ -1286,7 +1294,8 @@ Shared options (before the engine subcommand):
 ```
 -p, --policy <POLICY>      Eviction policy [default: fifo]
 -s, --segment-size <N>     Segment size in bytes [default: 1048576]
-    --hash-power <N>       Hash table holds at most 2^N objects [default: 16]
+    --hash-power <N>       Hash table holds at most 2^N objects, 7 to 40
+                           [default: derived from the cache size]
     --default-ttl <SECS>   Default TTL, 0 = none [default: 0]
     --max-obj-size <N>     Skip objects larger than N bytes [default: 1048576]
     --admission-ratio <F>  S3-FIFO admission-pool ratio [default: 0.10]
@@ -1301,6 +1310,35 @@ Shared options (before the engine subcommand):
 | `cte` | Closest-to-expiration |
 | `util` | Least-utilized segment |
 | `s3-fifo` | S3-FIFO: small, main, and ghost FIFO queues |
+
+#### Hash power
+
+A segcache hash table of power N has 2^N slots, one per object, in 2^(N-3)
+buckets of eight 8-byte slots, so it holds at most 2^N objects and takes
+2^(N+3) bytes. Each key may use a slot in either of two buckets, and an insert
+fails when both are full, which happens before every slot is used.
+
+Without `--hash-power`, the power is the smallest N with 2^N >= cache size /
+64, from 16 to 35: a table with at least one slot per 64 bytes of heap. The
+power rounds up, so the table takes between an eighth and a quarter of the
+cache size (more below 2 MiB, because the power is at least 16). 16 MiB gives 18,
+64 MiB 20, 1 GiB 24 and 64 GiB 30, an 8 GiB table. 35 covers the largest heap
+segcache's locations can address: 2^18 - 2 segments of 8 MiB, just under
+2 TiB. The table is allocated and zeroed when the cache is built, so all of it
+is resident memory even when the trace fills little of the heap. A smaller
+`--hash-power` reduces this. On Linux segcache also makes the whole heap
+resident when the cache is built, so the machine needs memory for the full
+cache size; on macOS heap pages become resident as objects are written.
+Traces of objects under about 100 bytes can still fill the table; the warning
+says so, and a `--hash-power` one to four steps larger fixes it.
+
+`simulate` prints the power on stderr with `(derived from the cache size)` or
+`(--hash-power)`. When inserts fail, `simulate` and `mrc` print a warning on
+stderr. It counts the failures that found no free hash table slot, which a
+larger `--hash-power` reduces, apart from the rest: objects larger than a
+segment, too few segments, or `-p none` with a full cache. With cuckoo,
+inserts fail only for an object whose item header, 8-byte key and value do
+not fit `--item-size`.
 
 #### `cuckoo` engine
 
