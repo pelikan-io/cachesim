@@ -37,6 +37,7 @@ resolve() {
 if ! DATA="$(resolve "$DATA")"; then
   echo "DATA_DIR: cannot resolve the path" >&2; exit 1
 fi
+[ -n "$DATA" ] || { echo "DATA_DIR must not be /" >&2; exit 1; }
 case "$DATA/" in
   "$ROOT"/*) echo "DATA_DIR must be outside the repository: $DATA" >&2; exit 1 ;;
 esac
