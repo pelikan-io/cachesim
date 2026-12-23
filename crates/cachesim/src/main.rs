@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use cachesim::annotate::annotate_next_access;
 use cachesim::kv::expand_to_parquet;
+use cachesim::kvtrace::bailian::{convert_bailian, BailianOptions};
 use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
 use cachesim::kvtrace::{sha256_hex, Geometry, ModelSizes, StateLayout, StateMode, DTYPE_NAMES};
@@ -41,9 +42,9 @@ enum Command {
     /// Sweep cache sizes and print the miss-ratio curve.
     ///
     /// Runs one full simulation per size, one after another, so peak memory
-    /// is one cache. The table has an `insert_failures` column: a flat curve
-    /// with a nonzero count usually means the segcache hash table is full
-    /// (raise `--hash-power`), not that the cache size has no effect.
+    /// is one cache. The table has an `insert_failures` column: with segcache,
+    /// a count that falls when `--hash-power` is raised means the hash table
+    /// was full.
     Mrc(MrcCmd),
 
     /// Convert a trace file to Parquet.
@@ -203,13 +204,14 @@ enum KvCommand {
     // A KV simulation mode that replays request traces directly goes here.
 }
 
-/// Options for `-f mooncake`.
+/// Options for `-f mooncake` and `-f bailian`.
 #[derive(Args)]
-#[command(next_help_heading = "Mooncake options (-f mooncake)")]
+#[command(next_help_heading = "KV request trace options (-f mooncake, -f bailian)")]
 struct MooncakeArgs {
     // No clap default so that main() can tell whether it was given with
     // another format; options() applies the default.
-    /// Tokens per chunk; must divide the 512-token source block [default: 256].
+    /// Tokens per chunk [default: 256]. Mooncake: must divide the 512-token
+    /// source block. Bailian: a multiple of the 16-token source block.
     #[arg(long, value_name = "N")]
     chunk_tokens: Option<u64>,
 }
@@ -220,6 +222,14 @@ impl MooncakeArgs {
             chunk_tokens: self
                 .chunk_tokens
                 .unwrap_or(MooncakeOptions::default().chunk_tokens),
+        }
+    }
+
+    fn bailian_options(&self) -> BailianOptions {
+        BailianOptions {
+            chunk_tokens: self
+                .chunk_tokens
+                .unwrap_or(BailianOptions::default().chunk_tokens),
         }
     }
 }
@@ -352,8 +362,9 @@ fn moved_geometry_option(args: impl IntoIterator<Item = String>) -> Option<Strin
         GEOMETRY_OPTIONS.iter().find(|&&f| f == name)
     })?;
     Some(format!(
-        "{flag} is a `cachesim kv expand` option: `convert -f mooncake` now writes a \
-         model-independent request trace. Convert without model options, then run \
+        "{flag} is a `cachesim kv expand` option: `convert -f mooncake` and \
+         `convert -f bailian` write a model-independent request trace. Convert without \
+         model options, then run \
          `cachesim kv expand -i <request trace> -o <output> {flag} ...`"
     ))
 }
@@ -365,9 +376,9 @@ const VLLM_KERNEL_ALIGNMENT: u64 = 16;
 
 /// Check the geometry, then return a warning when a hybrid model's chunk
 /// length is not a multiple of the block size vLLM would use, which LMCache
-/// requires. `source_block_tokens` is the source's block length when the
-/// request trace records one (`kvtrace.source.block_tokens`; Mooncake: 512),
-/// since the converter's chunk length must divide it.
+/// requires. `source_block_tokens` is the block length of a source whose
+/// chunk lengths must divide it ([`divisor_source_block`]; Mooncake: 512),
+/// or `None`.
 fn chunk_size_warning(
     g: &Geometry,
     chunk_tokens: u64,
@@ -405,12 +416,24 @@ fn chunk_size_warning(
     Ok(Some(w))
 }
 
-/// Reject Mooncake options given with another input format.
+/// The source block a request trace's chunk length had to divide, from its
+/// metadata: `kvtrace.source.block_tokens`, except for a Bailian trace, whose
+/// chunk lengths are multiples of its 16-token block instead.
+fn divisor_source_block(meta: &std::collections::BTreeMap<String, String>) -> Option<u64> {
+    if meta.get("kvtrace.source.format").map(String::as_str) == Some("bailian") {
+        return None;
+    }
+    meta.get("kvtrace.source.block_tokens")?.parse().ok()
+}
+
+/// Reject chunk options given with a format that does not take them.
 fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Result<(), String> {
-    if matches!(format, InputFormatArg::Mooncake) || mooncake.chunk_tokens.is_none() {
+    if matches!(format, InputFormatArg::Mooncake | InputFormatArg::Bailian)
+        || mooncake.chunk_tokens.is_none()
+    {
         return Ok(());
     }
-    Err("--chunk-tokens applies only to -f mooncake".into())
+    Err("--chunk-tokens applies only to -f mooncake and -f bailian".into())
 }
 
 /// Refuse a request trace where an object-level trace is expected: its
@@ -616,6 +639,8 @@ enum InputFormatArg {
     MetaKv,
     /// Mooncake trace (JSON lines), to a KV-cache request trace
     Mooncake,
+    /// Qwen-Bailian usage trace (JSON lines), to a KV-cache request trace
+    Bailian,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -664,9 +689,11 @@ fn parse_size(s: &str) -> Result<usize, String> {
         Some(b'G' | b'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
         _ => (s, 1),
     };
-    num.parse::<usize>()
-        .map(|n| n * mult)
-        .map_err(|e| format!("invalid size '{s}': {e}"))
+    let n = num
+        .parse::<usize>()
+        .map_err(|e| format!("invalid size '{s}': {e}"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("invalid size '{s}': too large"))
 }
 
 /// Run one simulation of `engine` at `cache_size` bytes over `trace`.
@@ -757,6 +784,23 @@ fn parse_sizes(s: &str) -> Result<Vec<usize>, String> {
         return Err("no sizes given".into());
     }
     Ok(sizes)
+}
+
+/// Refuse a size the engine cannot be built with, so that `mrc` reports it
+/// before the first simulation.
+fn check_size(engine: &Engine, cache_size: usize) -> Result<(), String> {
+    match engine {
+        Engine::Segcache { segment_size, .. } => match usize::try_from(*segment_size) {
+            Ok(seg) if seg > 0 && (cache_size == 0 || cache_size % seg != 0) => Err(format!(
+                "{cache_size} is not a nonzero multiple of --segment-size {seg}"
+            )),
+            _ => Ok(()),
+        },
+        Engine::Cuckoo { item_size, .. } if *item_size == 0 || cache_size < *item_size => Err(
+            format!("{cache_size} holds no item of --item-size {item_size}"),
+        ),
+        _ => Ok(()),
+    }
 }
 
 const MRC_CSV_HEADER: &str =
@@ -874,6 +918,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Mrc(mrc) => {
             check_object_trace(&mrc.trace)?;
             let sizes = parse_sizes(&mrc.sizes).map_err(|e| format!("bad --sizes: {e}"))?;
+            for &size in &sizes {
+                check_size(&mrc.engine, size).map_err(|e| format!("bad --sizes: {e}"))?;
+            }
             run_sweep(
                 &mrc.trace,
                 &sizes,
@@ -920,6 +967,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     return Ok(());
                 }
+                InputFormatArg::Bailian => {
+                    let opts = mooncake.bailian_options();
+                    let s = convert_bailian(&input, &output, &opts, 65_536)?;
+                    eprintln!(
+                        "  {} requests, {} full chunks of {} tokens ({} distinct), {} requests without a full chunk",
+                        s.requests, s.chunks, opts.chunk_tokens, s.distinct_chunks, s.requests_without_chunks
+                    );
+                    eprintln!(
+                        "  {} sessions, {} with more than one request, {} requests whose parent is not in the file",
+                        s.sessions, s.multi_request_sessions, s.parent_missing
+                    );
+                    eprintln!(
+                        "  input_length disagrees with hash_ids: {} beyond 16 x blocks, {} short of the last block",
+                        s.input_beyond_blocks, s.input_short_of_blocks
+                    );
+                    eprintln!(
+                        "Converted {} requests → {} (expand with `cachesim kv expand`)",
+                        s.requests,
+                        output.display()
+                    );
+                    return Ok(());
+                }
             };
             eprintln!("Converted {count} entries → {}", output.display());
         }
@@ -932,10 +1001,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = geometry.geometry()?;
             eprintln!("Expanding request trace …");
             let reader = cachesim::kvtrace::RequestReader::open(&input)?;
-            let source_block_tokens = reader
-                .metadata()
-                .get("kvtrace.source.block_tokens")
-                .and_then(|v| v.parse::<u64>().ok());
+            let source_block_tokens = divisor_source_block(reader.metadata());
             let chunk_tokens = u64::from(reader.chunk_tokens());
             drop(reader);
             if let Some(w) = chunk_size_warning(&g, chunk_tokens, source_block_tokens)? {
@@ -1096,6 +1162,7 @@ mod tests {
         assert!(convert(&["-f", "cache-trace"]).is_ok());
         assert!(convert(&[]).is_ok());
         assert!(convert(&["-f", "mooncake", "--chunk-tokens", "128"]).is_ok());
+        assert!(convert(&["-f", "bailian", "--chunk-tokens", "128"]).is_ok());
         // Geometry options belong to `kv expand` now.
         for flags in [
             &["--tp", "8"][..],
@@ -1230,6 +1297,30 @@ mod tests {
     }
 
     #[test]
+    fn only_divisor_blocks_reach_the_warning() {
+        let meta = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let block = ("kvtrace.source.block_tokens", "512");
+        assert_eq!(
+            divisor_source_block(&meta(&[("kvtrace.source.format", "mooncake"), block])),
+            Some(512)
+        );
+        assert_eq!(divisor_source_block(&meta(&[block])), Some(512));
+        assert_eq!(
+            divisor_source_block(&meta(&[
+                ("kvtrace.source.format", "bailian"),
+                ("kvtrace.source.block_tokens", "16")
+            ])),
+            None
+        );
+        assert_eq!(divisor_source_block(&meta(&[])), None);
+    }
+
+    #[test]
     fn mooncake_defaults() {
         let cli = Cli::try_parse_from([
             "cachesim", "convert", "-i", "in", "-o", "out", "-f", "mooncake",
@@ -1239,6 +1330,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(mooncake.options().chunk_tokens, 256);
+        assert_eq!(mooncake.bailian_options().chunk_tokens, 256);
     }
 
     #[test]
@@ -1455,6 +1547,51 @@ mod tests {
             let hits = |row: &str| row.split(',').nth(4).unwrap().to_string();
             assert_eq!(hits(rows[0]) != hits(rows[1]), differ, "{engine:?}");
         }
+    }
+
+    #[test]
+    fn mrc_csv_columns_match_the_header() {
+        assert_eq!(
+            MRC_CSV_HEADER,
+            "cache_size,hit_rate,miss_rate,requests,hits,misses,inserts,insert_failures,deletes,skipped"
+        );
+        let r = SimResult {
+            total_requests: 20,
+            hits: 3,
+            misses: 5,
+            inserts: 7,
+            insert_failures: 1,
+            deletes: 2,
+            skipped: 4,
+        };
+        assert_eq!(
+            mrc_csv_row(4096, &r),
+            "4096,0.375000,0.625000,20,3,5,7,1,2,4"
+        );
+    }
+
+    #[test]
+    fn mrc_table_shows_rates_and_insert_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = zipf_trace(dir.path());
+        // 1,000-byte objects do not fit a 512-byte segment, so their inserts
+        // fail; the 200-byte objects all fit in 4M.
+        let m = mrc_cmd(&trace, "4M", None, &["segcache", "-s", "512"]);
+        let table = sweep(&m).unwrap();
+        let r = run_engine(&trace, 4 << 20, &m.engine, false).unwrap();
+        assert!(r.insert_failures > 0 && r.hits != r.misses);
+        let row: Vec<&str> = table.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(
+            row,
+            [
+                "4194304".to_string(),
+                format!("{:.4}%", r.hit_rate() * 100.0),
+                format!("{:.4}%", r.miss_rate() * 100.0),
+                r.hits.to_string(),
+                r.misses.to_string(),
+                r.insert_failures.to_string(),
+            ]
+        );
     }
 
     #[test]
