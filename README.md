@@ -240,10 +240,11 @@ KV-cache traces have two levels:
    recurrent-state placement), as an LLM serving engine with an external KV
    store (LMCache-style) would look them up and store them.
 
-Dense and MLA geometry is checked against vLLM and LMCache, with the
-citations below. Hybrid (linear-attention) geometry is an approximation
-pending a follow-up; its known differences from vLLM and LMCache are listed
-under "Hybrid models" below.
+Dense, MLA and hybrid (linear-attention) geometry follows the source of
+vLLM v0.31.0 and LMCache v0.5.5, with the citations below. The hybrid sizes
+were worked out by reading that source; nobody has run LMCache to check
+them. What is not modelled for hybrid models is listed under "Hybrid
+models" below.
 
 `cachesim convert -f mooncake` makes the first from a Mooncake trace, and
 `cachesim convert -f bailian` from a Qwen-Bailian trace;
@@ -261,18 +262,14 @@ so. `simulate` and `info` refuse a request trace.
 `expand(convert(x))` differs from the old direct conversion in these ways:
 
 - Rows of partial chunks are dropped (only full chunks are kept).
-- With a recurrent state and `--state-mode per-request`, the snapshot moves
-  from the dropped partial chunk to the request's last full chunk. With
-  `combined`, that chunk's write gains the state bytes; with `separate`, its
-  state objects are added after it.
-- With `combined`, a write that carries state is keyed on the chunk's own
-  id instead of a separate kind-2 id (see object ids below), so those rows
-  change `obj_id`, and one id can be written at two sizes.
+- Hybrid models are sized to LMCache's layout (see "Hybrid models" below),
+  which the direct conversion did not do, and need a chunk length that is a
+  whole number of vLLM blocks.
 - `next_access_vtime` is renumbered for the new row sequence and ids.
 
-On the public Mooncake conversation trace, with Qwen3-8B at TP 1, a 27B
-hybrid at TP 8 (both state modes and both layouts) and DeepSeek-V3 at TP 8,
-the expanded rows equal the old rows with exactly these changes applied.
+On the public Mooncake conversation trace, with Qwen3-8B at TP 1 and
+DeepSeek-V3 at TP 8, the expanded rows equal the old rows with these
+changes applied.
 
 #### Converting a Mooncake trace
 
@@ -543,47 +540,91 @@ Objects (defaults follow LMCache v0.5.5):
   `save_only_first_rank`, `cache_engine.py:116-119`). The divisors are recorded as
   `kvtrace.kv_tp_divisor` and `kvtrace.state_tp_divisor` (`none` for a
   model without recurrent state).
-- Hybrid models (linear-attention layers with a recurrent state):
-  `--state-mode per-request` (default) stores one state snapshot at each
-  request's last chunk; `per-chunk` stores one at every chunk (the upper
-  bound). `--state-layout combined` (default) adds the state bytes to the
-  chunk's object; `separate` stores the state as its own object.
-  Convolution state is not counted in object sizes.
+- Hybrid models (linear-attention layers with a recurrent state): see
+  below.
 
-#### Hybrid models: known differences
+#### Hybrid models
 
-The hybrid sizing is a simplified model, not LMCache v0.5.5's layout:
+Sizes and counts follow LMCache v0.5.5's multiprocess server
+(`LMCacheMPConnector`, the only LMCache connector vLLM accepts for these
+models; see the write rules below) with vLLM v0.31.0, from reading their
+source. Nobody has run LMCache to check them.
 
-- Sizes, `combined`: LMCache writes every chunk object of a hybrid model at
-  one size, the attention pages plus the recurrent pages for the whole
-  chunk, with null pages where no snapshot was taken
-  (`multiprocess/modules/lmcache_driven_transfer.py:66-93`
-  `get_layout_desc`, `platform/cuda/cache_context.py:228`). Here a chunk without
-  a snapshot is written at KV size only and one with a snapshot at KV plus
-  one state, so the same id is written at two sizes
-  (`kvtrace.multi_size_objects` counts them; this is an artefact of the
-  simplification) and the KV-only writes are smaller than LMCache's.
-- Chunk length: with prefix caching, vLLM v0.31 ("align" mode) raises the
-  attention block size until one layer's attention page is at least one
-  layer's recurrent page (`vllm/platforms/interface.py:960-994`), and LMCache
-  requires the chunk size to be a multiple of the block size
-  (`kv_layer_groups.py:750-755`). With a 16-token kernel alignment the
-  block is 544 tokens for Qwen3-Next-80B at TP 1, 272 at TP 4, and 400 for
-  Qwen3.8-27B at TP 8 (784 at TP 1), so 256-token chunks are not valid for
-  them. `kv expand` warns on stderr when `chunk_tokens` is not a multiple
-  of the block size and names the smallest valid chunk; when the request
-  trace came from Mooncake, whose chunk lengths must divide 512, and no
-  such length is a multiple of the block size (true for all four values
-  above), the warning says no Mooncake chunk length is valid for the model
-  at that TP. It still sizes objects for the trace's chunk length, and an
-  invalid TP is reported as an error before any warning. At a valid chunk of k blocks, each
-  recurrent object holds k pages per linear layer, each padded to the
-  attention page size (`platforms/interface.py:1006-1009`); this model has
-  one unpadded snapshot per object.
-- Snapshot count: align mode snapshots at the last block boundary of each
-  scheduler step (`vllm/config/cache.py:190-198`), so a prompt longer than
-  `max_num_batched_tokens` gets several snapshots. `per-request` models one
-  per request and understates snapshots for long prompts.
+- Block size: with prefix caching, vLLM ("align" mode) raises the attention
+  block size until one layer's attention page is at least one layer's
+  recurrent-state page (`vllm/platforms/interface.py:976-996`). With a
+  16-token kernel alignment that is 544 tokens for Qwen3-Next-80B at TP 1,
+  272 at TP 4, and 400 for Qwen3.8-27B at TP 8 (784 at TP 1). LMCache
+  requires the chunk size to be a multiple of it
+  (`lmcache/v1/kv_layer_groups.py:749-754`), and `kv expand` refuses any
+  other chunk length. A chunk length from a Mooncake trace must divide 512,
+  and none of these blocks does, so the error says when no chunk length
+  from the trace's source can be valid.
+- Recurrent pages: vLLM registers each linear-attention layer as one row
+  per block, the layer's convolution and recurrent state for one rank,
+  unpadded (`vllm/v1/kv_cache_interface.py:295-311`, `1058-1062`). LMCache
+  views a row as `block` tokens of `ceil(row / block)` bytes rounded up to
+  16 (`lmcache/integration/vllm/kv_cache_group_edits.py:376-458`), and
+  treats a linear-attention layer as a sliding window of one block
+  (`lmcache/integration/vllm/kv_cache_groups.py:104-107`), so a chunk of
+  any number of blocks holds one page per layer, its last block's
+  (`kv_layer_groups.py:557-568`, `578-600`;
+  `lmcache/v1/platform/cuda/cache_context.py:286-297`). A rank stores
+  `linear layers × block × head` bytes of them per chunk, recorded as
+  `kvtrace.state_bytes_per_object`, with the block as `kvtrace.block_tokens`.
+  Convolution state is counted here and not in
+  `kvtrace.state_bytes_per_sequence`.
+- `--state-layout combined` (default; LMCache's `--no-separate-object-groups`):
+  every chunk object holds the chunk's KV and its recurrent pages, whether
+  or not they hold a snapshot (where they do not, LMCache copies vLLM's null
+  block), so every write of an id has one size. `separate`
+  (`--separate-object-groups`): the KV object is stored at every chunk and
+  the recurrent pages as their own object only at chunks with a snapshot;
+  LMCache does not store an object group whose blocks are all the null block
+  (`lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:136-174`).
+- `--state-mode steps` (default): vLLM keeps the state at the end of each
+  scheduler step that ends on a block boundary (`vllm/config/cache.py:190-198`),
+  and LMCache stores each step's completed chunks after the step, so a chunk
+  holds a snapshot when a step ends at its last token. For one request
+  alone (`Scheduler._mamba_block_aligned_split`,
+  `vllm/v1/core/sched/scheduler.py:414-527`) steps advance by
+  `--max-num-batched-tokens` rounded down to whole blocks, from where the
+  prefill starts, and one ends at the prompt's last block boundary. The
+  default budget, 8192, is vLLM's for its OpenAI-compatible server on a GPU
+  of at least 70 GiB that is not an A100 (`vllm/engine/arg_utils.py:2868-2873`);
+  it is recorded as `kvtrace.max_num_batched_tokens`. A budget below one
+  block is an error, as in LMCache
+  (`lmcache/integration/vllm/lmcache_mp_connector.py:332-340`). The prompt
+  length is the request's `input_tokens`: a prompt whose tail after its
+  last full chunk holds a whole block has its last boundary in that partial
+  chunk, which is not stored. `per-request` puts one snapshot at each
+  request's last chunk and `per-chunk` one at every chunk (an upper bound);
+  neither is what vLLM's align mode does.
+
+Worked example, Qwen3-Next-80B at TP 1 with 544-token chunks: KV 544 ×
+24,576 = 13,369,344 bytes; a linear layer's row is 49,152 + 1,048,576 =
+1,097,728 bytes, `ceil(1,097,728 / 544)` = 2,018 rounds up to 2,032, so a
+page is 2,032 × 544 = 1,105,408 bytes and 36 layers hold 39,794,688. Every
+combined chunk object is 53,164,032 bytes; with `separate`, the KV object
+is 13,369,344 and the state object 39,794,688.
+
+Not modelled:
+
+- Other requests in the same scheduler step. They share
+  `max_num_batched_tokens`, so a request's steps are shorter than alone and
+  its snapshots fall elsewhere; that depends on the whole batch, not on the
+  request.
+- A hit in the remote store: `kv expand` starts each request's prefill at
+  its first chunk in the file. A replayer that finds a hit can ask
+  `ObjectMapper::objects_with` for the objects of a prefill after it.
+- vLLM options that change the block size or the steps: an attention
+  backend whose kernel alignment is above 16 tokens, `mamba_cache_mode`
+  "all", `prefix_match_unit`, the shared-prefix checkpoint, Eagle's block
+  drop, and speculative decoding.
+- With `combined`, LMCache's lookup treats the chunk object as full
+  attention and does not check that the last chunk of a hit holds a
+  snapshot (`kv_layer_groups.py:602-639`); the reuse rule below assumes a
+  consumer that does.
 
 Columns of the expanded trace:
 
@@ -591,7 +632,7 @@ Columns of the expanded trace:
 |---------------------|--------------------------------------------------------|
 | `timestamp`         | the request's timestamp                                |
 | `obj_id`            | `chunk << 16 \| slot << 12 \| rank`                     |
-| `obj_size`          | bytes this request's write of the object holds         |
+| `obj_size`          | bytes of the object (the same on every row of an id)   |
 | `next_access_vtime` | row index of the next access to the `obj_id`, or `-1`  |
 | `op`                | `1` (GET) on every row                                 |
 | `ttl`               | null                                                   |
@@ -602,10 +643,11 @@ Object ids are what the store keys objects on. With `combined`, LMCache has
 one object group per chunk when `separate_object_groups` is off (the
 default) and stores it as one object keyed by the chunk
 (`kv_layer_groups.py:682-687`). So a chunk has one id per rank (slot 0)
-whether or not a write carries state. Because of the simplified sizing
-above, that id can be written at two sizes; `obj_size` on each row is the
-size of that request's write. With `separate`, the state object has its own
-key (slot 1) next to the chunk's KV object (slot 0).
+whether or not a write carries a snapshot, at one size. With `separate`,
+LMCache's key includes the object group (`lmcache/v1/distributed/api.py:548-556`),
+so the state object has its own key (slot 1) next to the chunk's KV object
+(slot 0). `kvtrace.multi_size_objects` counts ids written at more than one
+size, which is 0.
 
 Whether a write replaces a stored object depends on the store. LMCache has
 two write rules:
@@ -629,10 +671,10 @@ examples here and below describe a store with that rule, not LMCache.
 
 Under SET the combined layout can lose a stored snapshot. With per-request
 state: A = [1, 2, 3] is stored, chunk 2 is evicted, B = [1, 2, 3, 4] misses
-at chunk 2 and writes chunks 2-4, replacing chunk 3's state-carrying object
-with a KV-only one; a repeat of A then reuses 0 tokens under SET and 768
-under insert-if-absent (256-token chunks). The separate layout keeps chunk
-3's state object, and A reuses 768 tokens either way.
+at chunk 2 and writes chunks 2-4, replacing chunk 3's object, which held a
+snapshot, with one that does not; a repeat of A then reuses 0 chunks under
+SET and 3 under insert-if-absent. The separate layout keeps chunk 3's state
+object, and A reuses 3 chunks either way.
 
 For a Mooncake trace, `chunk` is `block << 8 | sub-chunk`, so `obj_id` is
 `block << 24 | sub-chunk << 16 | slot << 12 | rank`. Every row is a GET: on a
@@ -707,10 +749,10 @@ From a config (fields read from `text_config` when present):
   vLLM's `mamba_ssm_cache_dtype` "auto" uses the conv-state dtype, which
   defaults to the model dtype (`vllm/model_executor/layers/mamba/mamba_utils.py:98-110`),
   and Qwen3-Next takes that path (`models/qwen3_next.py:879-887`).
-  Convolution state is not counted. Size products that overflow 64 bits are
-  an error. Applying `mamba_ssm_dtype` whenever a config sets it is broader
-  than vLLM, where only the Qwen3.5 config class copies it; this is part of
-  the hybrid approximation.
+  Convolution state is not counted here (the hybrid objects above count
+  it). Size products that overflow 64 bits are an error. Applying
+  `mamba_ssm_dtype` whenever a config sets it is broader than vLLM, where
+  only the Qwen3.5 config class copies it.
 
 For example, Qwen/Qwen3-8B is 36 × 8 × 128 × 2 × 2 = 147,456 bytes per token.
 
@@ -1069,12 +1111,14 @@ cachesim kv tiers -i conv-requests.parquet -o conv-remote.parquet \
     --instances 4 --gpu-capacity-tokens 200000 --model Qwen/Qwen3-8B
 cachesim kv expand -i conv-remote.parquet -o conv-remote-objects.parquet --model Qwen/Qwen3-8B
 
-# Hybrid model, tensor parallel 8, offline with a local config.json.
+# Hybrid model, tensor parallel 8, offline with a local config.json, from a
+# request trace with 400-token chunks (vLLM's block for this model at tp 8).
 # Qwen3.8-27B has 4 KV heads, so each of the 8 ranks holds 1/4 of the KV
-# (16,384 B/token) and 1/8 of the recurrent state (18,874,368 B).
-cachesim kv expand -i conv-requests.parquet -o conv-tp8.parquet \
+# (16,384 B/token); each rank's chunk object is 25,907,200 B (KV and
+# recurrent pages).
+cachesim kv expand -i requests-400.parquet -o tp8.parquet \
     --model-config config.json --model-name Qwen/Qwen3.8-27B --tp 8 \
-    --state-mode per-request --state-layout combined
+    --state-mode steps --max-num-batched-tokens 8192 --state-layout combined
 
 # Run a simulation (64 MB cache, FIFO eviction via segcache)
 cachesim simulate -t trace.parquet -c 64M segcache -p fifo
@@ -1168,8 +1212,10 @@ is required):
                                  (bfloat16, float16, float32, fp8, float8_e4m3fn)
     --model-name <NAME>          Model id for the metadata (with --model-config or explicit sizes)
     --tp <N>                     Tensor-parallel degree [default: 1]
-    --state-mode <MODE>          per-request | per-chunk [default: per-request]
+    --state-mode <MODE>          steps | per-request | per-chunk [default: steps]
     --state-layout <LAYOUT>      combined | separate [default: combined]
+    --max-num-batched-tokens <TOKENS>
+                                 vLLM's step budget, for --state-mode steps [default: 8192]
 ```
 
 ### `kv tiers` options

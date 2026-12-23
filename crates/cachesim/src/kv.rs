@@ -48,7 +48,8 @@ pub struct ExpandSummary {
 /// the combined layout a hybrid chunk object holds its recurrent pages
 /// whether or not they hold a snapshot). The count of ids written at more
 /// than one size is [`ExpandSummary::multi_size_objects`] and
-/// `kvtrace.multi_size_objects`, 0 by construction. The object has no key, so `key_size` is null and `value_size` equals
+/// `kvtrace.multi_size_objects`, 0 by construction. The object has no key,
+/// so `key_size` is null and `value_size` equals
 /// `obj_size`.
 /// Whether a later write replaces a stored object depends on the store's
 /// write rule (SET or insert-if-absent; see the `kvtrace::objects` docs). A

@@ -7,8 +7,8 @@
 //! (filtered) one. Object ids do not depend on position, so a suffix maps
 //! to the same ids its chunks have in the whole prompt. Each chunk becomes
 //! one object per storing tensor-parallel rank; a hybrid model's recurrent
-//! state is added to a chunk's object or stored beside it, at the request's
-//! last chunk or at every chunk ([`StateMode`], [`StateLayout`]).
+//! state is in a chunk's object or stored beside it ([`StateLayout`]), at
+//! the chunks [`StateMode`] picks.
 //!
 //! Objects come out in prefix order: chunk by chunk, each chunk's objects in
 //! rank order, then its separate state objects (if any) in rank order.
@@ -19,55 +19,55 @@
 //!
 //! * One object is one chunk across all layers (LMCache's chunk is 256 tokens
 //!   by default, `lmcache/v1/config.py:90`; here the chunk length comes from
-//!   the request trace). A chunk's size is its token count times the model's
-//!   KV bytes per token.
+//!   the request trace). Its KV is the chunk's token count times the
+//!   model's KV bytes per token.
 //! * With tensor parallelism each rank stores its own shard as a separate
 //!   object (the key includes the worker id, `lmcache/utils.py:389-441`). A
 //!   shard is `1/min(tp, kv_heads)` of the KV, since vLLM replicates KV heads
-//!   once `tp` reaches their count, and `1/tp` of the recurrent state; see
-//!   [`Geometry`]. MLA models are the exception: only the first rank stores,
-//!   and it stores the full latent (`save_only_first_rank`,
-//!   `cache_engine.py:116-119`).
-//!
-//! Dense and MLA geometry (sizes, TP split, first-rank-only MLA) follows
-//! vLLM and LMCache as cited. Hybrid geometry is an approximation pending a
-//! follow-up; the known differences are listed under "Hybrid models".
+//!   once `tp` reaches their count; see [`Geometry`]. MLA models are the
+//!   exception: only the first rank stores, and it stores the full latent
+//!   (`save_only_first_rank`, `cache_engine.py:116-119`).
 //!
 //! # Hybrid models
 //!
-//! Linear-attention layers keep a fixed-size recurrent state per sequence
-//! instead of per-token KV. [`StateMode::PerRequest`] stores one snapshot at
-//! each request's last chunk (the default) and [`StateMode::PerChunk`] one at
-//! every chunk (the upper bound). [`StateLayout::Combined`] adds the state
-//! bytes to the chunk's object; [`StateLayout::Separate`] stores the state as
-//! its own object. Convolution state is not counted in the object sizes.
+//! Linear-attention layers keep a recurrent state per sequence instead of
+//! per-token KV. The sizes and counts here are LMCache v0.5.5's
+//! multiprocess server with vLLM v0.31.0 (db9527a), worked out from their
+//! source; nobody has run LMCache to check them.
 //!
-//! This is a simplified model, not LMCache v0.5.5's layout. Known
-//! differences:
+//! * A chunk must be a whole number of vLLM blocks, and its recurrent pages
+//!   are one page per linear-attention layer, the chunk's last block's,
+//!   whatever the number of blocks ([`Geometry::hybrid_layout`]).
+//! * [`StateLayout::Combined`] (LMCache's default): every chunk object holds
+//!   its KV and its recurrent pages, which hold a snapshot only at some
+//!   chunks; elsewhere LMCache copies vLLM's null block. So every write of
+//!   an id has one size.
+//! * [`StateLayout::Separate`] (`--separate-object-groups`): the KV object
+//!   is stored at every chunk and the state object only at chunks with a
+//!   snapshot, because LMCache does not store an object group whose blocks
+//!   are all vLLM's null block (`all_null_chunk_masks`,
+//!   `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:136-174`).
+//! * [`StateMode::Steps`] (the default) places snapshots where one request's
+//!   scheduler steps end ([`ObjectMapper::objects_with`]);
+//!   [`StateMode::PerRequest`] at the request's last chunk;
+//!   [`StateMode::PerChunk`] at every chunk.
 //!
-//! * Sizes, combined layout: LMCache writes every chunk object at one size,
-//!   the attention pages plus the recurrent pages for the whole chunk, with
-//!   null pages where no snapshot was taken
-//!   (`multiprocess/modules/lmcache_driven_transfer.py:66-93`
-//!   `get_layout_desc`, `platform/cuda/cache_context.py:228`). Here a chunk
-//!   without a snapshot is written at KV size only and a chunk with one at
-//!   KV plus one state, so the same id is written at two sizes and the
-//!   KV-only writes are smaller than LMCache's.
-//! * Chunk length: with prefix caching vLLM ("align" mode) raises the
-//!   attention block size until one layer's attention page is at least one
-//!   layer's recurrent page (`vllm/platforms/interface.py:960-994`;
-//!   [`Geometry::vllm_block_size`]), and LMCache requires the chunk size to
-//!   be a multiple of the block size (`kv_layer_groups.py:750-755`). For the
-//!   hybrid models this crate's tests use, that rules out 256-token chunks.
-//!   At a valid chunk of k blocks, each recurrent object holds k pages per
-//!   linear layer, each padded to the attention page size
-//!   (`platforms/interface.py:1006-1009`); this model has one unpadded
-//!   snapshot per object.
-//! * Snapshot count: vLLM's align mode snapshots the state at the last
-//!   block boundary of each scheduler step (`vllm/config/cache.py:190-198`),
-//!   so a prompt longer than `max_num_batched_tokens` gets several
-//!   snapshots. [`StateMode::PerRequest`] models one per request and so
-//!   understates snapshots for long prompts.
+//! Not modelled:
+//!
+//! * Other requests in a scheduler step. They share
+//!   `max_num_batched_tokens`, so a request's steps are shorter than alone
+//!   and its snapshots fall elsewhere; that depends on the whole batch.
+//! * A hit in the remote store, unless the consumer passes it
+//!   ([`Prefill::hit_chunks`]): `kv expand` starts each prefill at the
+//!   request's first chunk given.
+//! * vLLM options that change the block size or the steps: an attention
+//!   backend whose kernel block alignment is above 16 tokens,
+//!   `mamba_cache_mode="all"`, `prefix_match_unit` (fine-grained prefix
+//!   hits), the shared-prefix checkpoint, Eagle's block drop, and
+//!   speculative decoding (which also widens the convolution state,
+//!   `vllm/model_executor/layers/mamba/mamba_utils.py:289-293`).
+//! * The state dtype: `mamba_ssm_dtype` is applied whenever a config sets
+//!   it, which is broader than vLLM ([`ModelSizes::from_config`](crate::ModelSizes::from_config)).
 //!
 //! # Object ids
 //!
@@ -77,12 +77,12 @@
 //! * [`StateLayout::Combined`]: with `separate_object_groups` off (the
 //!   default), LMCache has one object group per chunk, stored as one object
 //!   keyed by the chunk (`kv_layer_groups.py:682-687`). So a chunk has one id
-//!   per rank, slot 0, whether or not a write carries state. Because of the
-//!   simplified sizing above, a write with a snapshot
-//!   ([`ObjectKind::KvWithState`]) is larger than one without
-//!   ([`ObjectKind::Kv`]), and the same id can be written at two sizes.
-//! * [`StateLayout::Separate`]: the state is its own object under its own
-//!   key, slot 1 ([`ObjectKind::State`]); the chunk's KV object keeps slot 0.
+//!   per rank, slot 0, whether or not a write carries a snapshot
+//!   ([`ObjectKind::KvWithState`] or [`ObjectKind::Kv`]).
+//! * [`StateLayout::Separate`]: LMCache's object key includes the object
+//!   group (`ObjectKey.object_group_id`, `lmcache/v1/distributed/api.py:548-556`),
+//!   so the recurrent pages have their own key, slot 1
+//!   ([`ObjectKind::State`]); the chunk's KV object keeps slot 0.
 //!
 //! [`ObjectKind`] says what a write holds; it is not part of the id except
 //! that a separate state object has its own slot ([`ObjectKind::key_slot`]).
@@ -119,8 +119,8 @@
 //! that writes the same chunk without a snapshot replaces the
 //! state-carrying object. Example, per-request state: A = [1, 2, 3] is
 //! stored, chunk 2 is evicted, B = [1, 2, 3, 4] misses at chunk 2 and
-//! writes chunks 2-4, which replaces chunk 3's object with a KV-only one; a
-//! repeat of A then reuses nothing under SET and 3 chunks under
+//! writes chunks 2-4, which replaces chunk 3's object with one without a
+//! snapshot; a repeat of A then reuses nothing under SET and 3 chunks under
 //! insert-if-absent. The separate layout keeps chunk 3's state object either
 //! way. Chunks that are present but not resumable are not rewritten under
 //! SET (they are inside the prefix hit); under insert-if-absent only absent
@@ -139,14 +139,19 @@
 //! * For a model without recurrent state, the whole present prefix is
 //!   usable.
 //! * For a hybrid model, a prefix is usable only through the last present
-//!   chunk whose stored object carries state: the linear-attention layers
-//!   need the state where computation resumes, so a prefix that ends at a
-//!   KV-only chunk cannot be resumed from. [`ObjectMapper::lookup_ids`] gives
-//!   the ids to probe at a chunk. Combined: the one id; whether the object
-//!   stored there carries state depends on the write that stored it, so the
-//!   consumer must remember it ([`KvObject::kind`],
+//!   chunk whose stored object carries a snapshot: the linear-attention
+//!   layers need the state where computation resumes, so a prefix that ends
+//!   at a chunk without one cannot be resumed from. [`ObjectMapper::lookup_ids`]
+//!   gives the ids to probe at a chunk. Combined: the one id; whether the
+//!   object stored there carries a snapshot depends on the write that stored
+//!   it, so the consumer must remember it ([`KvObject::kind`],
 //!   [`ObjectKind::carries_state`]). Separate: the KV id and the state id;
-//!   the chunk is resumable when the state id is present.
+//!   the chunk is resumable when the state id is present, which is
+//!   LMCache's rule for a one-chunk window (`lmcache/v1/distributed/bitmap_ops/fold.py:1-31`).
+//!   With the combined layout LMCache's lookup treats the one object group
+//!   as full attention and does not check for a snapshot
+//!   (`kv_layer_groups.py:602-639`, `get_attn_desc`), so its hit can end at
+//!   a chunk whose pages are the null block.
 //!
 //! Under [`StateMode::PerRequest`] a request's snapshot sits on its own last
 //! chunk, so a later request with a longer prompt can resume through that
@@ -169,12 +174,14 @@ pub const SLOT_STATE: u64 = 1;
 /// What a write holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
-    /// Per-token KV of one chunk.
+    /// Per-token KV of one chunk. With the combined layout and a hybrid
+    /// model, also its recurrent pages without a snapshot.
     Kv,
     /// A recurrent-state snapshot on its own (separate layout).
     State,
     /// A chunk's KV and a state snapshot in one object (combined layout).
-    /// Same id as the chunk's [`Kv`](Self::Kv) writes; larger.
+    /// Same id and size as the chunk's [`Kv`](Self::Kv) writes, whose
+    /// recurrent pages hold no snapshot.
     KvWithState,
 }
 
@@ -324,7 +331,7 @@ impl ObjectMapper {
     /// model, `chunk_tokens` is not a multiple of vLLM's block size
     /// (LMCache refuses it); with [`StateMode::Steps`], the step budget
     /// [`Geometry::max_num_batched_tokens`] is below one block (LMCache's
-    /// connector refuses it, `lmcache/integration/vllm/lmcache_mp_connector.py:332-341`,
+    /// connector refuses it, `lmcache/integration/vllm/lmcache_mp_connector.py:332-340`,
     /// because a step must advance a whole block).
     pub fn new(geometry: &Geometry, chunk_tokens: u64) -> Result<Self, Error> {
         if chunk_tokens == 0 {
@@ -444,7 +451,7 @@ impl ObjectMapper {
     /// vLLM v0.31's align mode keeps a request's recurrent state at the end
     /// of each scheduler step that ends on a block boundary
     /// (`vllm/config/cache.py:190-198`), and LMCache stores the chunks a
-    /// step completed after the step (`lmcache/integration/vllm/lmcache_mp_metadata.py:188`
+    /// step completed after the step (`lmcache/integration/vllm/lmcache_mp_metadata.py:188-260`
     /// `GetStoreMetadata`), keeping each chunk's last block
     /// ([`Geometry::hybrid_layout`]). So a chunk carries a snapshot exactly
     /// when a step ends at its last token. For one request alone,

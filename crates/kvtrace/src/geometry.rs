@@ -138,8 +138,8 @@ impl ModelSizes {
     /// * State bytes per sequence: linear layers × `linear_num_value_heads` ×
     ///   `linear_key_head_dim` × `linear_value_head_dim` × state dtype bytes.
     ///   The state dtype is `mamba_ssm_dtype` whenever the config sets it
-    ///   (broader than vLLM, where only the Qwen3.5 config class copies it;
-    ///   part of the hybrid approximation), else the model dtype
+    ///   (broader than vLLM, where only the Qwen3.5 config class copies it),
+    ///   else the model dtype
     ///   (`torch_dtype`, else `dtype`, else bfloat16; not `kv_dtype`).
     ///
     /// Products that overflow `u64` are an error.
@@ -509,9 +509,9 @@ impl Geometry {
     /// for this hybrid model at this TP degree with prefix caching on
     /// ("align" mode), or `None` for a model without recurrent state or
     /// without [`ModelSizes::hybrid_pages`]. LMCache requires its chunk
-    /// size to be a multiple of it (`kv_layer_groups.py:750-755`).
+    /// size to be a multiple of it (`kv_layer_groups.py:749-754`).
     ///
-    /// `vllm/platforms/interface.py:960-994`: vLLM raises the block size
+    /// `vllm/platforms/interface.py:976-996`: vLLM raises the block size
     /// until one layer's attention page is at least one layer's recurrent
     /// (mamba) page:
     ///
@@ -587,10 +587,10 @@ impl Geometry {
     /// * A linear-attention layer is a sliding window of one block
     ///   (`lmcache/integration/vllm/kv_cache_groups.py:104-107`), so a chunk
     ///   of any number of blocks holds one page per layer, its last block's
-    ///   (`kv_layer_groups.py:557-561`, `578-600`; `get_slots_per_chunk_in_sw`
+    ///   (`kv_layer_groups.py:557-568`, `578-600`; `get_slots_per_chunk_in_sw`
     ///   sizes the object in `lmcache/v1/platform/cuda/cache_context.py:286-297`;
     ///   `downsample_and_stage_block_ids` keeps the last block,
-    ///   `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:177-283`).
+    ///   `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py:177-251`).
     ///
     /// So one rank stores `linear layers × block × head` bytes of recurrent
     /// pages per chunk object ([`HybridLayout::state_bytes`]).

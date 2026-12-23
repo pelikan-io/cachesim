@@ -26,9 +26,9 @@
 //! * `hf` (feature `hf-fetch`, on by default): fetch a model's `config.json`
 //!   from Hugging Face. Without the feature the crate has no HTTP client.
 //!
-//! Dense and MLA geometry is checked against vLLM and LMCache. Hybrid
-//! (linear-attention) geometry is an approximation pending a follow-up; the
-//! known differences are listed in the [`objects`] module docs.
+//! Geometry follows the source of vLLM and LMCache as cited, for dense, MLA
+//! and hybrid (linear-attention) models; what is not modelled for hybrid
+//! models is listed in the [`objects`] module docs.
 
 pub mod bailian;
 pub mod filter;
