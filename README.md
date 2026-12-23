@@ -247,7 +247,9 @@ under "Hybrid models" below.
 
 `cachesim convert -f mooncake` makes the first from a Mooncake trace, and
 `cachesim convert -f bailian` from a Qwen-Bailian trace;
-`cachesim kv expand` makes the second from the first.
+`cachesim kv expand` makes the second from the first. Between the two,
+`cachesim kv tiers` can filter a request trace through the serving engines'
+local cache tiers, leaving the requests as they reach the remote store.
 
 CLI change: `convert -f mooncake` used to write the object-level trace
 directly and took the model options (`--model`, `--model-config`,
@@ -415,6 +417,95 @@ and `kvtrace.chunks`. A version 2 file also has `kvtrace.tiers.*`: `duration`
 known, `tp`, `state_mode`, `state_layout`, and the derived `ranks` and
 `kv_bytes_per_token_per_rank`).
 
+#### Filtering through local tiers (`cachesim kv tiers`)
+
+`cachesim kv tiers` replays a version 1 request trace against the local
+cache tiers of one or more engine instances and writes a version 2 trace of
+what reaches the remote KV store. The model is specified in
+`docs/design/local-tiers.md`, from the source of vLLM v0.31.0 and LMCache
+v0.5.5: vLLM's GPU prefix cache, then LMCache's CPU tier and optional disk
+tier, then the remote, which all instances share. Each instance has its own
+local tiers.
+
+Per request, after routing it to an instance:
+
+- `local_chunks` (`L`) is the prefix the CPU tier, then the disk tier,
+  holds; the remote is not asked about those chunks, and `chunks` holds the
+  rest of the prompt's full chunks.
+- `gpu_skip_chunks` (`g`) counts the chunks at the start of `chunks` that the
+  GPU holds. The engine still asks the remote about them (LMCache's lookup
+  starts at the first chunk the local tiers miss) but does not load them.
+- Disk and remote hits are loaded into the CPU tier, except chunks the GPU
+  holds. Chunks the remote lacks are stored to CPU, disk and the remote.
+
+Routers (`--router`):
+
+- `round-robin` (default): request `i` goes to instance `i mod N`.
+- `session`: a request with a `session_id` goes to the instance a fixed hash
+  of the id selects (SplitMix64's first output with the id as seed, scaled to
+  `0..N`); one without goes to the
+  next instance of a round-robin counter that only such requests advance.
+  Mooncake traces have no sessions, so `session` routes them as
+  `round-robin` does.
+- `prefix`: production-stack's prefix-aware router on chunk ids. A trie
+  records which instances each prefix was sent to and is never trimmed; a
+  request goes to an instance on the deepest trie node its chunks reach,
+  chosen with a SplitMix64 generator seeded by `--router-seed`, and its
+  chunks are recorded under that instance. Because every node then has one
+  instance, the choice is random only for a request whose first chunk has
+  not been seen, which may go to any instance; every later request with the
+  same first chunk goes to the same one. If every request starts with the
+  same chunk, for example a shared system prompt, `prefix` sends all of them
+  to one instance and the others stay empty; this is the case for the
+  Mooncake conversation trace. The summary prints the requests per instance.
+  The same seed gives the same routing on every platform.
+
+Capacities: `--gpu-capacity-tokens` is required (vLLM sizes its cache by
+profiling; a deployment's value is `num_gpu_blocks × block_size`), and 0
+turns the GPU tier off. `--cpu-bytes` (default 5 GiB, LMCache's
+`max_local_cpu_size`) and `--disk-bytes` (default 0, off) are per worker and
+are divided by one tensor-parallel rank's chunk size from the geometry
+options, rounded down. A capacity that is not 0 but holds less than one
+chunk is refused. The derived chunk capacities are printed and recorded
+in the output (`kvtrace.tiers.*_chunks`).
+
+The model treats every request as taking no time: each is served
+completely, in arrival order, before the next on its instance, and nothing
+is pinned between requests (`kvtrace.tiers.duration = zero`). The remote
+holds every chunk ever stored. Zero duration overstates local hits
+(approximation A1); the unbounded remote understates them, because a chunk
+a finite remote evicted would be stored again into the local tiers (A5).
+The design document lists these and the other approximations (A1 to A10)
+with the direction of their error.
+
+Refused, with no output written: an input that is already version 2,
+hybrid geometry (the model covers LMCache's in-process connector, which
+hybrid models do not use), a GPU tier that is on and smaller than the
+trace's `kvtrace.max_chunks`, and a request whose `chunks` lists an id twice
+(the error names the request; the Mooncake fixture in
+`crates/kvtrace/tests/fixtures` has none).
+
+The summary on stderr gives the capacities in chunks, the requests, the
+chunks in and out, the chunks served by the CPU and disk tiers (chunks in
+minus chunks out), the total of `gpu_skip_chunks`, the requests per instance,
+and the number of requests whose load into the CPU tier or
+store had more chunks than the CPU tier holds. For those requests the model
+can differ from LMCache: for a store that does not fit, LMCache keeps the
+first chunks and the model the last (approximation A6). When the CPU
+tier is off, the summary says the count was not made and the footer records 0.
+
+The output footer has the `kvtrace.tiers.*` keys, the input's
+`kvtrace.source.*` and `kvtrace.converter.*` keys, `kvtrace.requests`,
+`kvtrace.chunks` (chunks in the output), and `kvtrace.filter.input.file`,
+`kvtrace.filter.input.sha256`, `kvtrace.filter.chunks_in`,
+`kvtrace.filter.local_chunks`, `kvtrace.filter.gpu_skip_chunks`,
+`kvtrace.filter.cpu_overflow_requests` and
+`kvtrace.filter.instance_requests` (comma-separated, in instance order).
+
+With every tier at 0 (`--gpu-capacity-tokens 0 --cpu-bytes 0 --disk-bytes
+0`), `kv expand` of the output gives the same rows as `kv expand` of the
+input, for any router and instance count; the tests check this.
+
 #### Expanding to KV-cache objects (`cachesim kv expand`)
 
 A version 2 (filtered) request trace expands to rows for its `chunks` column
@@ -423,8 +514,8 @@ objects per chunk at the same sizes as the recorded one, because the filter
 converted byte capacities to chunks with that geometry; the model name is not
 compared. The engine does not load the first `gpu_skip_chunks` entries of
 `chunks` from the remote store, but their rows are GETs like the others, so a
-replayer that counts hit bytes overstates them. `cachesim simulate` reports
-hit and miss counts only.
+replayer that counts hit bytes overstates them. `cachesim simulate` does not
+report bytes, so its counts are not affected.
 
 Objects (defaults follow LMCache v0.5.5):
 
@@ -674,7 +765,9 @@ crates/
 │   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
 │   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
-│   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of one engine instance
+│   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of an instance; instances sharing a remote
+│   │   ├── router.rs    # round-robin, session and prefix routers; SplitMix64
+│   │   ├── filter.rs    # filter_to_parquet: request trace → version 2 trace (kv tiers)
 │   │   └── hf.rs        # Hugging Face config.json fetch and cache (hf-fetch feature)
 │   └── tests/fixtures/  # Mooncake and Qwen-Bailian traces, model configs
 └── cachesim/            # Package `cachesim-rs`: library `cachesim`, binary `cachesim`
@@ -845,8 +938,19 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   converts a **`TierConfig`** (GPU tokens, CPU and disk bytes) to chunks with
   a `Geometry` and refuses hybrid geometry. `cpu()`, `disk()` and
   `gpu()` return the tiers (**`LruTier`**, **`GpuTier`**) for reading their
-  contents. Routers, the driver that writes a version 2 file, and a CLI
-  are not implemented yet.
+  contents. The remote is a **`Remote`** (the set of chunk ids ever stored)
+  passed to `serve`, so that instances share it. **`Cluster`** holds the
+  instances, one `Remote` and a **`Router`**; its `serve(&request)` routes
+  the request and returns the instance and the `Served`.
+- **`Router`**, **`RouterKind`** (`router`) — `round-robin`, `session` and
+  `prefix`, as described under `kv tiers`; **`SplitMix64`** is the prefix
+  router's generator and **`session_instance()`** the session hash. Both are
+  defined in the crate, so routing does not change with the platform or Rust
+  version.
+- **`filter_to_parquet()`** (`filter`) — streams a version 1 request trace
+  through a `Cluster` into a version 2 file, with **`FilterOptions`**
+  (instances, router, seed, `TierConfig`) and a `Geometry`; returns a
+  **`FilterSummary`**. `cachesim kv tiers` calls it.
 - **`hf::fetch_config()`** — return a model's `config.json`, from the cache or
   downloaded. Built with the `hf-fetch` feature (default on).
 
@@ -926,6 +1030,7 @@ theoretical upper bounds when evaluating online policies.
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
+| `kv tiers`  | Filter a request trace through local cache tiers to what reaches the remote store |
 | `gen`       | Write a synthetic object-level trace from a pattern          |
 
 ## Usage
@@ -948,6 +1053,12 @@ cachesim convert -i qwen_coder_blksz_16.jsonl -o coder-requests.parquet -f baili
 
 # Expand it into KV-cache objects, model config from Hugging Face
 cachesim kv expand -i conv-requests.parquet -o conv.parquet --model Qwen/Qwen3-8B
+
+# Filter it through 4 instances' local tiers (GPU 200,000 tokens, the default
+# 5 GiB CPU tier, round-robin), then expand what reaches the remote
+cachesim kv tiers -i conv-requests.parquet -o conv-remote.parquet \
+    --instances 4 --gpu-capacity-tokens 200000 --model Qwen/Qwen3-8B
+cachesim kv expand -i conv-remote.parquet -o conv-remote-objects.parquet --model Qwen/Qwen3-8B
 
 # Hybrid model, tensor parallel 8, offline with a local config.json.
 # Qwen3.8-27B has 4 KV heads, so each of the 8 ranks holds 1/4 of the KV
@@ -1051,6 +1162,24 @@ is required):
     --state-mode <MODE>          per-request | per-chunk [default: per-request]
     --state-layout <LAYOUT>      combined | separate [default: combined]
 ```
+
+### `kv tiers` options
+
+```
+-i, --input <PATH>               Version 1 request trace (required)
+-o, --output <PATH>              Output version 2 request trace (required)
+    --instances <N>              Engine instances [default: 1]
+    --router <ROUTER>            round-robin | session | prefix [default: round-robin]
+    --router-seed <SEED>         Seed of the prefix router's tie-breaks [default: 0]
+    --gpu-capacity-tokens <N>    GPU prefix cache per instance, in tokens; 0 = off (required)
+    --cpu-bytes <BYTES>          LMCache CPU tier per worker; K/M/G suffixes [default: 5G]
+    --disk-bytes <BYTES>         LMCache disk tier per worker; 0 = off [default: 0]
+    --policy <POLICY>            CPU and disk eviction policy: lru [default: lru]
+```
+
+The model geometry options are those of `kv expand`. Only dense and MLA
+models are accepted: a hybrid config or `--state-bytes` above 0 is refused,
+and `--state-mode` and `--state-layout` have no effect.
 
 ### `gen` options
 

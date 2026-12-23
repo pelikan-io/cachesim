@@ -4,8 +4,11 @@
 //! operations" and "Steps for one request").
 //!
 //! [`LocalTiers::serve`] runs steps 2 to 8 of that document for one request
-//! and returns the chunks that reach the remote store ([`Served`]). Routing
-//! (step 1), file I/O and the request-trace version 2 format are not here.
+//! on one instance and returns the chunks that reach the remote store
+//! ([`Served`]). The remote ([`Remote`], the set of chunk ids ever stored) is
+//! shared by all instances and passed in. [`Cluster`] holds the instances,
+//! their remote and a [`Router`], and runs all of
+//! steps 1 to 8. File I/O is in [`crate::filter`].
 //!
 //! The model covers dense and MLA models only; hybrid geometry is refused
 //! ([`TierCapacities::from_config`]).
@@ -15,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::router::Router;
 use crate::{Error, Geometry, Request};
 
 /// LMCache's default CPU capacity per worker, `max_local_cpu_size = 5.0` GiB.
@@ -231,7 +235,8 @@ impl LruTier {
         }
     }
 
-    pub fn is_pinned(&self, id: u64) -> bool {
+    #[cfg(test)]
+    fn is_pinned(&self, id: u64) -> bool {
         self.pins.contains(&id)
     }
 
@@ -438,7 +443,8 @@ impl TierCapacities {
     /// the first rank stores, at full size.
     ///
     /// Refuses hybrid geometry (a model with recurrent state), a
-    /// `chunk_tokens` of 0, and a geometry whose chunk size is 0 bytes.
+    /// `chunk_tokens` of 0, a geometry whose chunk size is 0 bytes, and a
+    /// capacity that is not 0 but holds less than one chunk.
     pub fn from_config(
         config: &TierConfig,
         geometry: &Geometry,
@@ -465,11 +471,24 @@ impl TierCapacities {
                 "the geometry's chunk size is 0 bytes (0 KV bytes per token)".into(),
             ));
         }
-        let chunks = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        let chunks = |name: &str, capacity: u64, chunk: u64, unit: &str| {
+            if capacity > 0 && capacity < chunk {
+                return Err(refuse(format!(
+                    "{name} {capacity} is less than one chunk ({chunk} {unit}); use 0 to turn \
+                     the tier off"
+                )));
+            }
+            Ok(usize::try_from(capacity / chunk).unwrap_or(usize::MAX))
+        };
         Ok(Self {
-            gpu_chunks: chunks(config.gpu_capacity_tokens / u64::from(chunk_tokens)),
-            cpu_chunks: chunks(config.cpu_bytes / chunk_bytes),
-            disk_chunks: chunks(config.disk_bytes / chunk_bytes),
+            gpu_chunks: chunks(
+                "gpu_capacity_tokens",
+                config.gpu_capacity_tokens,
+                u64::from(chunk_tokens),
+                "tokens",
+            )?,
+            cpu_chunks: chunks("cpu_bytes", config.cpu_bytes, chunk_bytes, "bytes")?,
+            disk_chunks: chunks("disk_bytes", config.disk_bytes, chunk_bytes, "bytes")?,
         })
     }
 }
@@ -499,20 +518,90 @@ pub struct Served {
     /// `r`: the remote's prefix hit on [`chunks`](Self::chunks), with the
     /// remote unbounded (every chunk ever stored).
     pub remote_prefix: usize,
+    /// Chunks step 5 loaded into the CPU tier: `c[max(Lc, G)..L + r)` when
+    /// `L + r > G`, otherwise none.
+    pub loads: usize,
+    /// Chunks step 6 stored: `c[L + r..n)`.
+    pub stores: usize,
 }
 
-/// The local tiers of one engine instance and the remote it stores to.
-///
-/// The remote is the set of chunk ids ever stored (an unbounded remote,
-/// approximation A5). It belongs to this value, so two `LocalTiers`
-/// do not see each other's stores.
+impl Served {
+    /// Whether this request's step-5 load or step-6 store has more chunks
+    /// than a CPU tier of `cpu_chunks` holds (approximation A6 of the design
+    /// document). Always false for a CPU tier that is off (0 chunks).
+    pub fn exceeds_cpu(&self, cpu_chunks: usize) -> bool {
+        cpu_chunks > 0 && (self.loads > cpu_chunks || self.stores > cpu_chunks)
+    }
+}
+
+/// The remote store as the filter models it: the set of chunk ids ever
+/// stored, by any instance (an unbounded remote, approximation A5). All
+/// instances of a [`Cluster`] share one.
+#[derive(Debug, Clone, Default)]
+pub struct Remote {
+    stored: HashSet<u64>,
+}
+
+impl Remote {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `id` has been stored.
+    pub fn contains(&self, id: u64) -> bool {
+        self.stored.contains(&id)
+    }
+
+    /// Chunks stored.
+    pub fn len(&self) -> usize {
+        self.stored.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stored.is_empty()
+    }
+
+    /// Length of the longest prefix of `chunks` that has been stored.
+    pub fn prefix_len(&self, chunks: &[u64]) -> usize {
+        chunks.iter().take_while(|id| self.contains(**id)).count()
+    }
+
+    fn insert(&mut self, id: u64) {
+        self.stored.insert(id);
+    }
+}
+
+/// Refuse a request that is already filtered (its `chunks` is a suffix of
+/// the prompt) or whose `chunks` holds an id twice. `seen` is scratch.
+fn check_request(req: &Request, seen: &mut HashSet<u64>) -> Result<(), Error> {
+    if req.has_tier_fields() {
+        return Err(refuse(format!(
+            "request {} (timestamp {}) has a nonzero local_chunks, gpu_skip_chunks or \
+             instance: it is already filtered",
+            req.req_id, req.timestamp
+        )));
+    }
+    seen.clear();
+    for &id in &req.chunks {
+        if !seen.insert(id) {
+            return Err(refuse(format!(
+                "request {} (timestamp {}) holds chunk id {id} twice",
+                req.req_id, req.timestamp
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The local tiers of one engine instance. The remote it stores to is a
+/// [`Remote`] passed to [`serve`](Self::serve), so that instances can share
+/// one.
 #[derive(Debug, Clone)]
 pub struct LocalTiers {
     chunk_tokens: u32,
     gpu: GpuTier,
     cpu: LruTier,
     disk: LruTier,
-    remote: HashSet<u64>,
     /// Scratch set for the repeated-id check.
     seen: HashSet<u64>,
 }
@@ -544,7 +633,6 @@ impl LocalTiers {
             gpu: GpuTier::new(gpu),
             cpu: LruTier::new(capacities.cpu_chunks),
             disk: LruTier::new(capacities.disk_chunks),
-            remote: HashSet::new(),
             seen: HashSet::new(),
         })
     }
@@ -565,34 +653,24 @@ impl LocalTiers {
         &self.disk
     }
 
-    /// Whether the remote holds `id` (it has been stored).
-    pub fn remote_holds(&self, id: u64) -> bool {
-        self.remote.contains(&id)
-    }
-
-    /// Chunks the remote holds.
-    pub fn remote_len(&self) -> usize {
-        self.remote.len()
-    }
-
     /// Steps 2 to 8 of the design document for one request routed to this
-    /// instance.
+    /// instance, with `remote` as the remote store.
     ///
-    /// Refuses, with the tiers unchanged, a request whose `chunks` holds an
-    /// id twice and, when the GPU tier is on, a request with more chunks
-    /// than the GPU tier holds.
-    pub fn serve(&mut self, req: &Request) -> Result<Served, Error> {
+    /// Refuses, with the tiers and `remote` unchanged, a request with a
+    /// nonzero `local_chunks`, `gpu_skip_chunks` or `instance` (it is
+    /// already filtered), a request whose `chunks` holds an id twice and,
+    /// when the GPU tier is on, a request with more chunks than the GPU tier
+    /// holds.
+    pub fn serve(&mut self, req: &Request, remote: &mut Remote) -> Result<Served, Error> {
+        check_request(req, &mut self.seen)?;
+        self.serve_distinct(req, remote)
+    }
+
+    /// [`serve`](Self::serve) for a request already checked to hold
+    /// distinct ids.
+    fn serve_distinct(&mut self, req: &Request, remote: &mut Remote) -> Result<Served, Error> {
         let c = &req.chunks[..];
         let n = c.len();
-        self.seen.clear();
-        for &id in c {
-            if !self.seen.insert(id) {
-                return Err(refuse(format!(
-                    "request {} (timestamp {}) holds chunk id {id} twice",
-                    req.req_id, req.timestamp
-                )));
-            }
-        }
         let gpu_cap = self.gpu.capacity();
         if gpu_cap > 0 && n > gpu_cap {
             return Err(refuse(format!(
@@ -618,13 +696,12 @@ impl LocalTiers {
         self.disk.touch_rev(&c[lc..l]);
 
         // Step 4: the remote's prefix hit after the local one.
-        let r = c[l..]
-            .iter()
-            .take_while(|id| self.remote.contains(id))
-            .count();
+        let r = remote.prefix_len(&c[l..]);
 
         // Step 5: loads into the CPU tier, with the CPU hits pinned.
+        let mut loads = 0;
         if l + r > g_prefix {
+            loads = l + r - lc.max(g_prefix);
             for &id in &c[..lc] {
                 self.cpu.pin(id);
             }
@@ -643,7 +720,7 @@ impl LocalTiers {
             if !self.disk.touch(id) {
                 self.disk.insert(id);
             }
-            self.remote.insert(id);
+            remote.insert(id);
         }
 
         // Step 7: GPU update.
@@ -657,13 +734,77 @@ impl LocalTiers {
             gpu_prefix: g_prefix,
             cpu_prefix: lc,
             remote_prefix: r,
+            loads,
+            stores: n - l - r,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instances sharing a remote
+// ---------------------------------------------------------------------------
+
+/// Engine instances with their own local tiers, one shared [`Remote`] and a
+/// [`Router`]: steps 1 to 8 of the design document.
+#[derive(Debug, Clone)]
+pub struct Cluster {
+    router: Router,
+    instances: Vec<LocalTiers>,
+    remote: Remote,
+    /// Scratch set for the repeated-id check.
+    seen: HashSet<u64>,
+}
+
+impl Cluster {
+    /// [`Router::instances`] instances, each with empty tiers of
+    /// `capacities`, and an empty remote. Refuses what [`LocalTiers::new`]
+    /// refuses.
+    pub fn new(
+        router: Router,
+        capacities: TierCapacities,
+        chunk_tokens: u32,
+        max_chunks: usize,
+    ) -> Result<Self, Error> {
+        let tiers = LocalTiers::new(capacities, chunk_tokens, max_chunks)?;
+        Ok(Self {
+            instances: vec![tiers; router.instances() as usize],
+            router,
+            remote: Remote::new(),
+            seen: HashSet::new(),
+        })
+    }
+
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// Instance `k`'s tiers. Panics if `k` is not below the instance count.
+    pub fn instance(&self, k: u32) -> &LocalTiers {
+        &self.instances[k as usize]
+    }
+
+    pub fn remote(&self) -> &Remote {
+        &self.remote
+    }
+
+    /// Route `req` (step 1), then serve it on the chosen instance (steps 2
+    /// to 8). Returns the instance and what its tiers did.
+    ///
+    /// Refuses a request that is already filtered or whose `chunks` holds an
+    /// id twice before routing it, so the router, the tiers and the remote are unchanged; and what
+    /// [`LocalTiers::serve`] refuses.
+    pub fn serve(&mut self, req: &Request) -> Result<(u32, Served), Error> {
+        check_request(req, &mut self.seen)?;
+        let k = self.router.route(req)?;
+        let served = self.instances[k as usize].serve_distinct(req, &mut self.remote)?;
+        Ok((k, served))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::RouterKind;
     use crate::ModelSizes;
 
     // -- LRU tier ----------------------------------------------------------
@@ -713,6 +854,64 @@ mod tests {
         assert!(!t.is_pinned(1));
         assert_eq!(t.insert(6), Insert::Added);
         assert_eq!(t.ids(), [3, 5, 6]);
+    }
+
+    /// A capacity below one chunk is refused, not rounded to an off tier.
+    #[test]
+    fn capacity_below_one_chunk_is_refused() {
+        // 2 ranks of 5 KV bytes per token: 1280 bytes per 256-token chunk.
+        let mut g = crate::Geometry::new(ModelSizes::explicit(10, 0));
+        g.tp = 2;
+        let of = |gpu, cpu, disk| {
+            let config = TierConfig {
+                gpu_capacity_tokens: gpu,
+                cpu_bytes: cpu,
+                disk_bytes: disk,
+            };
+            TierCapacities::from_config(&config, &g, 256)
+                .map(|c| (c.gpu_chunks, c.cpu_chunks, c.disk_chunks))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(of(0, 0, 0), Ok((0, 0, 0)));
+        assert_eq!(of(256, 1280, 2559), Ok((1, 1, 1)));
+        for (got, want) in [
+            (
+                of(255, 0, 0),
+                "gpu_capacity_tokens 255 is less than one chunk (256 tokens)",
+            ),
+            (
+                of(0, 1279, 0),
+                "cpu_bytes 1279 is less than one chunk (1280 bytes)",
+            ),
+            (
+                of(0, 0, 1),
+                "disk_bytes 1 is less than one chunk (1280 bytes)",
+            ),
+        ] {
+            let err = got.unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    /// A filtered request's `chunks` is a suffix, so it cannot be served as
+    /// a whole prompt.
+    #[test]
+    fn a_filtered_request_is_refused() {
+        let capacities = TierCapacities {
+            gpu_chunks: 0,
+            cpu_chunks: 2,
+            disk_chunks: 0,
+        };
+        let mut req = Request::new(0, 0, 1024, 1, vec![3, 4]);
+        req.local_chunks = 2;
+        let mut tiers = LocalTiers::new(capacities, 256, 2).unwrap();
+        let mut remote = Remote::new();
+        let err = tiers.serve(&req, &mut remote).unwrap_err().to_string();
+        assert!(err.contains("already filtered"), "{err}");
+        assert!(tiers.cpu().is_empty() && !remote.contains(3));
+        let router = Router::new(RouterKind::RoundRobin, 1, 0).unwrap();
+        let mut cluster = Cluster::new(router, capacities, 256, 2).unwrap();
+        assert!(cluster.serve(&req).is_err());
     }
 
     #[test]
@@ -924,8 +1123,11 @@ mod tests {
     }
 
     fn run_example(tiers: &mut LocalTiers, rows: &[Row]) {
+        let mut rm = Remote::new();
         for (i, row) in rows.iter().enumerate() {
-            let s = tiers.serve(&req(i as u64 + 1, row.chunks, row.t)).unwrap();
+            let s = tiers
+                .serve(&req(i as u64 + 1, row.chunks, row.t), &mut rm)
+                .unwrap();
             let at = format!("request {} ({:?})", i + 1, row.chunks);
             assert_eq!(
                 (s.chunks.as_slice(), s.local_chunks, s.gpu_skip_chunks),
@@ -995,23 +1197,26 @@ mod tests {
     fn steps_not_covered_by_the_examples() {
         // The pins end before step 6: storing 3 evicts 2, a lookup hit.
         let mut t = LocalTiers::new(caps(0, 2, 0), 256, 3).unwrap();
-        t.serve(&req(1, &[1, 2], 522)).unwrap();
-        t.serve(&req(2, &[1, 2, 3], 778)).unwrap();
+        let mut rm = Remote::new();
+        t.serve(&req(1, &[1, 2], 522), &mut rm).unwrap();
+        t.serve(&req(2, &[1, 2, 3], 778), &mut rm).unwrap();
         assert_eq!(t.cpu().ids(), [1, 3]);
         assert!(!t.cpu().is_pinned(1));
 
         // Step 6 touches a chunk the disk already holds.
         let mut t = LocalTiers::new(caps(0, 0, 3), 256, 2).unwrap();
-        t.serve(&req(1, &[1, 2], 522)).unwrap();
-        t.serve(&req(2, &[9, 1], 522)).unwrap();
+        let mut rm = Remote::new();
+        t.serve(&req(1, &[1, 2], 522), &mut rm).unwrap();
+        t.serve(&req(2, &[9, 1], 522), &mut rm).unwrap();
         assert_eq!(t.disk().ids(), [2, 9, 1]);
 
         // The disk lookup starts at c[Lc], with c[0] absent from the disk.
         let mut t = LocalTiers::new(caps(0, 1, 1), 256, 2).unwrap();
-        t.serve(&req(1, &[1, 2], 522)).unwrap();
-        t.serve(&req(2, &[1], 266)).unwrap();
+        let mut rm = Remote::new();
+        t.serve(&req(1, &[1, 2], 522), &mut rm).unwrap();
+        t.serve(&req(2, &[1], 266), &mut rm).unwrap();
         assert_eq!((t.cpu().ids(), t.disk().ids()), (vec![1], vec![2]));
-        let s = t.serve(&req(3, &[1, 2], 522)).unwrap();
+        let s = t.serve(&req(3, &[1, 2], 522), &mut rm).unwrap();
         assert_eq!((s.cpu_prefix, s.local_chunks), (1, 2));
     }
 
@@ -1043,8 +1248,9 @@ mod tests {
     #[test]
     fn zero_capacity_control() {
         let mut t = LocalTiers::new(caps(0, 0, 0), 256, 4).unwrap();
+        let mut rm = Remote::new();
         for r in control_trace() {
-            let s = t.serve(&r).unwrap();
+            let s = t.serve(&r, &mut rm).unwrap();
             assert_eq!(s.chunks, r.chunks);
             assert_eq!((s.local_chunks, s.gpu_skip_chunks, s.gpu_prefix), (0, 0, 0));
             assert!(t.cpu().is_empty() && t.disk().is_empty() && t.gpu().is_empty());
@@ -1056,9 +1262,10 @@ mod tests {
     #[test]
     fn gpu_only_control() {
         let mut t = LocalTiers::new(caps(4, 0, 0), 256, 4).unwrap();
+        let mut rm = Remote::new();
         let mut skipped = 0;
         for r in control_trace() {
-            let s = t.serve(&r).unwrap();
+            let s = t.serve(&r, &mut rm).unwrap();
             assert_eq!(s.chunks, r.chunks);
             assert_eq!(s.local_chunks, 0);
             assert_eq!(s.gpu_skip_chunks, s.gpu_prefix);
@@ -1099,21 +1306,23 @@ mod tests {
     #[test]
     fn refuses_repeated_chunk_id() {
         let mut t = LocalTiers::new(caps(4, 4, 4), 256, 4).unwrap();
-        t.serve(&req(1, &[1, 2], 600)).unwrap();
+        let mut rm = Remote::new();
+        t.serve(&req(1, &[1, 2], 600), &mut rm).unwrap();
         let before = (t.gpu().ids(), t.cpu().ids(), t.disk().ids());
-        let err = t.serve(&req(7, &[3, 1, 3], 900)).unwrap_err();
+        let err = t.serve(&req(7, &[3, 1, 3], 900), &mut rm).unwrap_err();
         assert!(
             matches!(&err, Error::Tiers(m) if m.contains("request 7") && m.contains("chunk id 3 twice")),
             "{err}"
         );
         assert_eq!((t.gpu().ids(), t.cpu().ids(), t.disk().ids()), before);
-        assert!(!t.remote_holds(3));
+        assert!(!rm.contains(3));
     }
 
     #[test]
     fn refuses_request_larger_than_gpu() {
         let mut t = LocalTiers::new(caps(2, 4, 0), 256, 2).unwrap();
-        let err = t.serve(&req(3, &[1, 2, 3], 900)).unwrap_err();
+        let mut rm = Remote::new();
+        let err = t.serve(&req(3, &[1, 2, 3], 900), &mut rm).unwrap_err();
         assert!(
             matches!(&err, Error::Tiers(m) if m.contains("request 3")),
             "{err}"
@@ -1143,5 +1352,109 @@ mod tests {
         assert!(TierCapacities::from_config(&config, &geometry, 0).is_err());
         let zero = Geometry::new(ModelSizes::explicit(0, 0));
         assert!(TierCapacities::from_config(&config, &zero, 256).is_err());
+    }
+
+    // -- Instances sharing a remote ----------------------------------------
+
+    fn cluster(kind: RouterKind, n: u32, c: TierCapacities) -> Cluster {
+        Cluster::new(Router::new(kind, n, 0).unwrap(), c, 256, 4).unwrap()
+    }
+
+    /// A chunk stored through instance 0 is a remote hit on instance 1, and
+    /// is not in instance 1's local tiers until instance 1 loads it.
+    #[test]
+    fn instances_share_the_remote_not_the_local_tiers() {
+        let mut c = cluster(RouterKind::RoundRobin, 2, caps(4, 4, 4));
+        let (k, s) = c.serve(&req(1, &[1, 2, 3], 778)).unwrap();
+        assert_eq!((k, s.remote_prefix, s.stores), (0, 0, 3));
+        assert!(c.remote().contains(1) && c.remote().contains(3));
+        assert!(c.instance(1).cpu().is_empty() && c.instance(1).gpu().is_empty());
+
+        let (k, s) = c.serve(&req(2, &[1, 2, 3], 778)).unwrap();
+        assert_eq!(k, 1);
+        assert_eq!(s.chunks, [1, 2, 3]);
+        assert_eq!(
+            (
+                s.local_chunks,
+                s.gpu_prefix,
+                s.remote_prefix,
+                s.loads,
+                s.stores
+            ),
+            (0, 0, 3, 3, 0)
+        );
+        // Instance 1 loaded the chunks into its own CPU tier; loads do not
+        // go to disk.
+        assert_eq!(c.instance(1).cpu().ids(), [1, 2, 3]);
+        assert!(c.instance(1).disk().is_empty());
+        assert_eq!(c.instance(0).disk().ids(), [1, 2, 3]);
+
+        // Back on instance 0, its own CPU tier serves the prefix.
+        let (k, s) = c.serve(&req(3, &[1, 2, 3], 778)).unwrap();
+        assert_eq!((k, s.local_chunks, s.chunks.len()), (0, 3, 0));
+    }
+
+    /// One instance: every router sends every request to it, so the output
+    /// is the same (the third control of the design document).
+    #[test]
+    fn one_instance_gives_the_same_output_for_every_router() {
+        let mut trace = control_trace();
+        for (i, r) in trace.iter_mut().enumerate() {
+            r.session_id = (i % 3 != 0).then_some(i as u64 % 4);
+        }
+        let run = |kind| {
+            let mut c = cluster(kind, 1, caps(4, 3, 5));
+            trace
+                .iter()
+                .map(|r| c.serve(r).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let rr = run(RouterKind::RoundRobin);
+        assert!(rr.iter().all(|(k, _)| *k == 0));
+        assert!(rr.iter().any(|(_, s)| s.local_chunks > 0));
+        assert_eq!(run(RouterKind::Session), rr);
+        assert_eq!(run(RouterKind::Prefix), rr);
+    }
+
+    #[test]
+    fn loads_stores_and_the_a6_count() {
+        // Example 2's S8 on one instance: loads 2 (disk), 3 and 4 (remote).
+        let mut t = LocalTiers::new(caps(4, 3, 5), 256, 4).unwrap();
+        let mut rm = Remote::new();
+        let mut last = None;
+        for (i, (c, tokens)) in [
+            (&[1u64, 2, 3, 4][..], 1024),
+            (&[1, 2, 3, 4], 1024),
+            (&[1, 2, 3], 768),
+            (&[1, 2], 522),
+            (&[5, 6, 7], 778),
+            (&[5, 6, 7], 778),
+            (&[1], 256),
+            (&[1, 2, 3, 4], 1034),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = t.serve(&req(i as u64, c, tokens), &mut rm).unwrap();
+            if i == 0 {
+                assert_eq!((s.loads, s.stores), (0, 4));
+                assert!(s.exceeds_cpu(3));
+            }
+            last = Some(s);
+        }
+        let s8 = last.unwrap();
+        assert_eq!((s8.loads, s8.stores), (3, 0));
+        assert!(!s8.exceeds_cpu(3));
+        assert!(s8.exceeds_cpu(2));
+        assert!(!s8.exceeds_cpu(0), "a CPU tier that is off is not counted");
+    }
+
+    /// A refused request leaves the router unchanged.
+    #[test]
+    fn a_refused_request_is_not_routed() {
+        let mut c = cluster(RouterKind::RoundRobin, 2, caps(0, 4, 0));
+        assert!(c.serve(&req(1, &[1, 1], 600)).is_err());
+        assert!(c.remote().is_empty());
+        assert_eq!(c.serve(&req(2, &[1], 600)).unwrap().0, 0);
     }
 }

@@ -9,7 +9,10 @@ use cachesim::kv::expand_to_parquet;
 use cachesim::kvtrace::bailian::{convert_bailian, BailianOptions};
 use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
-use cachesim::kvtrace::{sha256_hex, Geometry, ModelSizes, StateLayout, StateMode, DTYPE_NAMES};
+use cachesim::kvtrace::{
+    filter_to_parquet, sha256_hex, FilterOptions, Geometry, ModelSizes, RouterKind, StateLayout,
+    StateMode, TierConfig, DTYPE_NAMES,
+};
 use cachesim::oracle::OraclePolicy;
 use cachesim::simulator::{
     simulate_cuckoo, simulate_oracle, simulate_segcache, CuckooConfig, SimConfig, SimResult,
@@ -201,7 +204,141 @@ enum KvCommand {
         #[command(flatten)]
         geometry: GeometryArgs,
     },
+
+    /// Filter a request trace through each engine instance's local cache
+    /// tiers (vLLM's GPU prefix cache, LMCache's CPU and disk backends) and
+    /// write the requests as they reach the remote store, which all
+    /// instances share.
+    ///
+    /// The output is a version 2 request trace: `chunks` holds the chunks
+    /// after the local hit, with `local_chunks`, `gpu_skip_chunks` and
+    /// `instance` per request. Requests take no time (each is served
+    /// completely before the next) and the remote keeps every chunk ever
+    /// stored. Dense and MLA models only. The model is specified in
+    /// docs/design/local-tiers.md in the cachesim repository.
+    Tiers(TiersCmd),
     // A KV simulation mode that replays request traces directly goes here.
+}
+
+/// `kv tiers`.
+#[derive(Args)]
+struct TiersCmd {
+    /// Version 1 request trace (Parquet), from `convert -f mooncake` or
+    /// `-f bailian`.
+    #[arg(short, long)]
+    input: PathBuf,
+
+    /// Output version 2 request trace (Parquet).
+    #[arg(short, long)]
+    output: PathBuf,
+
+    #[command(flatten)]
+    tiers: TierArgs,
+
+    #[command(flatten)]
+    geometry: GeometryArgs,
+}
+
+/// Local-tier configuration for `kv tiers`.
+#[derive(Args)]
+#[command(next_help_heading = "Local tiers")]
+struct TierArgs {
+    /// Engine instances. Each has its own local tiers; all share the remote.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    instances: u32,
+
+    /// How requests are assigned to instances.
+    #[arg(long, value_enum, default_value_t = RouterArg::RoundRobin)]
+    router: RouterArg,
+
+    /// Seed of the prefix router's random choice among tied instances.
+    #[arg(long, value_name = "SEED", default_value_t = 0)]
+    router_seed: u64,
+
+    /// GPU prefix-cache capacity per instance, in tokens: vLLM's
+    /// num_gpu_blocks × block_size. 0 turns the GPU tier off; otherwise it
+    /// must hold the full chunks of the trace's longest request.
+    #[arg(long, value_name = "TOKENS")]
+    gpu_capacity_tokens: u64,
+
+    /// LMCache CPU capacity per worker (max_local_cpu_size). K, M and G
+    /// mean 1024, 1024² and 1024³. 0 turns the CPU tier off; otherwise it
+    /// must hold at least one chunk.
+    #[arg(long, value_name = "BYTES", default_value = "5G", value_parser = parse_bytes)]
+    cpu_bytes: u64,
+
+    /// LMCache disk capacity per worker (max_local_disk_size), with the same
+    /// suffixes. 0 turns the disk tier off; otherwise it must hold at least
+    /// one chunk.
+    #[arg(long, value_name = "BYTES", default_value = "0", value_parser = parse_bytes)]
+    disk_bytes: u64,
+
+    /// CPU and disk eviction policy.
+    #[arg(long, value_enum, default_value_t = PolicyArg::Lru)]
+    policy: PolicyArg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum RouterArg {
+    /// Request i goes to instance i mod N
+    RoundRobin,
+    /// By a hash of session_id; requests without one go round-robin
+    Session,
+    /// production-stack's prefix-aware router on chunk ids: the instance
+    /// that was sent the longest matching prefix, ties broken by the seed.
+    /// Requests with the same first chunk all go to one instance
+    Prefix,
+}
+
+impl From<RouterArg> for RouterKind {
+    fn from(r: RouterArg) -> Self {
+        match r {
+            RouterArg::RoundRobin => Self::RoundRobin,
+            RouterArg::Session => Self::Session,
+            RouterArg::Prefix => Self::Prefix,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum PolicyArg {
+    /// Least recently used, LMCache's default cache_policy
+    Lru,
+}
+
+impl TierArgs {
+    fn options(&self) -> FilterOptions {
+        let PolicyArg::Lru = self.policy;
+        let mut o = FilterOptions::new(TierConfig {
+            gpu_capacity_tokens: self.gpu_capacity_tokens,
+            cpu_bytes: self.cpu_bytes,
+            disk_bytes: self.disk_bytes,
+        });
+        o.instances = self.instances;
+        o.router = self.router.into();
+        o.router_seed = self.router_seed;
+        o
+    }
+}
+
+/// Request counts per instance for the `kv tiers` summary: every count for up
+/// to 16 instances, otherwise the range.
+fn per_instance(counts: &[u64]) -> String {
+    if counts.len() <= 16 {
+        let counts: Vec<String> = counts.iter().map(u64::to_string).collect();
+        return counts.join(", ");
+    }
+    format!(
+        "{} to {}, {} of {} instances with none",
+        counts.iter().min().unwrap_or(&0),
+        counts.iter().max().unwrap_or(&0),
+        counts.iter().filter(|&&n| n == 0).count(),
+        counts.len()
+    )
+}
+
+fn parse_bytes(s: &str) -> Result<u64, String> {
+    parse_size(s).map(|n| n as u64)
 }
 
 /// Options for `-f mooncake` and `-f bailian`.
@@ -234,7 +371,7 @@ impl MooncakeArgs {
     }
 }
 
-/// Model geometry for `kv expand`.
+/// Model geometry for `kv expand` and `kv tiers`.
 #[derive(Args)]
 #[command(next_help_heading = "Model geometry")]
 struct GeometryArgs {
@@ -317,10 +454,9 @@ impl GeometryArgs {
                     None,
                 ),
                 _ => {
-                    return Err(
-                        "kv expand needs one of --model, --model-config, --kv-bytes-per-token"
-                            .into(),
-                    )
+                    return Err("the model geometry needs one of --model, --model-config, \
+                         --kv-bytes-per-token"
+                        .into())
                 }
             };
         Ok(Geometry {
@@ -1017,6 +1153,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.requests, s.objects, s.multi_size_objects
             );
             eprintln!("Expanded to {} entries → {}", s.rows, output.display());
+        }
+
+        Command::Kv(KvCommand::Tiers(cmd)) => {
+            let g = cmd.geometry.geometry()?;
+            let opts = cmd.tiers.options();
+            eprintln!("Filtering request trace through local tiers …");
+            eprintln!(
+                "  {} instance(s), router {} (seed {}), KV bytes/token: {}, tp: {}, mla: {}",
+                opts.instances,
+                opts.router.name(),
+                opts.router_seed,
+                g.sizes.kv_bytes_per_token,
+                g.tp,
+                g.sizes.mla
+            );
+            let s = filter_to_parquet(&cmd.input, &cmd.output, &opts, &g, 65_536)?;
+            let c = s.capacities;
+            eprintln!(
+                "  capacity per instance: GPU {} chunks, CPU {} chunks, disk {} chunks",
+                c.gpu_chunks, c.cpu_chunks, c.disk_chunks
+            );
+            eprintln!(
+                "  requests: {}, chunks in: {}, chunks out: {}",
+                s.requests, s.chunks_in, s.chunks_out
+            );
+            eprintln!(
+                "  chunks served by the CPU and disk tiers: {}",
+                s.local_chunks
+            );
+            eprintln!(
+                "  chunks out that the GPU holds and the engine does not load: {}",
+                s.gpu_skip_chunks
+            );
+            eprintln!(
+                "  requests per instance: {}",
+                per_instance(&s.instance_requests)
+            );
+            eprintln!(
+                "  requests that load or store more chunks than the CPU tier holds: {}",
+                if c.cpu_chunks == 0 {
+                    "not counted, the CPU tier is off".to_string()
+                } else {
+                    s.cpu_overflow_requests.to_string()
+                }
+            );
+            eprintln!(
+                "Filtered {} requests → {}",
+                s.requests,
+                cmd.output.display()
+            );
         }
 
         Command::Gen(cmd) => {
