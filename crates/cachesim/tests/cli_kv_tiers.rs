@@ -223,6 +223,10 @@ fn summary_with_many_instances() {
         args.extend(GEOMETRY);
         let stderr = ok(d, &args);
         assert!(stderr.contains(want), "{stderr}");
+        assert!(
+            stderr.contains("CPU tier holds: not counted, the CPU tier is off"),
+            "{stderr}"
+        );
     }
 }
 

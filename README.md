@@ -435,8 +435,8 @@ Per request, after routing it to an instance:
 - `gpu_skip_chunks` (`g`) counts the chunks at the start of `chunks` that the
   GPU holds. The engine still asks the remote about them (LMCache's lookup
   starts at the first chunk the local tiers miss) but does not load them.
-- Disk hits, and remote hits that the GPU does not hold, are loaded into the
-  CPU tier. Chunks the remote lacks are stored to CPU, disk and the remote.
+- Disk and remote hits are loaded into the CPU tier, except chunks the GPU
+  holds. Chunks the remote lacks are stored to CPU, disk and the remote.
 
 Routers (`--router`):
 

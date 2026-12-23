@@ -1192,7 +1192,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             eprintln!(
                 "  requests that load or store more chunks than the CPU tier holds: {}",
-                s.cpu_overflow_requests
+                if c.cpu_chunks == 0 {
+                    "not counted, the CPU tier is off".to_string()
+                } else {
+                    s.cpu_overflow_requests.to_string()
+                }
             );
             eprintln!(
                 "Filtered {} requests → {}",
