@@ -27,6 +27,9 @@ CHUNK_TOKENS = 256
 BLOCK = 16
 
 GPUS = [("h100", 79.19), ("h200", 139.8)]
+# config.json of Qwen/Qwen3-8B at the revision above; the repository's
+# fixture copy omits this field.
+MAX_POSITION_EMBEDDINGS = 40_960
 
 
 def tokens(total_gib):

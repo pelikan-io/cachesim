@@ -1,52 +1,52 @@
 table,trace,config,setting,metric,value,baseline,rel_change
-gpu,conversation,"gpu h100, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,conversation,"gpu h100, cpu 0G",vs gpu off,exists,222921.0,222921.0,0.0
-gpu,conversation,"gpu h100, cpu 0G",vs gpu off,get,186363.0,211258.0,-0.1178
-gpu,conversation,"gpu h100, cpu 0G",vs gpu off,put,348284.0,348284.0,0.0
-gpu,conversation,"gpu h100, cpu 5G",vs gpu off,local_chunks,22.0,22751.0,-0.999
-gpu,conversation,"gpu h100, cpu 5G",vs gpu off,exists,222899.0,200170.0,0.1135
-gpu,conversation,"gpu h100, cpu 5G",vs gpu off,get,186363.0,188507.0,-0.0114
-gpu,conversation,"gpu h100, cpu 5G",vs gpu off,put,348284.0,348284.0,0.0
-gpu,conversation,"gpu h200, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,conversation,"gpu h200, cpu 0G",vs gpu off,exists,222921.0,222921.0,0.0
-gpu,conversation,"gpu h200, cpu 0G",vs gpu off,get,182790.0,211258.0,-0.1348
-gpu,conversation,"gpu h200, cpu 0G",vs gpu off,put,348284.0,348284.0,0.0
-gpu,conversation,"gpu h200, cpu 5G",vs gpu off,local_chunks,22.0,22751.0,-0.999
-gpu,conversation,"gpu h200, cpu 5G",vs gpu off,exists,222899.0,200170.0,0.1135
-gpu,conversation,"gpu h200, cpu 5G",vs gpu off,get,182790.0,188507.0,-0.0303
-gpu,conversation,"gpu h200, cpu 5G",vs gpu off,put,348284.0,348284.0,0.0
-gpu,toolagent,"gpu h100, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,toolagent,"gpu h100, cpu 0G",vs gpu off,exists,472072.0,472072.0,0.0
-gpu,toolagent,"gpu h100, cpu 0G",vs gpu off,get,174064.0,452224.0,-0.6151
-gpu,toolagent,"gpu h100, cpu 0G",vs gpu off,put,329993.0,329993.0,0.0
-gpu,toolagent,"gpu h100, cpu 5G",vs gpu off,local_chunks,124.0,230857.0,-0.9995
-gpu,toolagent,"gpu h100, cpu 5G",vs gpu off,exists,471948.0,241215.0,0.9565
-gpu,toolagent,"gpu h100, cpu 5G",vs gpu off,get,174064.0,221367.0,-0.2137
-gpu,toolagent,"gpu h100, cpu 5G",vs gpu off,put,329993.0,329993.0,0.0
-gpu,toolagent,"gpu h200, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,toolagent,"gpu h200, cpu 0G",vs gpu off,exists,472072.0,472072.0,0.0
-gpu,toolagent,"gpu h200, cpu 0G",vs gpu off,get,169926.0,452224.0,-0.6242
-gpu,toolagent,"gpu h200, cpu 0G",vs gpu off,put,329993.0,329993.0,0.0
-gpu,toolagent,"gpu h200, cpu 5G",vs gpu off,local_chunks,54.0,230857.0,-0.9998
-gpu,toolagent,"gpu h200, cpu 5G",vs gpu off,exists,472018.0,241215.0,0.9568
-gpu,toolagent,"gpu h200, cpu 5G",vs gpu off,get,169926.0,221367.0,-0.2324
-gpu,toolagent,"gpu h200, cpu 5G",vs gpu off,put,329993.0,329993.0,0.0
-gpu,synthetic,"gpu h100, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,synthetic,"gpu h100, cpu 0G",vs gpu off,exists,157930.0,157930.0,0.0
-gpu,synthetic,"gpu h100, cpu 0G",vs gpu off,get,138044.0,155577.0,-0.1127
-gpu,synthetic,"gpu h100, cpu 0G",vs gpu off,put,81770.0,81770.0,0.0
-gpu,synthetic,"gpu h100, cpu 5G",vs gpu off,local_chunks,476.0,552.0,-0.1377
-gpu,synthetic,"gpu h100, cpu 5G",vs gpu off,exists,157454.0,157378.0,0.0005
-gpu,synthetic,"gpu h100, cpu 5G",vs gpu off,get,138044.0,155025.0,-0.1095
-gpu,synthetic,"gpu h100, cpu 5G",vs gpu off,put,81770.0,81770.0,0.0
-gpu,synthetic,"gpu h200, cpu 0G",vs gpu off,local_chunks,0.0,0.0,
-gpu,synthetic,"gpu h200, cpu 0G",vs gpu off,exists,157930.0,157930.0,0.0
-gpu,synthetic,"gpu h200, cpu 0G",vs gpu off,get,125495.0,155577.0,-0.1934
-gpu,synthetic,"gpu h200, cpu 0G",vs gpu off,put,81770.0,81770.0,0.0
-gpu,synthetic,"gpu h200, cpu 5G",vs gpu off,local_chunks,458.0,552.0,-0.1703
-gpu,synthetic,"gpu h200, cpu 5G",vs gpu off,exists,157472.0,157378.0,0.0006
-gpu,synthetic,"gpu h200, cpu 5G",vs gpu off,get,125495.0,155025.0,-0.1905
-gpu,synthetic,"gpu h200, cpu 5G",vs gpu off,put,81770.0,81770.0,0.0
+gpu,conversation,gpu-h100-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,conversation,gpu-h100-cpu0G,vs gpu off,exists,222921.0,222921.0,0.0
+gpu,conversation,gpu-h100-cpu0G,vs gpu off,get,186363.0,211258.0,-0.1178
+gpu,conversation,gpu-h100-cpu0G,vs gpu off,put,348284.0,348284.0,0.0
+gpu,conversation,gpu-h100-cpu5G,vs gpu off,local_chunks,22.0,22751.0,-0.999
+gpu,conversation,gpu-h100-cpu5G,vs gpu off,exists,222899.0,200170.0,0.1135
+gpu,conversation,gpu-h100-cpu5G,vs gpu off,get,186363.0,188507.0,-0.0114
+gpu,conversation,gpu-h100-cpu5G,vs gpu off,put,348284.0,348284.0,0.0
+gpu,conversation,gpu-h200-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,conversation,gpu-h200-cpu0G,vs gpu off,exists,222921.0,222921.0,0.0
+gpu,conversation,gpu-h200-cpu0G,vs gpu off,get,182790.0,211258.0,-0.1348
+gpu,conversation,gpu-h200-cpu0G,vs gpu off,put,348284.0,348284.0,0.0
+gpu,conversation,gpu-h200-cpu5G,vs gpu off,local_chunks,22.0,22751.0,-0.999
+gpu,conversation,gpu-h200-cpu5G,vs gpu off,exists,222899.0,200170.0,0.1135
+gpu,conversation,gpu-h200-cpu5G,vs gpu off,get,182790.0,188507.0,-0.0303
+gpu,conversation,gpu-h200-cpu5G,vs gpu off,put,348284.0,348284.0,0.0
+gpu,toolagent,gpu-h100-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,toolagent,gpu-h100-cpu0G,vs gpu off,exists,472072.0,472072.0,0.0
+gpu,toolagent,gpu-h100-cpu0G,vs gpu off,get,174064.0,452224.0,-0.6151
+gpu,toolagent,gpu-h100-cpu0G,vs gpu off,put,329993.0,329993.0,0.0
+gpu,toolagent,gpu-h100-cpu5G,vs gpu off,local_chunks,124.0,230857.0,-0.9995
+gpu,toolagent,gpu-h100-cpu5G,vs gpu off,exists,471948.0,241215.0,0.9565
+gpu,toolagent,gpu-h100-cpu5G,vs gpu off,get,174064.0,221367.0,-0.2137
+gpu,toolagent,gpu-h100-cpu5G,vs gpu off,put,329993.0,329993.0,0.0
+gpu,toolagent,gpu-h200-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,toolagent,gpu-h200-cpu0G,vs gpu off,exists,472072.0,472072.0,0.0
+gpu,toolagent,gpu-h200-cpu0G,vs gpu off,get,169926.0,452224.0,-0.6242
+gpu,toolagent,gpu-h200-cpu0G,vs gpu off,put,329993.0,329993.0,0.0
+gpu,toolagent,gpu-h200-cpu5G,vs gpu off,local_chunks,54.0,230857.0,-0.9998
+gpu,toolagent,gpu-h200-cpu5G,vs gpu off,exists,472018.0,241215.0,0.9568
+gpu,toolagent,gpu-h200-cpu5G,vs gpu off,get,169926.0,221367.0,-0.2324
+gpu,toolagent,gpu-h200-cpu5G,vs gpu off,put,329993.0,329993.0,0.0
+gpu,synthetic,gpu-h100-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,synthetic,gpu-h100-cpu0G,vs gpu off,exists,157930.0,157930.0,0.0
+gpu,synthetic,gpu-h100-cpu0G,vs gpu off,get,138044.0,155577.0,-0.1127
+gpu,synthetic,gpu-h100-cpu0G,vs gpu off,put,81770.0,81770.0,0.0
+gpu,synthetic,gpu-h100-cpu5G,vs gpu off,local_chunks,476.0,552.0,-0.1377
+gpu,synthetic,gpu-h100-cpu5G,vs gpu off,exists,157454.0,157378.0,0.0005
+gpu,synthetic,gpu-h100-cpu5G,vs gpu off,get,138044.0,155025.0,-0.1095
+gpu,synthetic,gpu-h100-cpu5G,vs gpu off,put,81770.0,81770.0,0.0
+gpu,synthetic,gpu-h200-cpu0G,vs gpu off,local_chunks,0.0,0.0,
+gpu,synthetic,gpu-h200-cpu0G,vs gpu off,exists,157930.0,157930.0,0.0
+gpu,synthetic,gpu-h200-cpu0G,vs gpu off,get,125495.0,155577.0,-0.1934
+gpu,synthetic,gpu-h200-cpu0G,vs gpu off,put,81770.0,81770.0,0.0
+gpu,synthetic,gpu-h200-cpu5G,vs gpu off,local_chunks,458.0,552.0,-0.1703
+gpu,synthetic,gpu-h200-cpu5G,vs gpu off,exists,157472.0,157378.0,0.0006
+gpu,synthetic,gpu-h200-cpu5G,vs gpu off,get,125495.0,155025.0,-0.1905
+gpu,synthetic,gpu-h200-cpu5G,vs gpu off,put,81770.0,81770.0,0.0
 a1,conversation,1x-gpuoff-cpu5G,zero,local_chunks,22751.0,22751.0,0.0
 a1,conversation,1x-gpuoff-cpu5G,zero,exists,200170.0,200170.0,0.0
 a1,conversation,1x-gpuoff-cpu5G,zero,get,188507.0,188507.0,0.0
@@ -63,10 +63,10 @@ a1,conversation,1x-gpuoff-cpu5G,slow,local_chunks,24146.0,22751.0,0.0613
 a1,conversation,1x-gpuoff-cpu5G,slow,exists,196678.0,200170.0,-0.0174
 a1,conversation,1x-gpuoff-cpu5G,slow,get,185010.0,188507.0,-0.0186
 a1,conversation,1x-gpuoff-cpu5G,slow,put,350386.0,348284.0,0.006
-a1,conversation,1x-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,22109.0,22751.0,-0.0282
-a1,conversation,1x-gpuoff-cpu5G,"prefill+decode, pins not held",exists,200535.0,200170.0,0.0018
-a1,conversation,1x-gpuoff-cpu5G,"prefill+decode, pins not held",get,188870.0,188507.0,0.0019
-a1,conversation,1x-gpuoff-cpu5G,"prefill+decode, pins not held",put,348563.0,348284.0,0.0008
+a1,conversation,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,22109.0,22751.0,-0.0282
+a1,conversation,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,200535.0,200170.0,0.0018
+a1,conversation,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,get,188870.0,188507.0,0.0019
+a1,conversation,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,put,348563.0,348284.0,0.0008
 a1,conversation,1x-gpuh100-cpu5G,zero,local_chunks,22.0,22.0,0.0
 a1,conversation,1x-gpuh100-cpu5G,zero,exists,222899.0,222899.0,0.0
 a1,conversation,1x-gpuh100-cpu5G,zero,get,186363.0,186363.0,0.0
@@ -99,10 +99,10 @@ a1,conversation,4x-rr-gpuoff-cpu5G,slow,local_chunks,24272.0,22745.0,0.0671
 a1,conversation,4x-rr-gpuoff-cpu5G,slow,exists,196552.0,200176.0,-0.0181
 a1,conversation,4x-rr-gpuoff-cpu5G,slow,get,184884.0,188513.0,-0.0193
 a1,conversation,4x-rr-gpuoff-cpu5G,slow,put,350386.0,348284.0,0.006
-a1,conversation,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,22199.0,22745.0,-0.024
-a1,conversation,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",exists,200445.0,200176.0,0.0013
-a1,conversation,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",get,188780.0,188513.0,0.0014
-a1,conversation,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",put,348563.0,348284.0,0.0008
+a1,conversation,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,22199.0,22745.0,-0.024
+a1,conversation,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,200445.0,200176.0,0.0013
+a1,conversation,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,get,188780.0,188513.0,0.0014
+a1,conversation,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,put,348563.0,348284.0,0.0008
 a1,conversation,4x-rr-gpuh100-cpu5G,zero,local_chunks,174.0,174.0,0.0
 a1,conversation,4x-rr-gpuh100-cpu5G,zero,exists,222747.0,222747.0,0.0
 a1,conversation,4x-rr-gpuh100-cpu5G,zero,get,183161.0,183161.0,0.0
@@ -135,10 +135,10 @@ a1,toolagent,1x-gpuoff-cpu5G,slow,local_chunks,265771.0,230857.0,0.1512
 a1,toolagent,1x-gpuoff-cpu5G,slow,exists,204091.0,241215.0,-0.1539
 a1,toolagent,1x-gpuoff-cpu5G,slow,get,184236.0,221367.0,-0.1677
 a1,toolagent,1x-gpuoff-cpu5G,slow,put,332210.0,329993.0,0.0067
-a1,toolagent,1x-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,232116.0,230857.0,0.0055
-a1,toolagent,1x-gpuoff-cpu5G,"prefill+decode, pins not held",exists,239570.0,241215.0,-0.0068
-a1,toolagent,1x-gpuoff-cpu5G,"prefill+decode, pins not held",get,219718.0,221367.0,-0.0074
-a1,toolagent,1x-gpuoff-cpu5G,"prefill+decode, pins not held",put,330383.0,329993.0,0.0012
+a1,toolagent,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,232116.0,230857.0,0.0055
+a1,toolagent,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,239570.0,241215.0,-0.0068
+a1,toolagent,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,get,219718.0,221367.0,-0.0074
+a1,toolagent,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,put,330383.0,329993.0,0.0012
 a1,toolagent,1x-gpuh100-cpu5G,zero,local_chunks,124.0,124.0,0.0
 a1,toolagent,1x-gpuh100-cpu5G,zero,exists,471948.0,471948.0,0.0
 a1,toolagent,1x-gpuh100-cpu5G,zero,get,174064.0,174064.0,0.0
@@ -171,10 +171,10 @@ a1,toolagent,4x-rr-gpuoff-cpu5G,slow,local_chunks,251702.0,229465.0,0.0969
 a1,toolagent,4x-rr-gpuoff-cpu5G,slow,exists,218160.0,242607.0,-0.1008
 a1,toolagent,4x-rr-gpuoff-cpu5G,slow,get,198305.0,222759.0,-0.1098
 a1,toolagent,4x-rr-gpuoff-cpu5G,slow,put,332210.0,329993.0,0.0067
-a1,toolagent,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,227503.0,229465.0,-0.0086
-a1,toolagent,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",exists,244183.0,242607.0,0.0065
-a1,toolagent,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",get,224331.0,222759.0,0.0071
-a1,toolagent,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",put,330383.0,329993.0,0.0012
+a1,toolagent,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,227503.0,229465.0,-0.0086
+a1,toolagent,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,244183.0,242607.0,0.0065
+a1,toolagent,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,get,224331.0,222759.0,0.0071
+a1,toolagent,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,put,330383.0,329993.0,0.0012
 a1,toolagent,4x-rr-gpuh100-cpu5G,zero,local_chunks,366.0,366.0,0.0
 a1,toolagent,4x-rr-gpuh100-cpu5G,zero,exists,471706.0,471706.0,0.0
 a1,toolagent,4x-rr-gpuh100-cpu5G,zero,get,170938.0,170938.0,0.0
@@ -207,10 +207,10 @@ a1,synthetic,1x-gpuoff-cpu5G,slow,local_chunks,566.0,552.0,0.0254
 a1,synthetic,1x-gpuoff-cpu5G,slow,exists,154296.0,157378.0,-0.0196
 a1,synthetic,1x-gpuoff-cpu5G,slow,get,151932.0,155025.0,-0.02
 a1,synthetic,1x-gpuoff-cpu5G,slow,put,84849.0,81770.0,0.0377
-a1,synthetic,1x-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,484.0,552.0,-0.1232
-a1,synthetic,1x-gpuoff-cpu5G,"prefill+decode, pins not held",exists,156762.0,157378.0,-0.0039
-a1,synthetic,1x-gpuoff-cpu5G,"prefill+decode, pins not held",get,154407.0,155025.0,-0.004
-a1,synthetic,1x-gpuoff-cpu5G,"prefill+decode, pins not held",put,82456.0,81770.0,0.0084
+a1,synthetic,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,484.0,552.0,-0.1232
+a1,synthetic,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,156762.0,157378.0,-0.0039
+a1,synthetic,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,get,154407.0,155025.0,-0.004
+a1,synthetic,1x-gpuoff-cpu5G,prefill+decode-pins-not-held,put,82456.0,81770.0,0.0084
 a1,synthetic,1x-gpuh100-cpu5G,zero,local_chunks,476.0,476.0,0.0
 a1,synthetic,1x-gpuh100-cpu5G,zero,exists,157454.0,157454.0,0.0
 a1,synthetic,1x-gpuh100-cpu5G,zero,get,138044.0,138044.0,0.0
@@ -243,10 +243,10 @@ a1,synthetic,4x-rr-gpuoff-cpu5G,slow,local_chunks,546.0,594.0,-0.0808
 a1,synthetic,4x-rr-gpuoff-cpu5G,slow,exists,154316.0,157336.0,-0.0192
 a1,synthetic,4x-rr-gpuoff-cpu5G,slow,get,151952.0,154983.0,-0.0196
 a1,synthetic,4x-rr-gpuoff-cpu5G,slow,put,84849.0,81770.0,0.0377
-a1,synthetic,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",local_chunks,496.0,594.0,-0.165
-a1,synthetic,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",exists,156750.0,157336.0,-0.0037
-a1,synthetic,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",get,154395.0,154983.0,-0.0038
-a1,synthetic,4x-rr-gpuoff-cpu5G,"prefill+decode, pins not held",put,82456.0,81770.0,0.0084
+a1,synthetic,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,local_chunks,496.0,594.0,-0.165
+a1,synthetic,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,exists,156750.0,157336.0,-0.0037
+a1,synthetic,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,get,154395.0,154983.0,-0.0038
+a1,synthetic,4x-rr-gpuoff-cpu5G,prefill+decode-pins-not-held,put,82456.0,81770.0,0.0084
 a1,synthetic,4x-rr-gpuh100-cpu5G,zero,local_chunks,460.0,460.0,0.0
 a1,synthetic,4x-rr-gpuh100-cpu5G,zero,exists,157470.0,157470.0,0.0
 a1,synthetic,4x-rr-gpuh100-cpu5G,zero,get,140964.0,140964.0,0.0

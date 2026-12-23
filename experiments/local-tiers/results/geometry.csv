@@ -1,0 +1,13 @@
+quantity,value
+kv_bytes_per_token,147456
+chunk_tokens,256
+chunk_bytes,37748736
+cpu_chunks_at_5gib,142
+weights_bytes,16381549654
+max_position_embeddings,40960
+h100_total_gib,79.19
+h200_total_gib,139.8
+h100_gpu_tokens,390288
+h200_gpu_tokens,796320
+h100_gpu_chunks,1524
+h200_gpu_chunks,3110

@@ -139,8 +139,21 @@ def prepare(ctx):
                          input_tokens=sum(a["input_tokens"]),
                          input_tokens_per_s=round(sum(a["input_tokens"]) / ((ts[-1] - ts[0]) / 1e9)),
                          output_tokens=sum(a["output_tokens"]),
+                         max_input_tokens=max(a["input_tokens"]),
                          source_sha256=md["kvtrace.source.sha256"]))
     common.write_csv(os.path.join(RESULTS, "inputs.csv"), rows, list(rows[0]))
+    geo = [dict(quantity=k, value=v) for k, v in [
+        ("kv_bytes_per_token", capacities.KV_BYTES_PER_TOKEN),
+        ("chunk_tokens", common.CHUNK_TOKENS),
+        ("chunk_bytes", common.CHUNK_BYTES),
+        ("cpu_chunks_at_5gib", 5 * common.GIB // common.CHUNK_BYTES),
+        ("weights_bytes", capacities.WEIGHTS),
+        ("max_position_embeddings", capacities.MAX_POSITION_EMBEDDINGS),
+    ] + [(f"{name}_total_gib", total) for name, total in capacities.GPUS]
+      + [(f"{name}_gpu_tokens", t) for name, t in sorted(GPUS.items())]
+      + [(f"{name}_gpu_chunks", t // common.CHUNK_TOKENS) for name, t in sorted(GPUS.items())]]
+    assert capacities.KV_BYTES_PER_TOKEN * common.CHUNK_TOKENS == common.CHUNK_BYTES
+    common.write_csv(os.path.join(RESULTS, "geometry.csv"), geo, ["quantity", "value"])
 
 
 EX1 = dict(
@@ -340,7 +353,7 @@ def a1(ctx):
         for cfg in EXT_CONFIGS:
             settings = [(s, p, d, True) for s, p, d in A1_SETTINGS]
             if cfg[2] == 0:  # diagnostic: CPU pins released at arrival
-                settings.append(("prefill+decode, pins not held", 10_000, 50, False))
+                settings.append(("prefill+decode-pins-not-held", 10_000, 50, False))
             for sname, pre, dec, hold in settings:
                 row = ext_run(ctx, t, a, cfg, prefill=pre, decode=dec, hold_pins=hold)
                 row.update(trace=t, config=cfg[0], setting=sname,
@@ -422,7 +435,7 @@ def summary(ctx):
                     and b["cpu_gib"] == "5") if r["cpu_gib"] == "5" else next(
                     b for b in _csv("sweep.csv") if b["trace"] == r["trace"] and b["cpu_gib"] == "0")
         for k in ["local_chunks", "exists", "get", "put"]:
-            add("gpu", r["trace"], f"gpu {r['gpu']}, cpu {r['cpu_gib']}G", "vs gpu off", k, r[k], base[k])
+            add("gpu", r["trace"], f"gpu-{r['gpu']}-cpu{r['cpu_gib']}G", "vs gpu off", k, r[k], base[k])
     for name in ["a1.csv", "a5.csv", "a5-exists-touch.csv"]:
         tab = _csv(name)
         for r in tab:
