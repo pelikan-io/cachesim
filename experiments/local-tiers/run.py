@@ -1,0 +1,362 @@
+"""T7 driver. Usage:
+
+  /usr/bin/python3 -I run.py STAGE DATA_DIR CACHESIM_BINARY
+
+DATA_DIR holds mooncake/<trace>_trace.jsonl (see run.sh); converted traces and
+filter outputs are written under DATA_DIR/work and DATA_DIR/out. Result
+tables go to results/ next to this file. Stages, in order:
+
+  prepare    convert the three traces; input statistics
+  examples   the design's Examples 1 and 2 through the command, counted
+  controls   part 1: zero capacity (kv expand rows) and GPU only
+  sweep      part 2: CPU sweep and ceiling
+  gpu        part 3: GPU on
+  instances  part 4: four instances, round-robin and prefix
+  a1         part 5: request duration (extended model)
+  a5         part 6: finite remote (extended model)
+
+Every command run is also run through tiers_model.py; a run whose output
+differs from the model is reported in the `model_diffs` column and fails the
+stage.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import common  # noqa: E402
+import model_ext  # noqa: E402
+import tiers_model as tm  # noqa: E402
+import capacities  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RESULTS = os.path.join(HERE, "results")
+MODEL_CONFIG = os.path.join(HERE, "..", "..", "crates", "kvtrace", "tests",
+                            "fixtures", "models", "qwen3-8b.json")
+TRACES = ["conversation", "toolagent", "synthetic"]
+SWEEP_GIB = [0, 1, 5, 20, 50, 100, 200, 500, 1024, 2048, 4096, 8192, 16384]
+GPUS = {name: capacities.tokens(total) for name, total in capacities.GPUS}
+A1_SETTINGS = [  # name, prefill tokens/s, decode tokens/s
+    ("zero", None, None),
+    ("prefill", 10_000, None),
+    ("prefill+decode", 10_000, 50),
+    ("slow", 2_500, 25),
+]
+A5_FRACTIONS = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0]
+GEOM = ["--model-config", MODEL_CONFIG, "--model-name", "Qwen/Qwen3-8B", "--tp", "1"]
+
+
+class Ctx:
+    def __init__(self, data, binary):
+        self.data, self.bin = data, binary
+        self.work = os.path.join(data, "work")
+        self.out = os.path.join(data, "out")
+        os.makedirs(self.work, exist_ok=True)
+        os.makedirs(self.out, exist_ok=True)
+        self.log = open(os.path.join(data, "commands.log"), "a")
+
+    def trace(self, t):
+        return os.path.join(self.work, f"{t}.parquet")
+
+    def cmd(self, args):
+        argv = [self.bin] + args
+        self.log.write(" ".join(argv) + "\n")
+        p = subprocess.run(argv, capture_output=True, text=True)
+        self.log.write(p.stderr)
+        self.log.flush()
+        if p.returncode:
+            sys.exit(f"command failed: {' '.join(argv)}\n{p.stderr}")
+        return p.stderr
+
+    def tiers(self, name, trace, gpu_tokens=0, cpu_bytes=0, disk_bytes=0,
+              instances=1, router="round-robin", seed=0, inp=None):
+        out = os.path.join(self.out, name + ".parquet")
+        if os.path.exists(out):
+            os.remove(out)
+        self.cmd(["kv", "tiers", "-i", inp or self.trace(trace), "-o", out,
+                  "--gpu-capacity-tokens", str(gpu_tokens),
+                  "--cpu-bytes", str(cpu_bytes), "--disk-bytes", str(disk_bytes),
+                  "--instances", str(instances), "--router", router,
+                  "--router-seed", str(seed)] + GEOM)
+        return out
+
+
+def check_run(inp, out, router, n, seed, gpu_tokens, cpu_bytes, disk_bytes):
+    """Model comparison and remote counts for one command output."""
+    gpu = gpu_tokens // common.CHUNK_TOKENS
+    cpu = cpu_bytes // common.CHUNK_BYTES
+    disk = disk_bytes // common.CHUNK_BYTES
+    q, diffs, m, tot = tm.compare(inp, out, common.CHUNK_TOKENS, router, n, seed,
+                                  gpu, cpu, disk)
+    b, _ = common.read(out)
+    cnt = common.with_bytes(common.replay(b["chunks"], b["local_chunks"],
+                                          b["gpu_skip_chunks"]))
+    row = dict(requests=q, chunks_in=tot["chunks_in"], chunks_out=tot["out"],
+               local_chunks=tot["local_chunks"], gpu_skip_chunks=tot["gpu_skip_chunks"],
+               cpu_overflow_requests=m.overflow, gpu_chunks=gpu, cpu_chunks=cpu,
+               requests_per_instance=" ".join(map(str, m.per_instance)),
+               instances_used=sum(1 for x in m.per_instance if x),
+               model_diffs=len(diffs), kv_expand_rows=tot["out"], **cnt)
+    if diffs:
+        print("MODEL DIFFERS", out, diffs[:3], file=sys.stderr)
+    return row, b
+
+
+COUNT_FIELDS = ["exists", "exists2", "batched_exists", "get", "put", "get_bytes", "put_bytes"]
+
+
+def fail_on_diffs(rows):
+    bad = [r for r in rows if r.get("model_diffs")]
+    if bad:
+        sys.exit(f"{len(bad)} runs differ from the model")
+
+
+# ---------------------------------------------------------------- stages
+
+def prepare(ctx):
+    rows = []
+    src = os.path.join(ctx.data, "mooncake")
+    for t in TRACES:
+        ctx.cmd(["convert", "-f", "mooncake", "--chunk-tokens", "256",
+                 "-i", os.path.join(src, f"{t}_trace.jsonl"), "-o", ctx.trace(t)])
+        a, md = common.read(ctx.trace(t))
+        distinct = set()
+        for c in a["chunks"]:
+            distinct.update(c)
+        ts = a["timestamp"]
+        rows.append(dict(trace=t, requests=len(a["req_id"]),
+                         chunks_in=sum(map(len, a["chunks"])),
+                         distinct_chunks=len(distinct),
+                         max_chunks=int(md["kvtrace.max_chunks"]),
+                         requests_without_chunks=sum(1 for c in a["chunks"] if not c),
+                         distinct_first_chunks=len({c[0] for c in a["chunks"] if c}),
+                         span_s=(ts[-1] - ts[0]) / 1e9,
+                         input_tokens=sum(a["input_tokens"]),
+                         output_tokens=sum(a["output_tokens"]),
+                         source_sha256=md["kvtrace.source.sha256"]))
+    common.write_csv(os.path.join(RESULTS, "inputs.csv"), rows, list(rows[0]))
+
+
+EX1 = dict(
+    rows=[([1, 2, 3], 778), ([4, 5], 522), ([1, 2, 3, 6], 1034), ([4, 5, 8], 778), ([4, 5], 512)],
+    gpu=4, cpu=4, disk=0,
+    filt=[(1, 0, 3, 0), (1, 0, 2, 0), (4, 1, 1, 0), (1, 0, 1, 0), (0, 0, 0, 0)],
+    ctrl=[(1, 0, 3, 0), (1, 0, 2, 0), (4, 3, 1, 0), (3, 2, 1, 0), (2, 2, 0, 0)],
+)
+EX2 = dict(
+    rows=[([1, 2, 3, 4], 1024), ([1, 2, 3, 4], 1024), ([1, 2, 3], 768), ([1, 2], 522),
+          ([5, 6, 7], 778), ([5, 6, 7], 778), ([1], 256), ([1, 2, 3, 4], 1034), ([1, 2, 3], 778)],
+    gpu=4, cpu=3, disk=5,
+    filt=[(1, 0, 4, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (1, 0, 3, 0),
+          (0, 0, 0, 0), (0, 0, 0, 0), (2, 2, 0, 2), (1, 0, 0, 0)],
+    ctrl=[(1, 0, 4, 0), (4, 4, 0, 0), (3, 3, 0, 0), (2, 2, 0, 0), (1, 0, 3, 0),
+          (3, 3, 0, 0), (1, 1, 0, 0), (4, 4, 0, 0), (3, 3, 0, 0)],
+)
+
+
+def examples(ctx):
+    rows, ok = [], True
+    for name, ex in [("example1", EX1), ("example2", EX2)]:
+        inp = os.path.join(ctx.work, name + ".parquet")
+        recs = [dict(timestamp=i * 1000, req_id=i, input_tokens=T, output_tokens=10,
+                     chunks=c, session_id=None) for i, (c, T) in enumerate(ex["rows"])]
+        tm.write_v1(inp, recs, common.CHUNK_TOKENS)
+        for arm, caps in [("filter", (ex["gpu"], ex["cpu"], ex["disk"])), ("control", (0, 0, 0))]:
+            g, c, d = caps
+            out = ctx.tiers(f"{name}-{arm}", None, gpu_tokens=g * 256,
+                            cpu_bytes=c * common.CHUNK_BYTES, disk_bytes=d * common.CHUNK_BYTES,
+                            inp=inp)
+            b, _ = common.read(out)
+            got = []
+            held = set()  # the remote: everything earlier rows PUT
+            for ch, L, gs in zip(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"]):
+                r = 0
+                while r < len(ch) and ch[r] in held:
+                    r += 1
+                cnt = common.counts_zero()
+                common.add_request(cnt, len(ch), L, gs, r)
+                held.update(ch[r:])
+                got.append((cnt["exists"], cnt["get"], cnt["put"], cnt["exists2"]))
+            want = ex["filt"] if arm == "filter" else ex["ctrl"]
+            tot = common.replay(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"])
+            match = got == want
+            ok &= match
+            rows.append(dict(example=name, arm=arm, exists=tot["exists"], exists2=tot["exists2"],
+                             get=tot["get"], put=tot["put"],
+                             kv_expand_rows=sum(map(len, b["chunks"])),
+                             want_exists=sum(w[0] for w in want), want_exists2=sum(w[3] for w in want),
+                             want_get=sum(w[1] for w in want), want_put=sum(w[2] for w in want),
+                             rows_match=match))
+    common.write_csv(os.path.join(RESULTS, "examples.csv"), rows, list(rows[0]))
+    if not ok:
+        sys.exit("examples: counts differ from the design's tables")
+
+
+def expand(ctx, inp, name):
+    out = os.path.join(ctx.out, name + ".expand.parquet")
+    if os.path.exists(out):
+        os.remove(out)
+    ctx.cmd(["kv", "expand", "-i", inp, "-o", out] + GEOM)
+    return pq.read_table(out).replace_schema_metadata(None)
+
+
+def controls(ctx):
+    rows = []
+    gpu = GPUS["h100"]
+    for t in TRACES:
+        base = expand(ctx, ctx.trace(t), f"{t}-input")
+        for router in ["round-robin", "session", "prefix"]:
+            for n in [1, 4]:
+                name = f"{t}-zero-{router}-{n}"
+                out = ctx.tiers(name, t, instances=n, router=router)
+                row, _ = check_run(ctx.trace(t), out, router, n, 0, 0, 0, 0)
+                e = expand(ctx, out, name)
+                rows.append(dict(trace=t, control="zero", router=router, instances=n,
+                                 expand_rows_input=base.num_rows, expand_rows_output=e.num_rows,
+                                 expand_equal=base.equals(e), chunks_equal="",
+                                 local_chunks=row["local_chunks"],
+                                 gpu_skip_chunks=row["gpu_skip_chunks"],
+                                 requests_per_instance=row["requests_per_instance"],
+                                 model_diffs=row["model_diffs"]))
+        name = f"{t}-gpuonly-h100"
+        out = ctx.tiers(name, t, gpu_tokens=gpu)
+        row, b = check_run(ctx.trace(t), out, "round-robin", 1, 0, gpu, 0, 0)
+        a, _ = common.read(ctx.trace(t))
+        rows.append(dict(trace=t, control="gpu-only h100", router="round-robin", instances=1,
+                         expand_rows_input=base.num_rows, expand_rows_output="",
+                         expand_equal="", chunks_equal=a["chunks"] == b["chunks"],
+                         local_chunks=row["local_chunks"], gpu_skip_chunks=row["gpu_skip_chunks"],
+                         requests_per_instance=row["requests_per_instance"],
+                         model_diffs=row["model_diffs"]))
+    common.write_csv(os.path.join(RESULTS, "controls.csv"), rows, list(rows[0]))
+    fail_on_diffs(rows)
+
+
+RUN_FIELDS = ["requests", "chunks_in", "chunks_out", "local_chunks", "gpu_skip_chunks",
+              "cpu_overflow_requests", "gpu_chunks", "cpu_chunks"] + COUNT_FIELDS + [
+              "kv_expand_rows", "model_diffs"]
+
+
+def sweep(ctx):
+    rows = []
+    for t in TRACES:
+        a, _ = common.read(ctx.trace(t))
+        ceil = common.ceiling(a["chunks"])
+        for gib in SWEEP_GIB:
+            cpu = gib * common.GIB
+            out = ctx.tiers(f"{t}-cpu{gib}G", t, cpu_bytes=cpu)
+            row, _ = check_run(ctx.trace(t), out, "round-robin", 1, 0, 0, cpu, 0)
+            row.update(trace=t, cpu_gib=gib, ceiling=ceil,
+                       local_frac=round(row["local_chunks"] / row["chunks_in"], 6),
+                       ceiling_frac=round(ceil / row["chunks_in"], 6),
+                       of_ceiling=round(row["local_chunks"] / ceil, 6))
+            rows.append(row)
+    common.write_csv(os.path.join(RESULTS, "sweep.csv"), rows,
+                     ["trace", "cpu_gib", "local_frac", "ceiling", "ceiling_frac", "of_ceiling"]
+                     + RUN_FIELDS)
+    fail_on_diffs(rows)
+
+
+def gpu_stage(ctx):
+    rows = []
+    for t in TRACES:
+        for gname, gtok in [("off", 0)] + sorted(GPUS.items()):
+            for cpu_gib in [0, 5]:
+                if gname == "off" and cpu_gib == 0:
+                    continue
+                cpu = cpu_gib * common.GIB
+                out = ctx.tiers(f"{t}-gpu{gname}-cpu{cpu_gib}G", t, gpu_tokens=gtok, cpu_bytes=cpu)
+                row, _ = check_run(ctx.trace(t), out, "round-robin", 1, 0, gtok, cpu, 0)
+                row.update(trace=t, gpu=gname, gpu_tokens=gtok, cpu_gib=cpu_gib)
+                rows.append(row)
+    common.write_csv(os.path.join(RESULTS, "gpu.csv"), rows,
+                     ["trace", "gpu", "gpu_tokens", "cpu_gib"] + RUN_FIELDS)
+    fail_on_diffs(rows)
+
+
+def instances(ctx):
+    rows = []
+    for t in TRACES:
+        for router in ["round-robin", "prefix"]:
+            cpu = 5 * common.GIB
+            out = ctx.tiers(f"{t}-4x-{router}", t, cpu_bytes=cpu, instances=4, router=router)
+            row, _ = check_run(ctx.trace(t), out, router, 4, 0, 0, cpu, 0)
+            row.update(trace=t, router=router, instances=4, cpu_gib_per_instance=5)
+            rows.append(row)
+    common.write_csv(os.path.join(RESULTS, "instances.csv"), rows,
+                     ["trace", "router", "instances", "cpu_gib_per_instance",
+                      "requests_per_instance", "instances_used"] + RUN_FIELDS)
+    fail_on_diffs(rows)
+
+
+EXT_CONFIGS = [("gpu off, cpu 5G", 0), ("gpu h100, cpu 5G", GPUS["h100"])]
+EXT_FIELDS = ["requests", "chunks_out", "local_chunks", "gpu_skip_chunks",
+              "cpu_overflow_requests"] + COUNT_FIELDS + [
+              "dup_put", "re_put", "remote_evictions", "gpu_overcommit", "max_in_flight",
+              "matches_command", "counts_match_replay"]
+
+
+def ext_run(ctx, t, a, gtok, cpu_gib, prefill=None, decode=None, remote=None):
+    m = model_ext.ExtModel("round-robin", 1, 0, gtok // 256, cpu_gib * common.GIB // common.CHUNK_BYTES,
+                           0, prefill_rate=prefill, decode_rate=decode, remote_chunks=remote)
+    got = m.run(a)
+    out = os.path.join(ctx.out, f"{t}-gpu{'h100' if gtok else 'off'}-cpu{cpu_gib}G.parquet")
+    b, _ = common.read(out)
+    cmd = list(zip(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"], b["instance"]))
+    replay = common.replay(b["chunks"], b["local_chunks"], b["gpu_skip_chunks"])
+    row = dict(requests=len(got), chunks_out=m.chunks_out, local_chunks=m.local_chunks,
+               gpu_skip_chunks=m.gpu_skip_chunks, cpu_overflow_requests=m.overflow,
+               dup_put=m.remote.dup_put, re_put=m.remote.re_put,
+               remote_evictions=m.remote.evictions, gpu_overcommit=m.gpu_overcommit,
+               max_in_flight=m.max_in_flight,
+               matches_command=[tuple(x) for x in got] == cmd,
+               counts_match_replay=all(m.cnt[k] == replay[k] for k in replay),
+               **common.with_bytes(m.cnt))
+    return row
+
+
+def a1(ctx):
+    rows = []
+    for t in TRACES:
+        a, _ = common.read(ctx.trace(t))
+        for cname, gtok in EXT_CONFIGS:
+            for sname, pre, dec in A1_SETTINGS:
+                row = ext_run(ctx, t, a, gtok, 5, prefill=pre, decode=dec)
+                row.update(trace=t, config=cname, setting=sname,
+                           prefill_tok_s=pre or "", decode_tok_s=dec or "")
+                rows.append(row)
+                print(t, cname, sname, row["local_chunks"], row["matches_command"], file=sys.stderr)
+    common.write_csv(os.path.join(RESULTS, "a1.csv"), rows,
+                     ["trace", "config", "setting", "prefill_tok_s", "decode_tok_s"] + EXT_FIELDS)
+    if not all(r["matches_command"] and r["counts_match_replay"]
+               for r in rows if r["setting"] == "zero"):
+        sys.exit("a1: the zero setting does not reproduce the command")
+
+
+def a5(ctx):
+    rows = []
+    for t in TRACES:
+        a, _ = common.read(ctx.trace(t))
+        distinct = len({x for c in a["chunks"] for x in c})
+        for cname, gtok in EXT_CONFIGS:
+            for frac in A5_FRACTIONS:
+                rc = int(distinct * frac)
+                row = ext_run(ctx, t, a, gtok, 5, remote=rc)
+                row.update(trace=t, config=cname, remote_fraction=frac, remote_chunks=rc,
+                           remote_gib=round(rc * common.CHUNK_BYTES / common.GIB, 1))
+                rows.append(row)
+                print(t, cname, frac, row["local_chunks"], row["matches_command"], file=sys.stderr)
+    common.write_csv(os.path.join(RESULTS, "a5.csv"), rows,
+                     ["trace", "config", "remote_fraction", "remote_chunks", "remote_gib"] + EXT_FIELDS)
+    if not all(r["matches_command"] and r["counts_match_replay"]
+               for r in rows if r["remote_fraction"] == 1.0):
+        sys.exit("a5: the distinct-chunk remote does not reproduce the command")
+
+
+STAGES = dict(prepare=prepare, examples=examples, controls=controls, sweep=sweep,
+              gpu=gpu_stage, instances=instances, a1=a1, a5=a5)
+
+if __name__ == "__main__":
+    stage, data, binary = sys.argv[1:4]
+    STAGES[stage](Ctx(os.path.abspath(data), os.path.abspath(binary)))
