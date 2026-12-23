@@ -813,7 +813,8 @@ impl From<StateModeArg> for StateMode {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum StateLayoutArg {
-    /// Recurrent pages in every chunk's object (LMCache's default)
+    /// Recurrent pages in every chunk's object (the server's flag default;
+    /// its lookup does not check for a snapshot)
     Combined,
     /// Recurrent pages as their own object at snapshot chunks
     /// (--separate-object-groups)
