@@ -55,10 +55,10 @@ crates/cachesim/src/lib.rs       Policy enums (SegcachePolicy, CuckooPolicy), Er
 crates/cachesim/src/kv.rs        expand_to_parquet: request trace + Geometry → object-level trace (KV simulation mode goes here)
 crates/cachesim/src/annotate.rs  annotate_next_access(): two-pass next_access_vtime computation (backward over obj_id, then copy forward); `cachesim annotate`
 crates/cachesim/src/oracle.rs    OracleCache with Belady/BeladySize policies
-crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, default_hash_power() (segcache power when --hash-power is not given), simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult (hash_table_full: segcache HashTableInsertEx)
+crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, default_hash_power() (segcache power when --hash-power is not given), check_segcache_heap()/check_cuckoo_config() (refuse what the engine builders reject or panic on, as InvalidInput), CUCKOO_DEFAULT_MAX_DISPLACE (2) and CUCKOO_MAX_QUIET_DISPLACE (6: deeper prints a warning, each level about 3x slower on a full cache), simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult (hash_table_full: segcache HashTableInsertEx)
 crates/cachesim/src/synth.rs     generate(): GenSpec (sequential or seeded zipf Pattern, one op, sizes by id) → object-level trace; `cachesim gen`
 crates/cachesim/src/main.rs      CLI (clap): simulate, mrc, convert, annotate, info, kv expand, kv tiers, gen; GeometryArgs is shared by kv expand and kv tiers
-crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); cli_convert.rs, cli_mrc.rs, cli_hash_power.rs and cli_kv_tiers.rs (run the binary; cli_kv_tiers has the zero-capacity control through kv expand); fixtures/ copies kvtrace fixtures used by kv.rs tests
+crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); cli_convert.rs, cli_mrc.rs, cli_hash_power.rs, cli_cuckoo.rs and cli_kv_tiers.rs (run the binary; cli_kv_tiers has the zero-capacity control through kv expand); fixtures/ copies kvtrace fixtures used by kv.rs tests
 ```
 
 ## Architecture
