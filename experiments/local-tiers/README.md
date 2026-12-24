@@ -32,6 +32,12 @@ every request). No vLLM, LMCache or remote store was run.
   toolagent recovers mostly at 50 GiB and fully at 100 GiB (Part 3). The
   collapse is a model result that agrees with a reading of the LMCache v0.5.5
   and vLLM v0.31.0 source; it has not been confirmed by running LMCache.
+  Its mechanism comes from LMCache's lookup and store rules and does not
+  carry over to vLLM's own CPU offloading (`OffloadingConnector`). By a
+  reading of the source at v0.26.0 and v0.31.0, that path starts its CPU
+  lookup after the GPU hit, and a request with no CPU hit offers all its full
+  prompt chunks to the CPU tier, including those the GPU holds. How many
+  chunks that tier would serve on these traces was not measured.
 - What the remote sees at 5 GiB, one instance, GPU off against H100: GET
   falls 1.1% on conversation, 21.4% on toolagent and 11.0% on synthetic.
   EXISTS over both rounds falls 40.8% on conversation and rises 16.4% on
@@ -719,6 +725,9 @@ would show the same collapse; that it releases CPU pins before the store; that
 it cannot complete a load larger than the free CPU tier; and how vLLM's GPU
 cache admits and evicts blocks.
 
+Read in the vLLM v0.26.0 and v0.31.0 source and not run: the lookup and store
+rules of `OffloadingConnector`.
+
 Not measured: anything about a real deployment. No vLLM, LMCache or remote
 store was run. The GPU capacities and the prefill and decode rates are
 assumptions. The numbers say what the model does with these traces, not what
@@ -734,7 +743,9 @@ a cluster serving them would send to its remote.
   tier serves again. In Part 5 the CPU hits return with the GPU on when CPU
   pins are held through decode, and on toolagent also when in-flight requests
   push the shared prefix out of the GPU. In Part 6 some return when the remote
-  is small and an EXISTS does not refresh recency.
+  is small and an EXISTS does not refresh recency. The GPU-on
+  result in Part 3 does not describe vLLM's `OffloadingConnector`, whose lookup
+  and store rules differ (Summary).
 - The CPU figures at 5 GiB, with the GPU on or off and on all three traces,
   include requests whose loads, by the source reading, LMCache could not
   complete (Part 3); the model streams those loads.
