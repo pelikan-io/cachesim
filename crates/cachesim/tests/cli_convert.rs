@@ -165,3 +165,163 @@ fn kv_expand_of_a_filtered_trace_reports_the_geometry() {
     assert!(!err.contains("is not a multiple of"), "{err}");
     assert!(!d.join("o.parquet").exists());
 }
+
+/// `convert -f freeinference` on a week's `requests.parquet` with the
+/// release's column types, `sessions.parquet` beside it: rows come out in
+/// arrival order, chunks are the last block of each full group, and with
+/// `--subagent-sessions root` the subagent takes its parent's session.
+#[test]
+fn convert_freeinference_sorts_and_maps_subagents() {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        ArrayRef, Int32Array, Int64Array, Int64Builder, LargeListBuilder, StringArray, StructArray,
+    };
+    use arrow::datatypes::{DataType, Field, Fields};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    fn write(path: &std::path::Path, cols: Vec<(&str, ArrayRef)>) {
+        let batch = RecordBatch::try_from_iter(cols).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // (session, step, start_ms, block ids), in the release's session order.
+    let rows: [(&str, i32, i64, &[i64]); 3] = [
+        ("parent", 0, 2_000, &[1, 2, 3]),
+        ("parent", 1, 5_000, &[1, 2, 3, 4]),
+        ("sub", 0, 3_000, &[7, 8]),
+    ];
+    let mut blocks = LargeListBuilder::new(Int64Builder::new());
+    for r in &rows {
+        blocks.values().append_slice(r.3);
+        blocks.append(true);
+    }
+    let names = ["system", "user", "assistant", "tool", "tool_definitions"];
+    let fields: Fields = names
+        .iter()
+        .map(|n| Field::new(*n, DataType::Int64, true))
+        .collect();
+    let role_cols: Vec<ArrayRef> = names
+        .iter()
+        .map(|&n| {
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| {
+                if n == "user" {
+                    16 * r.3.len() as i64 + 5
+                } else {
+                    0
+                }
+            }))) as ArrayRef
+        })
+        .collect();
+    write(
+        &d.join("requests.parquet"),
+        vec![
+            (
+                "session_id",
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+            ),
+            (
+                "step",
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ),
+            (
+                "start_ms",
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ),
+            (
+                "completion_tokens",
+                Arc::new(Int64Array::from(vec![Some(10), None, Some(30)])),
+            ),
+            (
+                "role_tokens",
+                Arc::new(StructArray::new(fields, role_cols, None)),
+            ),
+            ("block_ids", Arc::new(blocks.finish())),
+        ],
+    );
+    write(
+        &d.join("sessions.parquet"),
+        vec![
+            (
+                "session_id",
+                Arc::new(StringArray::from(vec!["parent", "sub"])) as ArrayRef,
+            ),
+            (
+                "parent_session_id",
+                Arc::new(StringArray::from(vec![None, Some("parent")])),
+            ),
+            (
+                "harness",
+                Arc::new(StringArray::from(vec!["opencode", "opencode"])),
+            ),
+        ],
+    );
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "freeinference",
+            "-i",
+            "requests.parquet",
+            "-o",
+            "out.parquet",
+            "--chunk-tokens",
+            "32",
+            "--subagent-sessions",
+            "root",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("1 subagent sessions (1 requests)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("chaining violations: 0"), "{stderr}");
+    let reader = cachesim::kvtrace::RequestReader::open(d.join("out.parquet")).unwrap();
+    assert_eq!(reader.metadata()["kvtrace.converter.subagents"], "root");
+    let got: Vec<_> = reader
+        .map(|r| {
+            let r = r.unwrap();
+            (
+                r.timestamp,
+                r.req_id,
+                r.input_tokens,
+                r.output_tokens,
+                r.chunks,
+                r.session_id,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (2_000_000_000, 0, 53, 10, vec![0], Some(0)),
+            (3_000_000_000, 1, 37, 30, vec![1], Some(0)),
+            (5_000_000_000, 2, 69, 0, vec![0, 2], Some(0)),
+        ]
+    );
+
+    // The option belongs to -f freeinference only.
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "bailian",
+            "-i",
+            "requests.parquet",
+            "-o",
+            "x.parquet",
+            "--subagent-sessions",
+            "root",
+        ],
+    );
+    assert!(!ok && stderr.contains("--subagent-sessions"), "{stderr}");
+}

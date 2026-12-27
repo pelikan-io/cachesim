@@ -15,6 +15,9 @@
 //!   format.
 //! * [`bailian`]: conversion of the public Qwen-Bailian usage traces into the
 //!   request format, with sessions rebuilt from `parent_chat_id`.
+//! * [`freeinference`]: conversion of the FreeInference agentic trace (one
+//!   `requests.parquet` per week) into the request format, sorted into
+//!   arrival order.
 //! * [`tiers`]: the local cache tiers of one serving-engine instance (vLLM's
 //!   GPU prefix cache, LMCache's CPU and disk backends) and the per-request
 //!   step that finds which chunks reach the remote store ([`LocalTiers`]);
@@ -33,6 +36,7 @@
 pub mod bailian;
 pub mod filter;
 pub mod format;
+pub mod freeinference;
 pub mod geometry;
 #[cfg(feature = "hf-fetch")]
 pub mod hf;

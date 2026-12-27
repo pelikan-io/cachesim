@@ -70,7 +70,7 @@ use serde::Deserialize;
 
 use crate::format::{Request, RequestWriter};
 use crate::output::plan_output;
-use crate::source::{open_jsonl, HashingReader};
+use crate::source::{open_source, HashingReader};
 use crate::{utc_now_iso8601, Error};
 
 /// Tokens per Qwen-Bailian `hash_ids` block.
@@ -296,7 +296,7 @@ pub fn convert_bailian(
     opts.validate()?;
     let input = input.as_ref();
     let output = output.as_ref();
-    let (file, input_meta) = open_jsonl(input, "bailian")?;
+    let (file, input_meta) = open_source(input, "bailian")?;
     let out = plan_output(input, &input_meta, output)?;
     let created = utc_now_iso8601();
     let chunk_tokens = u32::try_from(opts.chunk_tokens).expect("validated: at most 65536");

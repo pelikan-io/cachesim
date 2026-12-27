@@ -7,7 +7,7 @@ Cache trace simulator (`cachesim-rs`) for the [cache-rs](https://github.com/peli
 Cargo workspace (virtual root `Cargo.toml`, shared versions in `[workspace.dependencies]`):
 
 - `crates/cachetrace` — object-level trace format: Parquet schema, `TraceEntry`, `Op`, `TraceReader`/`TraceWriter`. Importers (libCacheSim binary, cache-trace CSV, Meta key-value CSV) behind the `import` feature, default on; the core must build with `--no-default-features` with no direct dependency on `ahash`/`zstd` (both still build through arrow/parquet). `cachetrace::Error` is `#[non_exhaustive]`.
-- `crates/kvtrace` — KV-cache request traces: request-level Parquet format, model geometry (HF config → sizes, TP sharding), request → objects mapping (`ObjectMapper`), Mooncake and Qwen-Bailian converters, HF fetch behind `hf-fetch` (default on). Must not depend on `cachetrace`, and must build with `--no-default-features` (no HTTP client): a load generator depends on it for keys and value sizes. `kvtrace::Error` is `#[non_exhaustive]`.
+- `crates/kvtrace` — KV-cache request traces: request-level Parquet format, model geometry (HF config → sizes, TP sharding), request → objects mapping (`ObjectMapper`), Mooncake, Qwen-Bailian and FreeInference converters, HF fetch behind `hf-fetch` (default on). Must not depend on `cachetrace`, and must build with `--no-default-features` (no HTTP client): a load generator depends on it for keys and value sizes. `kvtrace::Error` is `#[non_exhaustive]`.
 - `crates/cachesim` — package `cachesim-rs` (published on crates.io), library `cachesim`, binary `cachesim`. Depends on both. Re-exports `cachetrace` as `cachesim::trace` (keep that path working) and `kvtrace` as `cachesim::kvtrace`. `kv::expand_to_parquet` turns a request trace into an object-level trace. Publish `cachetrace` and `kvtrace` before `cachesim-rs`.
 - Rust edition 2021, Apache-2.0
 
@@ -44,6 +44,7 @@ crates/kvtrace/src/geometry.rs   ModelSizes (config.json → sizes), Geometry (#
 crates/kvtrace/src/objects.rs    ObjectMapper: request chunks → KvObject (obj_id, size, rank, kind, chunk_index); lookup_ids. obj_id = chunk<<16 | slot<<12 | rank: slot 0 = the chunk's object (combined layout: KV and recurrent pages, one size whether or not it holds a snapshot), slot 1 = separate state object, written at snapshot chunks. `objects_with(chunks, Prefill)` places snapshots at scheduler-step ends (`StateMode::Steps`, budget `Geometry::max_num_batched_tokens`)
 crates/kvtrace/src/mooncake.rs   Mooncake JSON lines → request trace (full chunks only, any even chunk length, chunk_id)
 crates/kvtrace/src/bailian.rs    Qwen-Bailian JSON lines → request trace (dense prefix-keyed chunk ids, session_id from parent_chat_id)
+crates/kvtrace/src/freeinference.rs  FreeInference agentic trace (a week's requests.parquet, CC BY 4.0) → request trace: sorted by (start_ms, session_id, step), req_id = index in that order, input_tokens = sum of role_tokens, chunk = last block id of each full group renumbered densely, chaining checked on every block and counted; subagent sessions own (default) or root via sessions.parquet
 crates/kvtrace/src/source.rs     Converter input checks (regular, uncompressed) and the hashing reader
 crates/kvtrace/src/output.rs     plan_output / plan_new_output (no input file): output refusals, temp file + rename
 crates/kvtrace/src/tiers.rs      Local tiers (docs/design/local-tiers.md): LruTier (insert-if-absent, pin set), GpuTier, TierCapacities (bytes → chunks, hybrid refused), Remote (chunk ids ever stored, shared by all instances), LocalTiers::serve(req, &mut Remote) (steps 2-8) → Served, Cluster (instances + one Remote + Router: steps 1-8); std only, no I/O
@@ -57,7 +58,7 @@ crates/cachesim/src/annotate.rs  annotate_next_access(): two-pass next_access_vt
 crates/cachesim/src/oracle.rs    OracleCache with Belady/BeladySize policies
 crates/cachesim/src/simulator.rs SimConfig/CuckooConfig, default_hash_power() (segcache power when --hash-power is not given), check_segcache_heap()/check_cuckoo_config() (refuse what the engine builders reject or panic on, as InvalidInput), CUCKOO_DEFAULT_MAX_DISPLACE (2) and CUCKOO_MAX_QUIET_DISPLACE (6: deeper prints a warning, each level about 3x slower on a full cache), simulate_segcache()/simulate_cuckoo()/simulate_oracle(), SimResult (hash_table_full: segcache HashTableInsertEx)
 crates/cachesim/src/synth.rs     generate(): GenSpec (sequential or seeded zipf Pattern, one op, sizes by id) → object-level trace; `cachesim gen`
-crates/cachesim/src/main.rs      CLI (clap): simulate, mrc, convert, annotate, info, kv expand, kv tiers, gen; GeometryArgs is shared by kv expand and kv tiers
+crates/cachesim/src/main.rs      CLI (clap): simulate, mrc, convert (incl. -f mooncake, bailian, freeinference), annotate, info, kv expand, kv tiers, gen; GeometryArgs is shared by kv expand and kv tiers
 crates/cachesim/tests/           api_paths.rs (old `cachesim::trace` paths); cli_convert.rs, cli_mrc.rs, cli_hash_power.rs, cli_cuckoo.rs and cli_kv_tiers.rs (run the binary; cli_kv_tiers has the zero-capacity control through kv expand); fixtures/ copies kvtrace fixtures used by kv.rs tests
 ```
 

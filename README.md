@@ -21,7 +21,9 @@ cachesim can import libCacheSim's binary trace formats,
 Meta's key-value cache trace CSV files, and the public
 [Mooncake](https://github.com/kvcache-ai/Mooncake) and
 [Qwen-Bailian](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon)
-LLM serving traces (as KV-cache request traces, which `cachesim kv expand`
+LLM serving traces and the
+[FreeInference agentic trace](https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace)
+(as KV-cache request traces, which `cachesim kv expand`
 turns into object traces for a given model).
 
 ## Data Format
@@ -246,8 +248,10 @@ were worked out by reading that source; nobody has run LMCache to check
 them. What is not modelled for hybrid models is listed under "Hybrid
 models" below.
 
-`cachesim convert -f mooncake` makes the first from a Mooncake trace, and
-`cachesim convert -f bailian` from a Qwen-Bailian trace;
+`cachesim convert -f mooncake` makes the first from a Mooncake trace,
+`cachesim convert -f bailian` from a Qwen-Bailian trace, and
+`cachesim convert -f freeinference` from a week of the FreeInference agentic
+trace;
 `cachesim kv expand` makes the second from the first. Between the two,
 `cachesim kv tiers` can filter a request trace through the serving engines'
 local cache tiers, leaving the requests as they reach the remote store.
@@ -365,12 +369,71 @@ that names it (`kvtrace.converter.parent_missing`), and a repeated `chat_id`
 is an error. `qwen_traceB` has no `parent_chat_id` links, so each of its
 requests is its own session.
 
+#### Converting the FreeInference agentic trace
+
+The [FreeInference agentic trace](https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace)
+(CC BY 4.0) holds weeks of coding-agent sessions, described in W. Nixon,
+M. Tian, Y. Zheng, H. S. Gunawi and J. Yang, "A Large-Scale Characterization
+of Human-Driven Agentic Workloads", [arXiv 2612.11778](https://arxiv.org/abs/2612.11778).
+Cite the paper if you use the converted traces. Each week has
+`release/<week>/processed/requests.parquet`, one row per LLM request, and
+`sessions.parquet` beside it. The converter reads one week's
+`requests.parquet`:
+
+```bash
+cachesim convert -f freeinference \
+    -i release/2026-06-07_2026-06-13/processed/requests.parquet \
+    -o freeinference-2026-06-07.parquet
+```
+
+| Request trace column | From |
+|----------------------|------|
+| `timestamp`     | `start_ms` × 10^6 ns |
+| `req_id`        | the row's index after sorting by `start_ms`, then `session_id`, then `step` (the file is ordered by session and step, not by arrival) |
+| `input_tokens`  | sum of the `role_tokens` fields, the input's o200k tokens (not `prompt_tokens`, which is the provider's tokenizer) |
+| `output_tokens` | `completion_tokens`; null is written as 0 and counted |
+| `chunks`        | the last block id of each full group of `--chunk-tokens / 16` `block_ids`, renumbered densely in order of first appearance |
+| `session_id`    | dense id per `session_id`, in order of its first request |
+
+`block_ids` are week-local ids of 16-token blocks, equal exactly when the
+blocks' chained prefix hashes are equal, so the last block id of a chunk
+names the chunk's whole prefix. The converter checks this on every block
+and counts the occurrences that break it in the footer: an id at a second
+position (`chain_position_conflicts`), an id after a different id than
+before (`chain_parent_conflicts`), and an id repeated in one request
+(`blocks_repeated_in_request`); `chaining_violations` is the sum of the
+first two. All are 0 in weeks 2026-06-07 and 2026-06-28. Only full chunks
+are kept, as for Mooncake and Qwen-Bailian. Rows whose `role_tokens` sum is
+not `16 × len(block_ids)` plus a partial block of 0 to 15 tokens are counted
+(`input_not_matching_blocks`; 0 in both weeks). A null `session_id`,
+`step`, `start_ms` or `block_ids`, or a repeated `(session_id, step)`, is an
+error.
+
+Subagent sessions (a `parent_session_id` in `sessions.parquet`) keep their
+own session id by default. `--subagent-sessions root` gives them the id of
+the top-level session their parent chain leads to, so a session router
+keeps a subagent with the session that spawned it; it needs
+`sessions.parquet`, which is read from beside the input or from
+`--sessions <PATH>`. When `sessions.parquet` is found it is also used to
+count subagent and SWE-Bench (harness `eval:swe-bench`) sessions and their
+requests (`kvtrace.converter.subagent_*`, `swe_bench_*`). Every row is
+written either way. The paper's published tallies cover top-level sessions
+only and count SWE-Bench separately, so drop both before comparing a
+converted week with them.
+
+Block ids are local to a week: convert each week to its own file and do not
+concatenate them. The footer records the source file's SHA-256 (and the
+sessions file's, when read), the dataset URL, license and attribution
+(`kvtrace.source.url`, `.license`, `.attribution`), and the converter's
+counts. The converter holds the whole week in memory to sort it: on the
+185 MB week 2026-06-28 it peaked at 1.1 GB.
+
 #### Request trace format
 
 | Column          | Arrow Type             | Nullable | Description                                         |
 |-----------------|------------------------|----------|-----------------------------------------------------|
 | `timestamp`     | `Timestamp(ns, UTC)`   | no       | Request arrival in nanoseconds since Unix epoch     |
-| `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines) |
+| `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines; FreeInference: index in arrival order) |
 | `input_tokens`  | `UInt32`               | no       | Prompt length as the source gives it                |
 | `output_tokens` | `UInt32`               | no       | Generated tokens                                    |
 | `chunks`        | `List<UInt64>`         | no       | Full prefix chunk ids, in prefix order; each < 2^48. Version 2: a suffix of the prompt's chunks |
@@ -863,8 +926,8 @@ second pass regenerates the rows and streams them to the writer. The request
 trace's SHA-256 must match before and after. An object larger than
 `u32::MAX` bytes is an error.
 
-Output handling (`convert -f mooncake`, `convert -f bailian` and
-`kv expand`), checked before
+Output handling (`convert -f mooncake`, `convert -f bailian`,
+`convert -f freeinference` and `kv expand`), checked before
 any work is done:
 
 - An output that is the input file (same path, a symlink to it, or a hard
@@ -898,6 +961,7 @@ crates/
 │   │   ├── objects.rs   # Request → objects: ObjectMapper, KvObject, obj_id
 │   │   ├── mooncake.rs  # Mooncake trace → request trace
 │   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
+│   │   ├── freeinference.rs # FreeInference agentic trace week → request trace, sorted into arrival order
 │   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
 │   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of an instance; instances sharing a remote
@@ -1075,6 +1139,9 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
   trace; **`mooncake::chunk_id()`** is the chunk id rule.
 - **`bailian::convert_bailian()`** — Qwen-Bailian JSON lines to a request
   trace, with `session_id` from the `parent_chat_id` chain.
+- **`freeinference::convert_freeinference()`** — a week's FreeInference
+  `requests.parquet` to a request trace in arrival order, with the chaining
+  of block ids checked and counted.
 - **`output::plan_output()`** — the output handling described above.
 - **`LocalTiers`** (`tiers`) — the local cache tiers of one engine instance
   (vLLM's GPU prefix cache, LMCache's CPU and disk backends) as specified in
@@ -1188,7 +1255,7 @@ theoretical upper bounds when evaluating online policies.
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
 | `mrc`       | Sweep cache sizes: one simulation per size, as a table and CSV |
-| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, or Qwen-Bailian) |
+| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, Qwen-Bailian, or FreeInference) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
@@ -1212,6 +1279,9 @@ cachesim convert -i conversation_trace.jsonl -o conv-requests.parquet -f mooncak
 
 # Convert a Qwen-Bailian trace to a KV-cache request trace with sessions
 cachesim convert -i qwen_coder_blksz_16.jsonl -o coder-requests.parquet -f bailian
+
+# Convert one week of the FreeInference agentic trace (sessions.parquet beside it is read too)
+cachesim convert -i 2026-06-07_2026-06-13/processed/requests.parquet -o fi-0607.parquet -f freeinference
 
 # Expand it into KV-cache objects, model config from Hugging Face
 cachesim kv expand -i conv-requests.parquet -o conv.parquet --model Qwen/Qwen3-8B
@@ -1296,17 +1366,20 @@ output. Memory is one row group plus the map.
 ```
 -i, --input <PATH>         Input trace file (required)
 -o, --output <PATH>        Output Parquet file (required)
--f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake | bailian
+-f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake | bailian | freeinference
                            [default: oracle-general]
 ```
 
 The output may not be the input file.
 
-Request trace option (`-f mooncake`, `-f bailian`):
+Request trace options (`-f mooncake`, `-f bailian`, `-f freeinference`):
 
 ```
     --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: even,
-                                 Bailian: a multiple of 16
+                                 Bailian and FreeInference: a multiple of 16
+    --sessions <PATH>            FreeInference: the week's sessions.parquet
+                                 [default: the one beside the input, if any]
+    --subagent-sessions <MODE>   FreeInference: own | root [default: own]
 ```
 
 ### `kv expand` options
