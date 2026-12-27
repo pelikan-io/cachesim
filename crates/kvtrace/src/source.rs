@@ -1,4 +1,4 @@
-//! Reading a converter's JSON-lines input: the checks on the input file and
+//! Reading a converter's input: the checks on the input file and
 //! a reader that hashes what it returns.
 
 use std::fs::{File, Metadata};
@@ -13,7 +13,7 @@ use crate::{hex, Error};
 /// Open `input` for a converter whose errors start with `label`. The input
 /// must be an uncompressed regular file: a directory, a pipe or a
 /// `.zst`/`.zstd`/`.gz` file is an error.
-pub(crate) fn open_jsonl(input: &Path, label: &str) -> Result<(File, Metadata), Error> {
+pub(crate) fn open_source(input: &Path, label: &str) -> Result<(File, Metadata), Error> {
     let not_regular = |meta: &Metadata| {
         Error::InvalidFormat(format!(
             "{label}: {} is {}, not a regular file",

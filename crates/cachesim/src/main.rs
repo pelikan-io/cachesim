@@ -8,6 +8,9 @@ use cachesim::annotate::annotate_next_access;
 use cachesim::kv::expand_to_parquet;
 use cachesim::kvtrace::bailian::{convert_bailian, BailianOptions};
 use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
+use cachesim::kvtrace::freeinference::{
+    convert_freeinference, FreeInferenceOptions, SubagentSessions,
+};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
 use cachesim::kvtrace::{
     filter_to_parquet, sha256_hex, FilterOptions, Geometry, ModelSizes, RouterKind, StateLayout,
@@ -343,17 +346,40 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
     parse_size(s).map(|n| n as u64)
 }
 
-/// Options for `-f mooncake` and `-f bailian`.
+/// Options for `-f mooncake`, `-f bailian` and `-f freeinference`.
 #[derive(Args)]
-#[command(next_help_heading = "KV request trace options (-f mooncake, -f bailian)")]
+#[command(
+    next_help_heading = "KV request trace options (-f mooncake, -f bailian, -f freeinference)"
+)]
 struct MooncakeArgs {
     // No clap default so that main() can tell whether it was given with
     // another format; options() applies the default.
     /// Tokens per chunk [default: 256]. Mooncake: even (a multiple of 2; it
-    /// need not divide the 512-token source block). Bailian: a multiple of the
-    /// 16-token source block.
+    /// need not divide the 512-token source block). Bailian and
+    /// FreeInference: a multiple of the 16-token source block.
     #[arg(long, value_name = "N")]
     chunk_tokens: Option<u64>,
+
+    /// FreeInference: the week's sessions.parquet [default: the one beside
+    /// the input, if any]. Needed for `--subagent-sessions root`; otherwise
+    /// read only to count subagent and SWE-Bench sessions.
+    #[arg(long, value_name = "PATH")]
+    sessions: Option<PathBuf>,
+
+    /// FreeInference: the session id of a subagent session's requests
+    /// [default: own].
+    #[arg(long, value_enum, value_name = "MODE")]
+    subagent_sessions: Option<SubagentSessionsArg>,
+}
+
+/// `--subagent-sessions`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SubagentSessionsArg {
+    /// Its own session id.
+    Own,
+    /// The session id of the top-level session that spawned it
+    /// (`parent_session_id` chain in sessions.parquet).
+    Root,
 }
 
 impl MooncakeArgs {
@@ -370,6 +396,19 @@ impl MooncakeArgs {
             chunk_tokens: self
                 .chunk_tokens
                 .unwrap_or(BailianOptions::default().chunk_tokens),
+        }
+    }
+
+    fn freeinference_options(&self) -> FreeInferenceOptions {
+        let d = FreeInferenceOptions::default();
+        FreeInferenceOptions {
+            chunk_tokens: self.chunk_tokens.unwrap_or(d.chunk_tokens),
+            subagents: match self.subagent_sessions {
+                None => d.subagents,
+                Some(SubagentSessionsArg::Own) => SubagentSessions::Own,
+                Some(SubagentSessionsArg::Root) => SubagentSessions::Root,
+            },
+            sessions: self.sessions.clone(),
         }
     }
 }
@@ -574,12 +613,22 @@ fn from_mooncake(meta: &std::collections::BTreeMap<String, String>) -> bool {
 
 /// Reject chunk options given with a format that does not take them.
 fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Result<(), String> {
-    if matches!(format, InputFormatArg::Mooncake | InputFormatArg::Bailian)
+    let freeinference = matches!(format, InputFormatArg::Freeinference);
+    if !freeinference {
+        if mooncake.sessions.is_some() {
+            return Err("--sessions applies only to -f freeinference".into());
+        }
+        if mooncake.subagent_sessions.is_some() {
+            return Err("--subagent-sessions applies only to -f freeinference".into());
+        }
+    }
+    if freeinference
+        || matches!(format, InputFormatArg::Mooncake | InputFormatArg::Bailian)
         || mooncake.chunk_tokens.is_none()
     {
         return Ok(());
     }
-    Err("--chunk-tokens applies only to -f mooncake and -f bailian".into())
+    Err("--chunk-tokens applies only to -f mooncake, -f bailian and -f freeinference".into())
 }
 
 /// Refuse a request trace where an object-level trace is expected: its
@@ -794,6 +843,9 @@ enum InputFormatArg {
     Mooncake,
     /// Qwen-Bailian usage trace (JSON lines), to a KV-cache request trace
     Bailian,
+    /// FreeInference agentic trace (a week's requests.parquet), to a
+    /// KV-cache request trace
+    Freeinference,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1256,6 +1308,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     return Ok(());
                 }
+                InputFormatArg::Freeinference => {
+                    let opts = mooncake.freeinference_options();
+                    let s = convert_freeinference(&input, &output, &opts, 65_536)?;
+                    eprintln!(
+                        "  {} requests ({} out of arrival order in the file), {} full chunks of {} tokens ({} distinct), {} requests without a full chunk",
+                        s.requests, s.rows_out_of_order, s.chunks, opts.chunk_tokens, s.distinct_chunks, s.requests_without_chunks
+                    );
+                    eprintln!(
+                        "  {} sessions ({} with more than one request); subagent sessions: {}",
+                        s.sessions,
+                        s.multi_request_sessions,
+                        opts.subagents.as_str()
+                    );
+                    if s.sessions_file_read {
+                        eprintln!(
+                            "  sessions.parquet: {} subagent sessions ({} requests), {} SWE-Bench sessions ({} requests), {} sessions not in it",
+                            s.subagent_sessions, s.subagent_requests, s.swe_bench_sessions, s.swe_bench_requests, s.sessions_not_in_sessions_file
+                        );
+                    } else {
+                        eprintln!("  no sessions.parquet beside the input: subagent and SWE-Bench sessions not counted");
+                    }
+                    eprintln!(
+                        "  nulls: {} completion_tokens, {} role_tokens; {} rows whose role_tokens disagree with block_ids",
+                        s.completion_tokens_null, s.role_tokens_null, s.input_not_matching_blocks
+                    );
+                    eprintln!(
+                        "  chaining violations: {} ({} position, {} parent; {} blocks repeated in a request)",
+                        s.chaining_violations(), s.chain_position_conflicts, s.chain_parent_conflicts, s.blocks_repeated_in_request
+                    );
+                    if s.chaining_violations() > 0 {
+                        eprintln!("  warning: block ids are not chained in this file; equal chunk ids may not mean equal prefixes");
+                    }
+                    eprintln!(
+                        "Converted {} requests → {} (expand with `cachesim kv expand`)",
+                        s.requests,
+                        output.display()
+                    );
+                    return Ok(());
+                }
             };
             eprintln!("Converted {count} entries → {}", output.display());
         }
@@ -1483,6 +1574,25 @@ mod tests {
         assert!(convert(&[]).is_ok());
         assert!(convert(&["-f", "mooncake", "--chunk-tokens", "128"]).is_ok());
         assert!(convert(&["-f", "bailian", "--chunk-tokens", "128"]).is_ok());
+        assert!(convert(&["-f", "freeinference", "--chunk-tokens", "128"]).is_ok());
+        assert!(convert(&[
+            "-f",
+            "freeinference",
+            "--sessions",
+            "s.parquet",
+            "--subagent-sessions",
+            "root"
+        ])
+        .is_ok());
+        for (flags, name) in [
+            (&["--sessions", "s.parquet"][..], "--sessions"),
+            (&["--subagent-sessions", "own"], "--subagent-sessions"),
+        ] {
+            let mut args = vec!["-f", "bailian"];
+            args.extend_from_slice(flags);
+            let err = convert(&args).unwrap_err();
+            assert!(err.contains(name), "{flags:?}: {err}");
+        }
         // Geometry options belong to `kv expand` now.
         for flags in [
             &["--tp", "8"][..],
@@ -1646,6 +1756,10 @@ mod tests {
         };
         assert_eq!(mooncake.options().chunk_tokens, 256);
         assert_eq!(mooncake.bailian_options().chunk_tokens, 256);
+        assert_eq!(
+            mooncake.freeinference_options(),
+            FreeInferenceOptions::default()
+        );
     }
 
     #[test]
