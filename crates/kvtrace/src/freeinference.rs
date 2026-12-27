@@ -134,7 +134,7 @@ pub const ROLE_TOKEN_FIELDS: [&str; 5] =
     ["system", "user", "assistant", "tool", "tool_definitions"];
 
 /// Rows per read batch.
-const READ_BATCH_SIZE: usize = 8192;
+const READ_BATCH_SIZE: usize = 1024;
 
 /// Which session id a subagent session's requests get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -280,8 +280,10 @@ struct Rows {
     rows: Vec<Row>,
     /// Distinct session names, in file order of first appearance.
     names: Vec<String>,
-    /// The last block id of each full chunk of each row, flattened.
-    chunk_ends: Vec<i64>,
+    /// The chunks of each row, flattened, as indices into `distinct_ends`.
+    chunk_ends: Vec<u32>,
+    /// Number of distinct last block ids of a full chunk.
+    distinct_ends: u32,
 }
 
 /// Where each block id was first seen, for the chaining check.
@@ -429,6 +431,8 @@ fn read_requests(
     let mut session_index: HashMap<String, u32> = HashMap::new();
     let mut keys: HashSet<(u32, i32)> = HashSet::new();
     let mut chain = ChainCheck::default();
+    // Last block id of a full chunk -> index, in file order.
+    let mut ends: HashMap<i64, usize> = HashMap::new();
     let mut prev_start = None;
     for batch in reader {
         let batch = batch?;
@@ -545,11 +549,13 @@ fn read_requests(
             chain.row(row_u32, row_blocks);
 
             let chunk_start = out.chunk_ends.len();
-            out.chunk_ends.extend(
-                row_blocks
-                    .chunks_exact(blocks_per_chunk)
-                    .map(|c| *c.last().expect("blocks_per_chunk > 0")),
-            );
+            for c in row_blocks.chunks_exact(blocks_per_chunk) {
+                let end = *c.last().expect("blocks_per_chunk > 0");
+                let next = ends.len();
+                let i = *ends.entry(end).or_insert(next);
+                out.chunk_ends
+                    .push(u32::try_from(i).map_err(|_| err("more than 2^32 chunks".into()))?);
+            }
             out.rows.push(Row {
                 start_ms,
                 session: s,
@@ -561,6 +567,7 @@ fn read_requests(
             });
         }
     }
+    out.distinct_ends = u32::try_from(ends.len()).expect("checked as each was added");
     summary.chain_position_conflicts = chain.position_conflicts;
     summary.chain_parent_conflicts = chain.parent_conflicts;
     summary.blocks_repeated_in_request = chain.repeated_in_request;
@@ -722,7 +729,9 @@ pub fn convert_freeinference(
 
         let order = arrival_order(&rows);
         let mut writer = RequestWriter::create(out.target(), chunk_tokens, batch_size)?;
-        let mut chunk_ids: HashMap<i64, u64> = HashMap::new();
+        // File-order chunk index -> chunk id, assigned in arrival order.
+        let mut chunk_ids: Vec<u64> = vec![u64::MAX; rows.distinct_ends as usize];
+        let mut distinct = 0u64;
         let mut session_ids: HashMap<u32, u64> = HashMap::new();
         let mut session_size: Vec<u64> = Vec::new();
         for (req_id, &i) in order.iter().enumerate() {
@@ -730,9 +739,13 @@ pub fn convert_freeinference(
             let ends = &rows.chunk_ends[r.chunk_start..r.chunk_start + r.chunk_len as usize];
             let chunks: Vec<u64> = ends
                 .iter()
-                .map(|&b| {
-                    let next = chunk_ids.len() as u64;
-                    *chunk_ids.entry(b).or_insert(next)
+                .map(|&e| {
+                    let id = &mut chunk_ids[e as usize];
+                    if *id == u64::MAX {
+                        *id = distinct;
+                        distinct += 1;
+                    }
+                    *id
                 })
                 .collect();
             let group = groups[r.session as usize];
@@ -755,7 +768,7 @@ pub fn convert_freeinference(
             request.session_id = Some(session);
             writer.write(&request)?;
         }
-        summary.distinct_chunks = chunk_ids.len() as u64;
+        summary.distinct_chunks = distinct;
         summary.sessions = session_size.len() as u64;
         summary.multi_request_sessions = session_size.iter().filter(|&&n| n > 1).count() as u64;
 
@@ -928,5 +941,576 @@ pub fn convert_freeinference(
             out.discard();
             Err(e)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Builder, LargeListBuilder};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+    use crate::format::RequestReader;
+
+    /// A `requests.parquet` row.
+    #[derive(Clone)]
+    struct Src {
+        session: &'static str,
+        step: i32,
+        start_ms: i64,
+        completion: Option<i64>,
+        /// `role_tokens`; `None` for a null struct.
+        roles: Option<[Option<i64>; 5]>,
+        blocks: Vec<i64>,
+    }
+
+    /// A row whose role_tokens put all of 16 × len(blocks) + `partial`
+    /// tokens in `user`.
+    fn src(session: &'static str, step: i32, start_ms: i64, blocks: &[i64]) -> Src {
+        Src {
+            session,
+            step,
+            start_ms,
+            completion: Some(7),
+            roles: Some([
+                Some(0),
+                Some(16 * blocks.len() as i64),
+                Some(0),
+                Some(0),
+                Some(0),
+            ]),
+            blocks: blocks.to_vec(),
+        }
+    }
+
+    fn role_fields() -> Fields {
+        ROLE_TOKEN_FIELDS
+            .iter()
+            .map(|f| Field::new(*f, DataType::Int64, true))
+            .collect()
+    }
+
+    /// Write `rows` with the release's column types (`release/schema.py`),
+    /// plus a column the converter does not read.
+    fn write_requests(path: &Path, rows: &[Src]) {
+        let mut blocks = LargeListBuilder::new(Int64Builder::new());
+        for r in rows {
+            blocks.values().append_slice(&r.blocks);
+            blocks.append(true);
+        }
+        let roles: Vec<ArrayRef> = (0..5)
+            .map(|f| {
+                Arc::new(Int64Array::from(
+                    rows.iter()
+                        .map(|r| r.roles.and_then(|x| x[f]))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            })
+            .collect();
+        let validity = rows.iter().map(|r| r.roles.is_some()).collect::<Vec<_>>();
+        let roles = StructArray::new(role_fields(), roles, Some(validity.into()));
+        let blocks = blocks.finish();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("step", DataType::Int32, true),
+            Field::new("start_ms", DataType::Int64, true),
+            Field::new("prompt_tokens", DataType::Int64, true),
+            Field::new("completion_tokens", DataType::Int64, true),
+            Field::new("role_tokens", roles.data_type().clone(), true),
+            Field::new("block_ids", blocks.data_type().clone(), true),
+        ]));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.session).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|r| r.step).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.start_ms).collect::<Vec<_>>(),
+            )),
+            // prompt_tokens: deliberately unlike input_tokens.
+            Arc::new(Int64Array::from(vec![999_999; rows.len()])),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.completion).collect::<Vec<_>>(),
+            )),
+            Arc::new(roles),
+            Arc::new(blocks),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    /// Write a `sessions.parquet`: (session_id, parent_session_id, harness).
+    fn write_sessions(path: &Path, rows: &[(&str, Option<&str>, &str)]) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("user_id", DataType::Utf8, true),
+            Field::new("harness", DataType::Utf8, true),
+            Field::new("parent_session_id", DataType::Utf8, true),
+        ]));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(vec!["u"; rows.len()])),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            )),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    struct Converted {
+        summary: FreeInferenceSummary,
+        rows: Vec<Request>,
+        meta: std::collections::BTreeMap<String, String>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn convert_with(
+        rows: &[Src],
+        sessions: Option<&[(&str, Option<&str>, &str)]>,
+        opts: FreeInferenceOptions,
+    ) -> Result<Converted, Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("requests.parquet");
+        write_requests(&input, rows);
+        if let Some(s) = sessions {
+            write_sessions(&dir.path().join("sessions.parquet"), s);
+        }
+        let out = dir.path().join("out.parquet");
+        let summary = convert_freeinference(&input, &out, &opts, 2)?;
+        crate::format::assert_unfiltered_file(&out);
+        let reader = RequestReader::open(&out).unwrap();
+        let meta = reader.metadata().clone();
+        let rows = reader.collect::<Result<_, _>>().unwrap();
+        Ok(Converted {
+            summary,
+            rows,
+            meta,
+            _dir: dir,
+        })
+    }
+
+    fn convert(rows: &[Src], chunk_tokens: u64) -> Converted {
+        let opts = FreeInferenceOptions {
+            chunk_tokens,
+            ..Default::default()
+        };
+        convert_with(rows, None, opts).unwrap()
+    }
+
+    #[test]
+    fn fields_map_to_columns() {
+        let mut a = src("a", 0, 1_781_248_119_573, &[1, 2, 3]);
+        // 3 blocks and 5 tokens of a partial block, spread over the roles.
+        a.roles = Some([Some(20), Some(10), Some(3), Some(4), Some(16)]);
+        a.completion = Some(251);
+        let mut b = src("a", 1, 1_781_248_137_337, &[1, 2, 3, 4]);
+        b.completion = None;
+        // A null role field counts as 0: 64 - 5 = 59 tokens are left.
+        b.roles = Some([Some(5), None, Some(59), Some(0), Some(0)]);
+        let c = convert(&[a, b], 16);
+        let got: Vec<_> = c
+            .rows
+            .iter()
+            .map(|r| (r.timestamp, r.input_tokens, r.output_tokens))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1_781_248_119_573_000_000, 53, 251),
+                (1_781_248_137_337_000_000, 64, 0),
+            ]
+        );
+        let s = &c.summary;
+        assert_eq!((s.completion_tokens_null, s.role_tokens_null), (1, 1));
+        assert_eq!(s.input_not_matching_blocks, 0);
+
+        // A null struct counts as 0 tokens, which no longer matches the blocks.
+        let mut d = src("a", 0, 0, &[1]);
+        d.roles = None;
+        let mut e = src("b", 0, 0, &[9]);
+        // 16 tokens short of the blocks.
+        e.roles = Some([Some(0); 5]);
+        let mut f = src("c", 0, 0, &[8]);
+        f.roles = Some([Some(32), Some(0), Some(0), Some(0), Some(0)]);
+        let c = convert(&[d, e, f], 16);
+        assert_eq!(c.rows[0].input_tokens, 0);
+        assert_eq!(c.summary.role_tokens_null, 1);
+        assert_eq!(c.summary.input_not_matching_blocks, 3);
+    }
+
+    #[test]
+    fn rows_are_sorted_into_arrival_order() {
+        // File order is by session and step, as in the release.
+        let rows = [
+            src("b", 0, 100, &[]),
+            src("b", 1, 300, &[]),
+            src("b", 2, 300, &[]),
+            src("a", 0, 200, &[]),
+            src("a", 1, 300, &[]),
+            src("c", 0, 50, &[]),
+        ];
+        let c = convert(&rows, 16);
+        let got: Vec<_> = c
+            .rows
+            .iter()
+            .map(|r| (r.req_id, r.timestamp / 1_000_000, r.session_id))
+            .collect();
+        // Ties at 300 ms: session "a" before "b", then b's step 1 before 2.
+        // Sessions are numbered by first arrival: c, b, a.
+        assert_eq!(
+            got,
+            [
+                (0, 50, Some(0)),
+                (1, 100, Some(1)),
+                (2, 200, Some(2)),
+                (3, 300, Some(2)),
+                (4, 300, Some(1)),
+                (5, 300, Some(1)),
+            ]
+        );
+        // a's step 0 at 200 after b's step 2 at 300, and c after a.
+        assert_eq!(c.summary.rows_out_of_order, 2);
+        assert_eq!(c.meta["kvtrace.converter.rows_out_of_order"], "2");
+    }
+
+    #[test]
+    fn ties_sort_by_step_not_file_order() {
+        let rows = [
+            src("a", 2, 10, &[]),
+            src("a", 1, 10, &[]),
+            src("a", 0, 10, &[]),
+        ];
+        let c = convert(&rows, 16);
+        let got: Vec<_> = c.rows.iter().map(|r| r.req_id).collect();
+        assert_eq!(got, [0, 1, 2]);
+        // Steps 0, 1, 2 in arrival order: the inputs grow with no blocks, so
+        // tell them apart by the file's distinct completion counts.
+        let mut rows = rows.to_vec();
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.completion = Some(i as i64);
+        }
+        let c = convert(&rows, 16);
+        let got: Vec<_> = c.rows.iter().map(|r| r.output_tokens).collect();
+        assert_eq!(got, [2, 1, 0]);
+    }
+
+    #[test]
+    fn chunks_are_the_last_block_of_each_full_group() {
+        // Two blocks per chunk. Chained ids: a block id names its prefix.
+        // Session "x" arrives first but is second in the file, so its chunks
+        // get the first ids.
+        let rows = [
+            // 5 blocks: chunks end at blocks 11 and 13; block 14 is partial.
+            src("y", 0, 200, &[10, 11, 12, 13, 14]),
+            // Shares y's first chunk, then diverges.
+            src("y", 1, 300, &[10, 11, 22, 23]),
+            src("x", 0, 100, &[30, 31, 32, 33]),
+            // One block: no full chunk.
+            src("x", 1, 400, &[30]),
+        ];
+        let c = convert(&rows, 32);
+        let chunks: Vec<_> = c.rows.iter().map(|r| r.chunks.clone()).collect();
+        assert_eq!(chunks, [vec![0, 1], vec![2, 3], vec![2, 4], vec![]]);
+        let s = &c.summary;
+        assert_eq!(
+            (s.chunks, s.distinct_chunks, s.requests_without_chunks),
+            (6, 5, 1)
+        );
+        assert_eq!(s.chaining_violations(), 0);
+        // At 16 tokens every block is a chunk.
+        let c = convert(&rows, 16);
+        assert_eq!(c.rows[1].chunks, [4, 5, 6, 7, 8]);
+        assert_eq!(c.summary.distinct_chunks, 11);
+        // At 48 tokens: only the 5-block row has a full chunk.
+        let c = convert(&rows, 48);
+        let chunks: Vec<_> = c.rows.iter().map(|r| r.chunks.clone()).collect();
+        assert_eq!(chunks, [vec![0], vec![1], vec![2], vec![]]);
+    }
+
+    #[test]
+    fn chaining_violations_are_counted() {
+        let rows = [
+            src("a", 0, 0, &[1, 2, 3]),
+            // 2 at position 0: a position conflict.
+            src("b", 0, 1, &[2]),
+            // 3 at position 2 after 9, not 2: a parent conflict.
+            src("c", 0, 2, &[1, 9, 3]),
+            // 5 twice in one request: a repeat, and a position conflict.
+            src("d", 0, 3, &[5, 5]),
+            // The same prefix again: no conflict.
+            src("e", 0, 4, &[1, 2, 3]),
+        ];
+        let c = convert(&rows, 16);
+        let s = &c.summary;
+        assert_eq!(
+            (
+                s.chain_position_conflicts,
+                s.chain_parent_conflicts,
+                s.blocks_repeated_in_request
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(s.chaining_violations(), 3);
+        assert_eq!(c.meta["kvtrace.converter.chaining_violations"], "3");
+        assert_eq!(c.meta["kvtrace.converter.chain_position_conflicts"], "2");
+        assert_eq!(c.meta["kvtrace.converter.chain_parent_conflicts"], "1");
+        assert_eq!(c.meta["kvtrace.converter.blocks_repeated_in_request"], "1");
+    }
+
+    /// Rows for the session tests: root r spawns s1, which spawns s2; t is
+    /// another top-level session; s2 arrives first.
+    fn session_rows() -> Vec<Src> {
+        vec![
+            src("r", 0, 20, &[]),
+            src("r", 1, 50, &[]),
+            src("s1", 0, 30, &[]),
+            src("s2", 0, 10, &[]),
+            src("t", 0, 40, &[]),
+            src("u", 0, 60, &[]),
+        ]
+    }
+
+    const SESSIONS: &[(&str, Option<&str>, &str)] = &[
+        ("r", None, "opencode"),
+        ("s1", Some("r"), "opencode"),
+        ("s2", Some("s1"), "opencode"),
+        ("t", None, SWE_BENCH_HARNESS),
+        // u is not in sessions.parquet. v spawned from a session that is not.
+        ("v", Some("gone"), "pi"),
+    ];
+
+    fn sessions_of(c: &Converted) -> Vec<(i64, Option<u64>)> {
+        c.rows
+            .iter()
+            .map(|r| (r.timestamp / 1_000_000, r.session_id))
+            .collect()
+    }
+
+    #[test]
+    fn subagents_keep_their_own_session_by_default() {
+        let c = convert_with(&session_rows(), Some(SESSIONS), Default::default()).unwrap();
+        assert_eq!(
+            sessions_of(&c),
+            [
+                (10, Some(0)),
+                (20, Some(1)),
+                (30, Some(2)),
+                (40, Some(3)),
+                (50, Some(1)),
+                (60, Some(4)),
+            ]
+        );
+        let s = &c.summary;
+        assert!(s.sessions_file_read);
+        assert_eq!(
+            (s.sessions, s.multi_request_sessions, s.source_sessions),
+            (5, 1, 5)
+        );
+        assert_eq!((s.subagent_sessions, s.subagent_requests), (2, 2));
+        assert_eq!((s.swe_bench_sessions, s.swe_bench_requests), (1, 1));
+        assert_eq!(s.sessions_not_in_sessions_file, 1);
+        assert_eq!(c.meta["kvtrace.converter.subagents"], "own");
+        assert_eq!(c.meta["kvtrace.converter.subagent_sessions"], "2");
+        assert_eq!(c.meta["kvtrace.converter.swe_bench_requests"], "1");
+        assert_eq!(c.meta["kvtrace.source.sessions_file"], "sessions.parquet");
+        assert_eq!(c.meta["kvtrace.source.sessions_sha256"].len(), 64);
+        assert!(c.meta["kvtrace.converter.session_id"].contains("keep their own"));
+    }
+
+    #[test]
+    fn subagents_can_take_their_root_session() {
+        let opts = FreeInferenceOptions {
+            subagents: SubagentSessions::Root,
+            ..Default::default()
+        };
+        let c = convert_with(&session_rows(), Some(SESSIONS), opts.clone()).unwrap();
+        // s2 -> s1 -> r: all three are session 0, numbered at s2's arrival.
+        assert_eq!(
+            sessions_of(&c),
+            [
+                (10, Some(0)),
+                (20, Some(0)),
+                (30, Some(0)),
+                (40, Some(1)),
+                (50, Some(0)),
+                (60, Some(2)),
+            ]
+        );
+        assert_eq!((c.summary.sessions, c.summary.parent_missing), (3, 0));
+        assert_eq!(c.meta["kvtrace.converter.subagents"], "root");
+
+        // A chain that leaves sessions.parquet ends at the missing parent;
+        // two sessions sharing that parent share a session.
+        let rows = [
+            src("v", 0, 1, &[]),
+            src("w", 0, 2, &[]),
+            src("x", 0, 3, &[]),
+        ];
+        let sessions = [
+            ("v", Some("gone"), "pi"),
+            ("w", Some("gone"), "pi"),
+            ("x", None, "pi"),
+        ];
+        let c = convert_with(&rows, Some(&sessions), opts.clone()).unwrap();
+        assert_eq!(sessions_of(&c), [(1, Some(0)), (2, Some(0)), (3, Some(1))]);
+        assert_eq!(c.summary.parent_missing, 2);
+
+        // A cycle is an error.
+        let sessions = [("v", Some("w"), "pi"), ("w", Some("v"), "pi")];
+        let err = convert_with(&rows, Some(&sessions), opts.clone())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("cycle"), "{err}");
+
+        // Root needs sessions.parquet.
+        let err = convert_with(&rows, None, opts).err().unwrap().to_string();
+        assert!(err.contains("needs sessions.parquet"), "{err}");
+    }
+
+    #[test]
+    fn without_sessions_file_nothing_is_counted() {
+        let c = convert(&session_rows(), 16);
+        assert!(!c.summary.sessions_file_read);
+        assert_eq!(c.summary.sessions, 5);
+        assert!(!c.meta.contains_key("kvtrace.source.sessions_sha256"));
+        assert!(!c.meta.contains_key("kvtrace.converter.subagent_sessions"));
+    }
+
+    #[test]
+    fn rows_are_validated() {
+        let err = |rows: &[Src]| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("requests.parquet");
+            write_requests(&input, rows);
+            let out = dir.path().join("out.parquet");
+            let e = convert_freeinference(&input, &out, &Default::default(), 2)
+                .unwrap_err()
+                .to_string();
+            assert!(!out.exists());
+            e
+        };
+        let e = err(&[src("a", 0, 0, &[]), src("a", 0, 1, &[])]);
+        assert!(e.contains("row 1: session a step 0 repeats"), "{e}");
+        let mut r = src("a", 0, 0, &[]);
+        r.completion = Some(-1);
+        assert!(err(&[r]).contains("completion_tokens -1"));
+        let mut r = src("a", 0, 0, &[]);
+        r.roles = Some([Some(-3), Some(0), Some(0), Some(0), Some(0)]);
+        assert!(err(&[r]).contains("negative role_tokens.system"));
+        let r = src("a", 0, i64::MAX / 1000, &[]);
+        assert!(err(&[r]).contains("start_ms"));
+    }
+
+    #[test]
+    fn wrong_column_types_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("requests.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("step", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let out = dir.path().join("out.parquet");
+        let e = convert_freeinference(&input, &out, &Default::default(), 2)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no start_ms column"), "{e}");
+        assert!(!out.exists());
+        // A column of the wrong type names it and both types.
+        let e = column::<Int32Array>(&batch, &input, "step", "int32")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("column step is Int64, not int32"), "{e}");
+    }
+
+    #[test]
+    fn options_are_validated() {
+        for (c, ok) in [
+            (0, false),
+            (8, false),
+            (24, false),
+            (16, true),
+            (256, true),
+            (MAX_CHUNK_TOKENS, true),
+            (MAX_CHUNK_TOKENS + 16, false),
+        ] {
+            let opts = FreeInferenceOptions {
+                chunk_tokens: c,
+                ..Default::default()
+            };
+            assert_eq!(opts.validate().is_ok(), ok, "chunk_tokens {c}");
+        }
+    }
+
+    #[test]
+    fn footer_records_source_license_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("requests.parquet");
+        write_requests(
+            &input,
+            &[src("a", 0, 5, &[1, 2]), src("a", 1, 6, &[1, 2, 3])],
+        );
+        let out = dir.path().join("w.parquet");
+        convert_freeinference(&input, &out, &Default::default(), 2).unwrap();
+        let reader = RequestReader::open(&out).unwrap();
+        assert_eq!(reader.chunk_tokens(), 256);
+        let meta = reader.metadata();
+        let sha = crate::sha256_hex(&std::fs::read(&input).unwrap());
+        for (k, v) in [
+            ("kvtrace.format", "requests"),
+            ("kvtrace.chunk_tokens", "256"),
+            ("kvtrace.source.format", "freeinference"),
+            ("kvtrace.source.file", "requests.parquet"),
+            ("kvtrace.source.sha256", sha.as_str()),
+            ("kvtrace.source.url", DATASET_URL),
+            ("kvtrace.source.license", LICENSE),
+            ("kvtrace.source.attribution", ATTRIBUTION),
+            ("kvtrace.source.block_tokens", "16"),
+            ("kvtrace.requests", "2"),
+            ("kvtrace.chunks", "0"),
+            ("kvtrace.converter.rows", "2"),
+            ("kvtrace.converter.requests_without_chunks", "2"),
+            ("kvtrace.converter.completion_tokens_null", "0"),
+            ("kvtrace.converter.role_tokens_null", "0"),
+            ("kvtrace.converter.input_not_matching_blocks", "0"),
+            ("kvtrace.converter.chaining_violations", "0"),
+            ("kvtrace.converter.sessions", "1"),
+            ("kvtrace.converter.subagents", "own"),
+        ] {
+            assert_eq!(meta.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        assert!(meta["kvtrace.source.license"].starts_with("CC BY 4.0"));
+        assert!(meta["kvtrace.source.attribution"].contains("2612.11778"));
     }
 }
