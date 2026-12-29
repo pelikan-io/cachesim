@@ -18,6 +18,10 @@
 //! * [`freeinference`]: conversion of the FreeInference agentic trace (one
 //!   `requests.parquet` per week) into the request format, sorted into
 //!   arrival order.
+//! * `lmcache_agentic` (feature `lmcache-agentic`, on by default):
+//!   conversion of the LMCache Agentic Dataset Collection, whose rows hold
+//!   chat messages: each is rendered with a chat template and tokenized,
+//!   and the timestamps are synthesized from `pre_gap`.
 //! * [`tiers`]: the local cache tiers of one serving-engine instance (vLLM's
 //!   GPU prefix cache, LMCache's CPU and disk backends) and the per-request
 //!   step that finds which chunks reach the remote store ([`LocalTiers`]);
@@ -40,6 +44,8 @@ pub mod freeinference;
 pub mod geometry;
 #[cfg(feature = "hf-fetch")]
 pub mod hf;
+#[cfg(feature = "lmcache-agentic")]
+pub mod lmcache_agentic;
 pub mod mooncake;
 pub mod objects;
 pub mod output;

@@ -31,6 +31,8 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [features]
-default = ["hf-fetch"]
+default = ["hf-fetch", "lmcache-agentic"]
 # `--model <repo id>`: fetch a model config.json from Hugging Face.
 hf-fetch = ["kvtrace/hf-fetch"]
+# `convert -f lmcache-agentic`: chat template rendering and tokenization.
+lmcache-agentic = ["kvtrace/lmcache-agentic"]
