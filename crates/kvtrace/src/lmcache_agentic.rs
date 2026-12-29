@@ -30,9 +30,9 @@
 //! with `ensure_ascii=False` by default, refusing a value nested deeper
 //! than 128 or an `indent` above 64 or below 0), and the text is tokenized
 //! with a `tokenizer.json` without added special tokens (as vLLM does for a
-//! chat prompt). `input_tokens` is the token
-//! count. The tokens are cut into `chunk_tokens`-token chunks and only full
-//! chunks are kept (LMCache's default `save_unfull_chunk = False`). Chunk `k`
+//! chat prompt). `input_tokens` is the token count. The tokens are cut
+//! into `chunk_tokens`-token chunks and only full chunks are kept
+//! (LMCache's default `save_unfull_chunk = False`). Chunk `k`
 //! is named by a hash chained over chunks `0..=k` (SHA-256 of the previous
 //! chunk's hash and the chunk's token ids), so equal ids mean equal
 //! prefixes; the hashes are renumbered densely from 0 in order of first

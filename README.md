@@ -478,10 +478,9 @@ refuses a value nested deeper than 128 and an `indent` above 64 (an error,
 not a crash), and accepts only a non-negative integer `indent`. With
 `sort_keys`, keys are sorted as Python sorts them: strings as text, numbers
 (and booleans, as 0 and 1) by value, and keys of both kinds, or `None` beside
-another key, are an error. `--chat-template <PATH>`
-takes another `tokenizer_config.json` or a file holding a template;
-`--chat-template-name` and `--chat-template-revision` default to the
-tokenizer's. Null message fields are left out of the message.
+another key, are an error. `--chat-template <PATH>` takes another
+`tokenizer_config.json` or a file holding a template; `--chat-template-name`
+and `--chat-template-revision` default to the tokenizer's. Null message fields are left out of the message.
 
 A tool call's `function.arguments` is passed to the template as the
 dataset's JSON string, as `transformers` does. vLLM (v0.31.0,
@@ -492,10 +491,10 @@ dataset's JSON is not formatted as `json.dumps` writes it (`[60,150]`
 against `[60, 150]`): of 128 sampled Sonnet rows, 86 would tokenize
 differently. Separately, a template that applies `tojson` to the arguments
 whatever their type writes a quoted string here and an object in vLLM. The
-token counts and chunks here are `transformers`' rendering, not vLLM's. On revision
-`6e043b9` with Qwen3-14B's tokenizer and template, the token counts of 1,167
-SWE-bench rows (every 20th row) equal those of a separate Python rendering
-(jinja2 3.1.6, tokenizers 0.22.1).
+token counts and chunks here are `transformers`' rendering, not vLLM's. On
+revision `6e043b9` with Qwen3-14B's tokenizer and template, the token counts
+of 1,167 SWE-bench rows (every 20th row) equal those of a separate Python
+rendering (jinja2 3.1.6, tokenizers 0.22.1).
 
 `--source` (repeatable) selects the sources written, by the `session_id`
 text before the first `__`; every row is read and counted either way. The
