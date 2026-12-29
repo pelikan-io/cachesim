@@ -28,8 +28,9 @@
 //! `add_generation_prompt=True`, `tools` and `documents` None: Jinja with
 //! `trim_blocks` and `lstrip_blocks`, `tojson` as Python's `json.dumps`
 //! with `ensure_ascii=False` by default, refusing a value nested deeper
-//! than 128 or an `indent` above 64), and the text is tokenized with a `tokenizer.json` without added special
-//! tokens (as vLLM does for a chat prompt). `input_tokens` is the token
+//! than 128 or an `indent` above 64 or below 0), and the text is tokenized
+//! with a `tokenizer.json` without added special tokens (as vLLM does for a
+//! chat prompt). `input_tokens` is the token
 //! count. The tokens are cut into `chunk_tokens`-token chunks and only full
 //! chunks are kept (LMCache's default `save_unfull_chunk = False`). Chunk `k`
 //! is named by a hash chained over chunks `0..=k` (SHA-256 of the previous
@@ -38,8 +39,12 @@
 //! appearance in the written order.
 //!
 //! A tool call's `arguments` reach the template as the dataset's JSON
-//! string, as in `transformers`; vLLM parses them into an object first, so
-//! a template that writes them with `tojson` renders differently there.
+//! string, as in `transformers`; vLLM parses them into an object first.
+//! Qwen3's template writes a string unquoted and unchanged and an object
+//! with `tojson`, so the two differ where the dataset's JSON is not
+//! formatted as `json.dumps` writes it (`[60,150]` against `[60, 150]`).
+//! A template that applies `tojson` to the arguments whatever their type
+//! writes a quoted string here and an object in vLLM.
 //!
 //! The tokenizer and template are inputs: the converter records their names
 //! and revisions as given and their files' SHA-256 in the footer. It runs
@@ -57,14 +62,20 @@
 //! * [`ExceptionKind::ResponseNotInInput`]: they are, but the first new
 //!   message is not the previous request's response, so the previous
 //!   rendering's generation prompt (`<|im_start|>assistant\n` for Qwen) is
-//!   not followed by it (data: the agent dropped the response);
-//! * [`ExceptionKind::TemplateRewrite`]: they are, and the template's
-//!   rendering of the previous messages without the generation prompt is
-//!   not a prefix of this rendering (the template rewrites earlier turns;
-//!   Qwen3's, for instance, drops the reasoning of assistant turns before
-//!   the last user query, so a turn whose new messages include a user query
-//!   after an assistant turn with reasoning that was after the last one
-//!   rewrites it);
+//!   not followed by it (data: the agent dropped the response). The test:
+//!   this rendering does not start with the previous one, does start with
+//!   the previous messages rendered without the generation prompt, and the
+//!   first new message is not an `assistant` message;
+//! * [`ExceptionKind::TemplateRewrite`]: they are, and either the
+//!   template's rendering of the previous messages without the generation
+//!   prompt is not a prefix of this rendering (the template rewrites
+//!   earlier turns; Qwen3's, for instance, drops the reasoning of assistant
+//!   turns before the last user query, so a turn whose new messages include
+//!   a user query after an assistant turn with reasoning that was after the
+//!   last one rewrites it), or it is and the first new message is an
+//!   `assistant` message (the template does not repeat its generation
+//!   prompt before the response: DeepSeek-R1-Distill's ends it with
+//!   `<think>\n`, which its history turns do not have);
 //! * [`ExceptionKind::Tokenization`]: the rendered text extends, but the
 //!   tokens do not (a token that merges across the old end).
 //!
@@ -278,11 +289,18 @@ pub enum ExceptionKind {
     Data,
     /// The messages extend, but the first new message is not the response
     /// to the previous request (the previous rendering ends with the
-    /// generation prompt, which the new message does not follow).
+    /// generation prompt, which the new message does not follow): this
+    /// rendering does not start with the previous one, does start with the
+    /// previous messages rendered without the generation prompt, and the
+    /// first new message is not an `assistant` message.
     ResponseNotInInput,
     /// The messages extend, and the previous messages rendered without the
-    /// generation prompt are not a prefix of this rendering: the template
-    /// rewrites earlier turns.
+    /// generation prompt are not a prefix of this rendering (the template
+    /// rewrites earlier turns), or they are, this rendering does not start
+    /// with the previous one, and the first new message is an `assistant`
+    /// message (the template does not repeat its generation prompt before
+    /// the response, as one ending it with `<think>\n` that history turns
+    /// do not have).
     TemplateRewrite,
     /// The rendered text extends, the tokens do not.
     Tokenization,
@@ -359,7 +377,9 @@ pub struct LmcacheAgenticSummary {
     pub messages_not_extending: u64,
     /// Checked requests whose messages extend the previous request's but
     /// whose rendering does not continue the previous rendering's
-    /// generation prompt with the response (the test of
+    /// generation prompt with the response, while it starts with the
+    /// previous messages rendered without the generation prompt and the
+    /// first new message is not an `assistant` message (the test of
     /// [`ExceptionKind::ResponseNotInInput`]), whether or not their full
     /// chunks differ. Only those whose full chunks differ are listed in
     /// [`Self::exceptions`], which makes that number depend on
@@ -604,7 +624,7 @@ fn py_json(
                 })
                 .collect();
             if opts.sort_keys {
-                keys.sort_by(|a, b| a.0.cmp(&b.0));
+                sort_keys_as_python(&mut keys)?;
             }
             out.push('{');
             for (i, (text, k)) in keys.iter().enumerate() {
@@ -622,6 +642,37 @@ fn py_json(
             out.push('}');
         }
         _ => py_json_str(&v.to_string(), opts.ensure_ascii, out),
+    }
+    Ok(())
+}
+
+/// `sorted(d.items())` as `json.dumps(sort_keys=True)` does it: by the
+/// keys themselves, so strings as text and numbers (booleans as 0 and 1) by
+/// value; keys of both kinds, or `None` beside another key, are an error,
+/// as Python's `TypeError`.
+fn sort_keys_as_python(keys: &mut [(String, Value)]) -> Result<(), minijinja::Error> {
+    use minijinja::value::ValueKind;
+    if keys.len() < 2 {
+        return Ok(());
+    }
+    let numeric = |k: &Value| matches!(k.kind(), ValueKind::Number | ValueKind::Bool);
+    if keys.iter().all(|(_, k)| k.kind() == ValueKind::String) {
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+    } else if keys.iter().all(|(_, k)| numeric(k)) {
+        let value = |k: &Value| match k.kind() {
+            ValueKind::Bool => Value::from(i64::from(k.is_true())),
+            _ => k.clone(),
+        };
+        keys.sort_by(|a, b| {
+            value(&a.1)
+                .partial_cmp(&value(&b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "tojson: sort_keys with keys that do not compare (strings and numbers, or none)",
+        ));
     }
     Ok(())
 }
@@ -653,9 +704,10 @@ fn py_json_str(s: &str, ensure_ascii: bool, out: &mut String) {
 }
 
 impl ChatTemplate {
-    /// Load `bytes`, read from `path`, as a `tokenizer_config.json` (a `.json` file, its
-    /// `chat_template`: a string, or a list of `{name, template}` whose
-    /// `default` is used) or from a file holding the template.
+    /// Load `bytes`, read from `path`, as a `tokenizer_config.json` (a
+    /// `.json` file, its `chat_template`: a string, or a list of
+    /// `{name, template}` whose `default` is used) or from a file holding
+    /// the template.
     fn load(path: &Path, bytes: Vec<u8>) -> Result<Self, Error> {
         let bad = |msg: &str| {
             Error::InvalidFormat(format!(
@@ -1142,7 +1194,14 @@ impl Converter<'_> {
                             p.turn - 1
                         ))
                     })?;
-                Some(if text.starts_with(bare.as_str()) {
+                // A first new message from the assistant is the response:
+                // the template does not repeat its generation prompt before
+                // it (one ending in `<think>\n` that history leaves out).
+                let response_next = p
+                    .messages
+                    .get(prev.messages.len())
+                    .is_some_and(|m| m.role == "assistant");
+                Some(if text.starts_with(bare.as_str()) && !response_next {
                     ExceptionKind::ResponseNotInInput
                 } else {
                     ExceptionKind::TemplateRewrite
@@ -2532,6 +2591,48 @@ mod tests {
         );
     }
 
+    /// A generation prompt that opens `<think>`, which history turns do not
+    /// have (as DeepSeek-R1-Distill's template): the previous rendering is
+    /// not a prefix, the previous messages rendered without the generation
+    /// prompt are, and the response is there. That is a template rewrite,
+    /// not a missing response.
+    #[test]
+    fn a_generation_prompt_opening_think_is_not_a_missing_response() {
+        const THINK: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}\
+            {{ '\\n' }}{% endfor %}{% if add_generation_prompt %}<assistant><think>\n{% endif %}";
+        let q = Msg("user", "Fix the bug in a.py please.", None);
+        let a1 = Msg("assistant", "Reading it.", None);
+        let u1 = Msg("user", "Go on.", None);
+        let a2 = Msg("assistant", "Fixed.", None);
+        let u2 = Msg("user", "Thanks.", None);
+        let row = |input: Vec<Msg>| Src {
+            session: "swebench__x__m",
+            input,
+            pre_gap: 0.0,
+            output: 1,
+        };
+        let rows = vec![
+            row(vec![sys(), q.clone()]),
+            row(vec![sys(), q.clone(), a1.clone(), u1.clone()]),
+            row(vec![sys(), q, a1, u1, a2, u2]),
+        ];
+        let mut f = fixture(&[&rows], THINK);
+        f.opts.chunk_tokens = 1;
+        let (s, _, meta) = run(&f);
+        assert_eq!(s.responses_not_in_input, 0);
+        assert_eq!(meta["kvtrace.converter.response_not_in_input"], "0");
+        assert_eq!(
+            s.exceptions
+                .iter()
+                .map(|e| (e.turn, e.kind))
+                .collect::<Vec<_>>(),
+            [
+                (1, ExceptionKind::TemplateRewrite),
+                (2, ExceptionKind::TemplateRewrite)
+            ]
+        );
+    }
+
     #[test]
     fn the_output_is_not_the_tokenizer_or_template_and_sources_match() {
         let rows = growing();
@@ -2614,5 +2715,27 @@ mod tests {
         assert!(render("{{ [1] | tojson(indent=100000000000) }}").is_err());
         assert!(render("{{ [1] | tojson(separators=(',',)) }}").is_err());
         assert!(render("{{ [1] | tojson(default=1) }}").is_err());
+        assert!(render("{{ [1] | tojson(indent=-1) }}").is_err());
+        // Keys that are not strings, as json.dumps converts them, in order.
+        assert_eq!(
+            render("{{ {true: 1, none: 2, 1.5: 3} | tojson }}").unwrap(),
+            "{\"true\": 1, \"null\": 2, \"1.5\": 3}"
+        );
+        // sort_keys sorts numbers by value (Python: sorted(d.items())),
+        // booleans as 0 and 1, and refuses keys that do not compare.
+        assert_eq!(
+            render("{{ {10: 1, 2: 2, 1.5: 3, true: 4} | tojson(sort_keys=true) }}").unwrap(),
+            "{\"true\": 4, \"1.5\": 3, \"2\": 2, \"10\": 1}"
+        );
+        assert_eq!(
+            render("{{ {'b': 1, 'a10': 2, 'a2': 3} | tojson(sort_keys=true) }}").unwrap(),
+            "{\"a10\": 2, \"a2\": 3, \"b\": 1}"
+        );
+        assert!(render("{{ {'a': 1, 2: 2} | tojson(sort_keys=true) }}").is_err());
+        assert!(render("{{ {none: 1, 2: 2} | tojson(sort_keys=true) }}").is_err());
+        assert_eq!(
+            render("{{ {none: 1} | tojson(sort_keys=true) }}").unwrap(),
+            "{\"null\": 1}"
+        );
     }
 }

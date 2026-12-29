@@ -360,49 +360,49 @@ fn convert_lmcache_agentic_through_the_binary() {
         ),
         ("gaia__g1", &[("user", "Why?")], 0.0, 5),
     ];
-    let msgs: Vec<&(&str, &str)> = rows.iter().flat_map(|r| r.1.iter()).collect();
-    let fields = Fields::from(vec![
-        Field::new("role", DataType::Utf8, true),
-        Field::new("content", DataType::Utf8, true),
-    ]);
-    let message = StructArray::new(
-        fields.clone(),
-        vec![
-            Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.0))) as ArrayRef,
-            Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.1))),
-        ],
-        None,
-    );
-    let input = ListArray::new(
-        Arc::new(Field::new("element", DataType::Struct(fields), true)),
-        OffsetBuffer::from_lengths(rows.iter().map(|r| r.1.len())),
-        Arc::new(message),
-        None,
-    );
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("session_id", DataType::Utf8, true),
-        Field::new("input", input.data_type().clone(), true),
-        Field::new("output_length", DataType::Int64, true),
-        Field::new("pre_gap", DataType::Float64, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
-            Arc::new(input),
-            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
-            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))),
-        ],
-    )
-    .unwrap();
-    let mut w = ArrowWriter::try_new(
-        std::fs::File::create(d.join("data.parquet")).unwrap(),
-        schema,
-        None,
-    )
-    .unwrap();
-    w.write(&batch).unwrap();
-    w.close().unwrap();
+    let write_dataset = |name: &str, rows: &[Row]| {
+        let msgs: Vec<&(&str, &str)> = rows.iter().flat_map(|r| r.1.iter()).collect();
+        let fields = Fields::from(vec![
+            Field::new("role", DataType::Utf8, true),
+            Field::new("content", DataType::Utf8, true),
+        ]);
+        let message = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.0))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.1))),
+            ],
+            None,
+        );
+        let input = ListArray::new(
+            Arc::new(Field::new("element", DataType::Struct(fields), true)),
+            OffsetBuffer::from_lengths(rows.iter().map(|r| r.1.len())),
+            Arc::new(message),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("input", input.data_type().clone(), true),
+            Field::new("output_length", DataType::Int64, true),
+            Field::new("pre_gap", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(input),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(d.join(name)).unwrap(), schema, None)
+                .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+    write_dataset("data.parquet", &rows);
 
     // A legacy tokenizer.json: one token per printable ASCII character.
     let vocab: Vec<String> = std::iter::once('\n')
@@ -499,7 +499,67 @@ fn convert_lmcache_agentic_through_the_binary() {
         assert_eq!(meta.get(k).map(String::as_str), Some(v), "{k}");
     }
 
-    // A source with no row is an error, and writes nothing.
+    // A second request without the previous response: the count is
+    // printed (and recorded) whatever the chunks.
+    write_dataset(
+        "missing.parquet",
+        &[
+            ("swebench__s2", &[("user", "Fix a.py")], 0.0, 3),
+            (
+                "swebench__s2",
+                &[("user", "Fix a.py"), ("user", "Missing a parameter.")],
+                0.5,
+                4,
+            ),
+        ],
+    );
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lmcache-agentic",
+            "-i",
+            "missing.parquet",
+            "-o",
+            "missing-out.parquet",
+            "--chunk-tokens",
+            "4096",
+            "--tokenizer",
+            "tokenizer.json",
+            "--tokenizer-name",
+            "test/chars",
+            "--tokenizer-revision",
+            "r1",
+            "--chat-template",
+            "chat.jinja",
+            "--dataset-revision",
+            "test-rev",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("0 response not in input (data)")
+            && stderr.contains("1 without the previous response"),
+        "{stderr}"
+    );
+    let meta = cachesim::kvtrace::RequestReader::open(d.join("missing-out.parquet"))
+        .unwrap()
+        .metadata()
+        .clone();
+    assert_eq!(meta["kvtrace.converter.response_not_in_input"], "1");
+
+    // A source with no row is an error, and writes nothing: no output and
+    // no temporary file.
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
     let (ok, stderr) = run(
         d,
         &[
@@ -530,4 +590,5 @@ fn convert_lmcache_agentic_through_the_binary() {
         "{stderr}"
     );
     assert!(!d.join("none.parquet").exists());
+    assert_eq!(listing(), before);
 }

@@ -475,18 +475,24 @@ Rendering follows `transformers`' `apply_chat_template`: Jinja with
 `ensure_ascii` (default false), `indent`, `separators` and `sort_keys`
 arguments, floats written as Python's `repr`. Unlike Python, `tojson`
 refuses a value nested deeper than 128 and an `indent` above 64 (an error,
-not a crash), and accepts only an integer `indent`. `--chat-template <PATH>`
+not a crash), and accepts only a non-negative integer `indent`. With
+`sort_keys`, keys are sorted as Python sorts them: strings as text, numbers
+(and booleans, as 0 and 1) by value, and keys of both kinds, or `None` beside
+another key, are an error. `--chat-template <PATH>`
 takes another `tokenizer_config.json` or a file holding a template;
 `--chat-template-name` and `--chat-template-revision` default to the
 tokenizer's. Null message fields are left out of the message.
 
 A tool call's `function.arguments` is passed to the template as the
-dataset's JSON string, as `transformers` does, so a template that writes it
-with `tojson` writes a quoted string. vLLM (v0.31.0, `chat_utils.py`)
-parses the string into an object before rendering, so the same template
-there writes the object: of 128 sampled Sonnet rows, 86 would tokenize
-differently. The token counts and chunks here are `transformers`'
-rendering, not vLLM's. On revision
+dataset's JSON string, as `transformers` does. vLLM (v0.31.0,
+`chat_utils.py`) parses the string into an object before rendering. Qwen3's
+template writes a string argument unquoted and unchanged, and an object with
+`tojson` (as `json.dumps`), so the two renderings differ where the
+dataset's JSON is not formatted as `json.dumps` writes it (`[60,150]`
+against `[60, 150]`): of 128 sampled Sonnet rows, 86 would tokenize
+differently. Separately, a template that applies `tojson` to the arguments
+whatever their type writes a quoted string here and an object in vLLM. The
+token counts and chunks here are `transformers`' rendering, not vLLM's. On revision
 `6e043b9` with Qwen3-14B's tokenizer and template, the token counts of 1,167
 SWE-bench rows (every 20th row) equal those of a separate Python rendering
 (jinja2 3.1.6, tokenizers 0.22.1).
@@ -506,9 +512,15 @@ lists each request where they are not, with session and turn, by kind:
 `data` (the messages do not extend the previous request's),
 `response_not_in_input` (they do, but the first new message is not the
 previous request's response, so the previous rendering's generation prompt
-`<|im_start|>assistant\n` is not followed by it), `template_rewrite` (the
-previous messages rendered without the generation prompt are not a prefix
-of this rendering: the template rewrites earlier turns) and `tokenization`
+`<|im_start|>assistant\n` is not followed by it; the test: this rendering
+does not start with the previous one, does start with the previous messages
+rendered without the generation prompt, and the first new message is not an
+`assistant` message), `template_rewrite` (the previous messages rendered
+without the generation prompt are not a prefix of this rendering: the
+template rewrites earlier turns; or they are and the first new message is
+an `assistant` message: the template does not repeat its generation prompt
+before the response, as DeepSeek-R1-Distill's, whose generation prompt ends
+in `<think>\n` and whose history turns do not have it) and `tokenization`
 (the text extends, the tokens do not). The list is printed and kept in the
 footer (`kvtrace.converter.prefix_exceptions`, JSON, the first 1,000), with
 a count per kind. Qwen3's template drops the reasoning of assistant turns
@@ -528,7 +540,8 @@ generation prompt, which is usually in the dropped partial chunk. The
 converter also counts every checked request whose messages extend the
 previous request's but whose rendering does not continue the previous
 rendering, generation prompt included, while the rendering without the
-generation prompt is a prefix (the `response_not_in_input` test), whatever
+generation prompt is a prefix and the first new message is not an
+`assistant` message (the `response_not_in_input` test), whatever
 the chunks: it prints the count and records it as
 `kvtrace.converter.response_not_in_input`. In the SWE-bench rows, 1,779 of
 the 22,691 checked requests lack the previous response.
