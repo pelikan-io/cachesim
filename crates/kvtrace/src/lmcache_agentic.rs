@@ -25,9 +25,10 @@
 //!
 //! Each row's `input` is rendered with a chat template as Hugging Face
 //! `transformers` does (`apply_chat_template` with
-//! `add_generation_prompt=True`, no tools: Jinja with `trim_blocks` and
-//! `lstrip_blocks`, `tojson` as Python's `json.dumps(ensure_ascii=False)`),
-//! and the text is tokenized with a `tokenizer.json` without added special
+//! `add_generation_prompt=True`, `tools` and `documents` None: Jinja with
+//! `trim_blocks` and `lstrip_blocks`, `tojson` as Python's `json.dumps`
+//! with `ensure_ascii=False` by default, refusing a value nested deeper
+//! than 128 or an `indent` above 64), and the text is tokenized with a `tokenizer.json` without added special
 //! tokens (as vLLM does for a chat prompt). `input_tokens` is the token
 //! count. The tokens are cut into `chunk_tokens`-token chunks and only full
 //! chunks are kept (LMCache's default `save_unfull_chunk = False`). Chunk `k`
@@ -35,6 +36,10 @@
 //! chunk's hash and the chunk's token ids), so equal ids mean equal
 //! prefixes; the hashes are renumbered densely from 0 in order of first
 //! appearance in the written order.
+//!
+//! A tool call's `arguments` reach the template as the dataset's JSON
+//! string, as in `transformers`; vLLM parses them into an object first, so
+//! a template that writes them with `tojson` renders differently there.
 //!
 //! The tokenizer and template are inputs: the converter records their names
 //! and revisions as given and their files' SHA-256 in the footer. It runs
@@ -62,6 +67,11 @@
 //!   rewrites it);
 //! * [`ExceptionKind::Tokenization`]: the rendered text extends, but the
 //!   tokens do not (a token that merges across the old end).
+//!
+//! Only requests whose full chunks differ are listed, so how many are
+//! listed depends on `chunk_tokens`. Every checked request that passes the
+//! `ResponseNotInInput` test is counted, listed or not
+//! ([`LmcacheAgenticSummary::responses_not_in_input`]).
 //!
 //! # Timestamps
 //!
@@ -1476,7 +1486,8 @@ pub fn convert_lmcache_agentic(
             ("kvtrace.converter.chat_template_sha256", template_sha),
             (
                 "kvtrace.converter.rendering",
-                "apply_chat_template(messages, add_generation_prompt=True), no tools; \
+                "apply_chat_template(messages, add_generation_prompt=True), tools and \
+                 documents None, tool-call arguments as the dataset's JSON strings; \
                  tokenized without added special tokens"
                     .into(),
             ),
