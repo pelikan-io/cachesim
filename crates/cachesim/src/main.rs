@@ -71,6 +71,9 @@ enum Command {
 
         #[command(flatten)]
         mooncake: MooncakeArgs,
+
+        #[command(flatten)]
+        lmcache: LmcacheArgs,
     },
 
     /// Fill in `next_access_vtime` from the request sequence.
@@ -413,6 +416,195 @@ impl MooncakeArgs {
     }
 }
 
+/// Options for `-f lmcache-agentic`.
+#[derive(Args)]
+#[command(next_help_heading = "LMCache agentic dataset options (-f lmcache-agentic)")]
+struct LmcacheArgs {
+    /// tokenizer.json of the tokenizer the prompts are tokenized with.
+    #[arg(long, value_name = "PATH")]
+    tokenizer: Option<PathBuf>,
+
+    /// Name of the tokenizer for the footer, e.g. Qwen/Qwen3-14B.
+    #[arg(long, value_name = "NAME")]
+    tokenizer_name: Option<String>,
+
+    /// Revision of the tokenizer for the footer, e.g. the repository commit.
+    #[arg(long, value_name = "REV")]
+    tokenizer_revision: Option<String>,
+
+    /// A tokenizer_config.json with a chat_template, or a file holding the
+    /// template [default: tokenizer_config.json beside --tokenizer].
+    #[arg(long, value_name = "PATH")]
+    chat_template: Option<PathBuf>,
+
+    /// Name of the chat template for the footer [default: --tokenizer-name].
+    #[arg(long, value_name = "NAME")]
+    chat_template_name: Option<String>,
+
+    /// Revision of the chat template for the footer [default:
+    /// --tokenizer-revision].
+    #[arg(long, value_name = "REV")]
+    chat_template_revision: Option<String>,
+
+    /// Dataset revision the files are from [default: the known revision,
+    /// when every file's SHA-256 matches it].
+    #[arg(long, value_name = "REV")]
+    dataset_revision: Option<String>,
+
+    /// Source to write (swebench, gaia, wildclaw); repeat for more
+    /// [default: all]. Every row is read and counted either way.
+    #[arg(long = "source", value_name = "NAME")]
+    sources: Vec<String>,
+
+    /// How timestamps are assigned [default: session-sequential].
+    #[arg(long, value_enum, value_name = "MODE")]
+    timing: Option<TimingArg>,
+
+    /// Seconds between the starts of consecutive sessions [default: 0, all
+    /// at 0].
+    #[arg(long, value_name = "SECS")]
+    session_interval: Option<f64>,
+
+    /// open-loop: fixed latency per request, seconds [default: 0].
+    #[arg(long, value_name = "SECS")]
+    latency_fixed: Option<f64>,
+
+    /// open-loop: prefill rate over a request's new input tokens, tokens/s
+    /// [default: 0, no term].
+    #[arg(long, value_name = "TOK/S")]
+    prefill_rate: Option<f64>,
+
+    /// open-loop: decode rate over a request's output tokens, tokens/s
+    /// [default: 0, no term].
+    #[arg(long, value_name = "TOK/S")]
+    decode_rate: Option<f64>,
+
+    /// Threads that render and tokenize [default: 4].
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+}
+
+/// `--timing`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TimingArg {
+    /// Session offset plus cumulative pre_gap, no assumed latency
+    SessionSequential,
+    /// Session offset plus, per request, an assumed latency and pre_gap
+    OpenLoop,
+}
+
+impl LmcacheArgs {
+    fn given(&self) -> bool {
+        self.tokenizer.is_some()
+            || self.tokenizer_name.is_some()
+            || self.tokenizer_revision.is_some()
+            || self.chat_template.is_some()
+            || self.chat_template_name.is_some()
+            || self.chat_template_revision.is_some()
+            || self.dataset_revision.is_some()
+            || !self.sources.is_empty()
+            || self.timing.is_some()
+            || self.session_interval.is_some()
+            || self.latency_fixed.is_some()
+            || self.prefill_rate.is_some()
+            || self.decode_rate.is_some()
+            || self.threads.is_some()
+    }
+
+    #[cfg(feature = "lmcache-agentic")]
+    fn options(
+        &self,
+        chunk_tokens: Option<u64>,
+    ) -> Result<cachesim::kvtrace::lmcache_agentic::LmcacheAgenticOptions, String> {
+        use cachesim::kvtrace::lmcache_agentic::{
+            LatencyModel, LmcacheAgenticOptions, NamedFile, Timing,
+        };
+        let need = |v: &Option<String>, flag: &str| {
+            v.clone()
+                .ok_or_else(|| format!("-f lmcache-agentic needs {flag}"))
+        };
+        let tokenizer = self
+            .tokenizer
+            .clone()
+            .ok_or("-f lmcache-agentic needs --tokenizer")?;
+        let tokenizer_name = need(&self.tokenizer_name, "--tokenizer-name")?;
+        let tokenizer_revision = need(&self.tokenizer_revision, "--tokenizer-revision")?;
+        let chat_template = self
+            .chat_template
+            .clone()
+            .unwrap_or_else(|| tokenizer.with_file_name("tokenizer_config.json"));
+        let secs = |v: Option<f64>, flag: &str| -> Result<u64, String> {
+            let v = v.unwrap_or(0.0);
+            if !v.is_finite() || v < 0.0 || v > 1e9 {
+                return Err(format!("{flag} must be 0 ..= 1e9 seconds"));
+            }
+            Ok((v * 1e9).round() as u64)
+        };
+        let open_loop_given = self.latency_fixed.is_some()
+            || self.prefill_rate.is_some()
+            || self.decode_rate.is_some();
+        let timing = match self.timing.unwrap_or(TimingArg::SessionSequential) {
+            TimingArg::SessionSequential => {
+                if open_loop_given {
+                    return Err(
+                        "--latency-fixed, --prefill-rate and --decode-rate apply only to \
+                         --timing open-loop"
+                            .into(),
+                    );
+                }
+                Timing::Sequential
+            }
+            TimingArg::OpenLoop => Timing::OpenLoop(LatencyModel {
+                fixed_ns: secs(self.latency_fixed, "--latency-fixed")?,
+                prefill_tokens_per_s: self.prefill_rate.unwrap_or(0.0),
+                decode_tokens_per_s: self.decode_rate.unwrap_or(0.0),
+            }),
+        };
+        Ok(LmcacheAgenticOptions {
+            chunk_tokens: chunk_tokens.unwrap_or(256),
+            sources: self.sources.clone(),
+            tokenizer: NamedFile {
+                path: tokenizer,
+                name: tokenizer_name.clone(),
+                revision: tokenizer_revision.clone(),
+            },
+            chat_template: NamedFile {
+                path: chat_template,
+                name: self.chat_template_name.clone().unwrap_or(tokenizer_name),
+                revision: self
+                    .chat_template_revision
+                    .clone()
+                    .unwrap_or(tokenizer_revision),
+            },
+            dataset_revision: self.dataset_revision.clone(),
+            timing,
+            session_interval_ns: secs(self.session_interval, "--session-interval")?,
+            threads: self.threads.unwrap_or(4),
+        })
+    }
+}
+
+/// The input files of `-f lmcache-agentic`: the file, or a directory's
+/// `*.parquet` files in name order.
+#[cfg(feature = "lmcache-agentic")]
+fn lmcache_inputs(input: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    if !input.is_dir() {
+        return Ok(vec![input.to_path_buf()]);
+    }
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(input)? {
+        let p = e?.path();
+        if p.extension().is_some_and(|x| x == "parquet") && p.is_file() {
+            files.push(p);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("{} has no .parquet files", input.display()).into());
+    }
+    Ok(files)
+}
+
 /// Model geometry for `kv expand` and `kv tiers`.
 #[derive(Args)]
 #[command(next_help_heading = "Model geometry")]
@@ -623,12 +815,119 @@ fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Res
         }
     }
     if freeinference
-        || matches!(format, InputFormatArg::Mooncake | InputFormatArg::Bailian)
+        || matches!(
+            format,
+            InputFormatArg::Mooncake | InputFormatArg::Bailian | InputFormatArg::LmcacheAgentic
+        )
         || mooncake.chunk_tokens.is_none()
     {
         return Ok(());
     }
-    Err("--chunk-tokens applies only to -f mooncake, -f bailian and -f freeinference".into())
+    Err(
+        "--chunk-tokens applies only to -f mooncake, -f bailian, -f freeinference and \
+         -f lmcache-agentic"
+            .into(),
+    )
+}
+
+/// Reject the LMCache agentic dataset options with another format.
+fn check_lmcache_options(format: &InputFormatArg, lmcache: &LmcacheArgs) -> Result<(), String> {
+    if !matches!(format, InputFormatArg::LmcacheAgentic) && lmcache.given() {
+        return Err("the LMCache agentic dataset options apply only to -f lmcache-agentic".into());
+    }
+    Ok(())
+}
+
+/// `convert -f lmcache-agentic`.
+#[cfg(feature = "lmcache-agentic")]
+fn convert_lmcache(
+    input: &Path,
+    output: &Path,
+    chunk_tokens: Option<u64>,
+    args: &LmcacheArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use cachesim::kvtrace::lmcache_agentic::{
+        convert_lmcache_agentic, ExceptionKind, API_ROWS, README_ITERATIONS, README_SESSIONS,
+        README_SOURCE_SESSIONS,
+    };
+    let opts = args.options(chunk_tokens)?;
+    let inputs = lmcache_inputs(input)?;
+    eprintln!("  {} input files", inputs.len());
+    let s = convert_lmcache_agentic(&inputs, output, &opts, 65_536)?;
+    eprintln!(
+        "  read {} rows (README: {README_ITERATIONS} iterations; datasets-server: {API_ROWS} rows), {} sessions (README: {README_SESSIONS})",
+        s.rows_read, s.sessions_read
+    );
+    for (source, c) in &s.sources {
+        let readme = README_SOURCE_SESSIONS
+            .iter()
+            .find(|(k, _)| k == source)
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_else(|| "-".into());
+        eprintln!(
+            "    {source}: {} sessions (README: {readme}), {} rows",
+            c.sessions, c.rows
+        );
+    }
+    eprintln!(
+        "  wrote {} requests in {} sessions ({}), {} full chunks of {} tokens ({} distinct), {} requests without a full chunk; input tokens {} total, {} max",
+        s.requests,
+        s.sessions,
+        if opts.sources.is_empty() { "all sources".to_string() } else { opts.sources.join(", ") },
+        s.chunks,
+        opts.chunk_tokens,
+        s.distinct_chunks,
+        s.requests_without_chunks,
+        s.input_tokens,
+        s.max_input_tokens
+    );
+    eprintln!(
+        "  timing: {}; last timestamp {:.3} s",
+        opts.timing.as_str(),
+        s.last_timestamp_ns as f64 / 1e9
+    );
+    eprintln!(
+        "  prefix check: {} requests checked, {} whose chunks do not extend the previous request's: {} data, {} response not in input (data), {} template rewrite, {} tokenization; {} whose messages do not extend",
+        s.prefix_checked,
+        s.exceptions.len(),
+        s.exceptions_of(ExceptionKind::Data),
+        s.exceptions_of(ExceptionKind::ResponseNotInInput),
+        s.exceptions_of(ExceptionKind::TemplateRewrite),
+        s.exceptions_of(ExceptionKind::Tokenization),
+        s.messages_not_extending
+    );
+    for kind in [
+        ExceptionKind::TemplateRewrite,
+        ExceptionKind::Tokenization,
+        ExceptionKind::Data,
+        ExceptionKind::ResponseNotInInput,
+    ] {
+        for e in s.exceptions.iter().filter(|e| e.kind == kind) {
+            eprintln!(
+                "    {}: {} turn {}: chunk {} of {} differs ({} chunks now; {} -> {} messages)",
+                kind.as_str(),
+                e.session,
+                e.turn,
+                e.first_mismatch_chunk,
+                e.previous_chunks,
+                e.chunks,
+                e.previous_messages,
+                e.messages
+            );
+        }
+    }
+    if s.first_pre_gap_nonzero > 0 {
+        eprintln!(
+            "  {} first rows of a session had a nonzero pre_gap (not used)",
+            s.first_pre_gap_nonzero
+        );
+    }
+    eprintln!(
+        "Converted {} requests → {} (expand with `cachesim kv expand`)",
+        s.requests,
+        output.display()
+    );
+    Ok(())
 }
 
 /// Refuse a request trace where an object-level trace is expected: its
@@ -846,6 +1145,10 @@ enum InputFormatArg {
     /// FreeInference agentic trace (a week's requests.parquet), to a
     /// KV-cache request trace
     Freeinference,
+    /// LMCache Agentic Dataset Collection (its data/ directory or parquet
+    /// files), rendered with a chat template and tokenized, to a KV-cache
+    /// request trace
+    LmcacheAgentic,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1254,8 +1557,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             format,
             mooncake,
+            lmcache,
         } => {
             check_format_options(&format, &mooncake)?;
+            check_lmcache_options(&format, &lmcache)?;
             eprintln!("Converting {:?} trace …", format);
             let count = match format {
                 InputFormatArg::OracleGeneral => {
@@ -1307,6 +1612,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         output.display()
                     );
                     return Ok(());
+                }
+                #[cfg(not(feature = "lmcache-agentic"))]
+                InputFormatArg::LmcacheAgentic => {
+                    return Err("-f lmcache-agentic needs the lmcache-agentic feature".into());
+                }
+                #[cfg(feature = "lmcache-agentic")]
+                InputFormatArg::LmcacheAgentic => {
+                    return convert_lmcache(&input, &output, mooncake.chunk_tokens, &lmcache);
                 }
                 InputFormatArg::Freeinference => {
                     let opts = mooncake.freeinference_options();
@@ -1564,6 +1877,98 @@ mod tests {
             } => check_format_options(&format, &mooncake),
             _ => unreachable!(),
         }
+    }
+
+    fn lmcache(args: &[&str]) -> (InputFormatArg, LmcacheArgs, Option<u64>) {
+        let cli = Cli::try_parse_from(
+            ["cachesim", "convert", "-i", "in", "-o", "out"]
+                .iter()
+                .chain(args),
+        )
+        .unwrap();
+        match cli.command {
+            Command::Convert {
+                format,
+                mooncake,
+                lmcache,
+                ..
+            } => (format, lmcache, mooncake.chunk_tokens),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn lmcache_options_only_with_their_format() {
+        let (f, l, _) = lmcache(&["-f", "bailian", "--source", "swebench"]);
+        assert!(check_lmcache_options(&f, &l).is_err());
+        let (f, l, _) = lmcache(&["-f", "bailian"]);
+        assert!(check_lmcache_options(&f, &l).is_ok());
+        let (f, l, _) = lmcache(&["-f", "lmcache-agentic", "--source", "swebench"]);
+        assert!(check_lmcache_options(&f, &l).is_ok());
+    }
+
+    #[cfg(feature = "lmcache-agentic")]
+    #[test]
+    fn lmcache_options() {
+        use cachesim::kvtrace::lmcache_agentic::{LatencyModel, Timing};
+        let base = [
+            "-f",
+            "lmcache-agentic",
+            "--tokenizer",
+            "q/tokenizer.json",
+            "--tokenizer-name",
+            "Qwen/Qwen3-14B",
+            "--tokenizer-revision",
+            "abc",
+        ];
+        let (_, l, c) = lmcache(&base);
+        let o = l.options(c).unwrap();
+        assert_eq!(o.chunk_tokens, 256);
+        assert_eq!(o.timing, Timing::Sequential);
+        assert_eq!(o.chat_template.path, Path::new("q/tokenizer_config.json"));
+        assert_eq!(o.chat_template.name, "Qwen/Qwen3-14B");
+        assert_eq!(o.chat_template.revision, "abc");
+        assert_eq!((o.session_interval_ns, o.threads), (0, 4));
+
+        let args: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain([
+                "--timing",
+                "open-loop",
+                "--latency-fixed",
+                "0.5",
+                "--prefill-rate",
+                "10000",
+                "--session-interval",
+                "2",
+                "--chunk-tokens",
+                "16",
+            ])
+            .collect();
+        let (_, l, c) = lmcache(&args);
+        let o = l.options(c).unwrap();
+        assert_eq!(o.chunk_tokens, 16);
+        assert_eq!(o.session_interval_ns, 2_000_000_000);
+        assert_eq!(
+            o.timing,
+            Timing::OpenLoop(LatencyModel {
+                fixed_ns: 500_000_000,
+                prefill_tokens_per_s: 10000.0,
+                decode_tokens_per_s: 0.0,
+            })
+        );
+
+        // Latency options need open-loop; the tokenizer flags are required.
+        let args: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--decode-rate", "50"])
+            .collect();
+        let (_, l, c) = lmcache(&args);
+        assert!(l.options(c).unwrap_err().contains("open-loop"));
+        let (_, l, c) = lmcache(&base[..6]);
+        assert!(l.options(c).unwrap_err().contains("--tokenizer-revision"));
     }
 
     #[test]

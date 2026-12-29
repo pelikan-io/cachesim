@@ -23,6 +23,7 @@ Meta's key-value cache trace CSV files, and the public
 [Qwen-Bailian](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon)
 LLM serving traces and the
 [FreeInference agentic trace](https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace)
+and the [LMCache agentic dataset](https://huggingface.co/datasets/sammshen/lmcache-agentic-traces)
 (as KV-cache request traces, which `cachesim kv expand`
 turns into object traces for a given model).
 
@@ -251,7 +252,8 @@ models" below.
 `cachesim convert -f mooncake` makes the first from a Mooncake trace,
 `cachesim convert -f bailian` from a Qwen-Bailian trace, and
 `cachesim convert -f freeinference` from a week of the FreeInference agentic
-trace;
+trace, and `cachesim convert -f lmcache-agentic` from the LMCache agentic
+dataset;
 `cachesim kv expand` makes the second from the first. Between the two,
 `cachesim kv tiers` can filter a request trace through the serving engines'
 local cache tiers, leaving the requests as they reach the remote store.
@@ -428,12 +430,118 @@ sessions file's, when read), the dataset URL, license and attribution
 counts. The converter holds the whole week in memory to sort it: on the
 185 MB week 2026-06-28 it peaked at 1.1 GB.
 
+#### Converting the LMCache agentic dataset
+
+The [LMCache Agentic Dataset Collection](https://huggingface.co/datasets/sammshen/lmcache-agentic-traces)
+(CC BY 4.0; revision `6e043b9e89865df3aec19fd5679286b683bfd70e`) holds
+multi-turn agent sessions from SWE-bench Verified, GAIA and WildClaw, and
+is the workload of ZipBack ([arXiv 2612.34404](https://arxiv.org/abs/2612.34404)).
+Each row is one LLM request: `session_id`, `model`, `input` (the whole
+OpenAI-format message list so far), `pre_gap` (seconds from the previous
+response's last token to this request) and `output_length`. There are no
+timestamps, token counts or block hashes, so the converter renders each
+`input` with a chat template, tokenizes it, and assigns timestamps itself.
+It needs the feature `lmcache-agentic` (on by default), and runs nothing from
+the dataset.
+
+```bash
+# The five data/train-*.parquet files, and Qwen3-14B's tokenizer at a fixed
+# revision (tokenizer.json and tokenizer_config.json, which holds the
+# chat template).
+cachesim convert -f lmcache-agentic -i lmcache-agentic-traces/data \
+    -o swebench.parquet --source swebench --chunk-tokens 256 \
+    --tokenizer Qwen3-14B/tokenizer.json \
+    --tokenizer-name Qwen/Qwen3-14B \
+    --tokenizer-revision 40c069824f4251a91eefaf281ebe4c544efd3e18
+```
+
+`-i` is a parquet file or a directory, whose `*.parquet` files are read in
+name order. A session's turns are its rows in file order, so a session whose
+rows are not contiguous is an error.
+
+| Request trace column | From |
+|----------------------|------|
+| `timestamp`     | assigned (below) |
+| `req_id`        | the request's index after sorting by timestamp, then session, then turn |
+| `input_tokens`  | tokens of `input` rendered with the chat template (`add_generation_prompt=True`, no tools) and tokenized without added special tokens |
+| `output_tokens` | `output_length` |
+| `chunks`        | one id per full chunk of `--chunk-tokens` tokens: a SHA-256 chained over the chunk's and all earlier chunks' token ids, renumbered densely in order of first appearance |
+| `session_id`    | the session's index among the written sessions, in file order |
+
+Rendering follows `transformers`' `apply_chat_template`: Jinja with
+`trim_blocks` and `lstrip_blocks` (minijinja with Python string methods),
+`tojson` as `json.dumps(ensure_ascii=False)`, and `bos_token`/`eos_token`
+from `tokenizer_config.json`. `--chat-template <PATH>` takes another
+`tokenizer_config.json` or a file holding a template;
+`--chat-template-name` and `--chat-template-revision` default to the
+tokenizer's. Null message fields are left out of the message. On revision
+`6e043b9` with Qwen3-14B's tokenizer and template, the token counts of 1,167
+SWE-bench rows (every 20th row) equal those of a separate Python rendering
+(jinja2 3.1.6, tokenizers 0.22.1).
+
+`--source` (repeatable) selects the sources written, by the `session_id`
+text before the first `__`; every row is read and counted either way. The
+converter prints, and the footer records, the rows and sessions read per
+source beside the README's figures, which do not agree with each other or
+with the files: on revision `6e043b9` it reads 24,880 rows (README: 24,881
+iterations; the datasets-server `size` endpoint: 24,880) and 767 sessions
+(README: 787 in total, 764 in its table): swebench 665 (README 669), gaia 94
+(85), wildclaw 8 (10).
+
+**Prefix check.** For each request after a session's first, the converter
+checks that the previous request's chunks are a prefix of this one's and
+lists each request where they are not, with session and turn, by kind:
+`data` (the messages do not extend the previous request's),
+`response_not_in_input` (they do, but the first new message is not the
+previous request's response, so the previous rendering's generation prompt
+`<|im_start|>assistant\n` is not followed by it), `template_rewrite` (the
+previous messages rendered without the generation prompt are not a prefix
+of this rendering: the template rewrites earlier turns) and `tokenization`
+(the text extends, the tokens do not). The list is printed and kept in the
+footer (`kvtrace.converter.prefix_exceptions`, JSON, the first 1,000), with
+a count per kind. Qwen3's template drops the reasoning of assistant turns
+before the last user query, so it rewrites a turn whose new messages add a
+user query after an assistant turn that had reasoning and came after the
+previous last query; in the SWE-bench rows, tool output is a `user` message
+(MiniMax, DeepSeek) or follows the last query (Sonnet), and the check found
+no such turn. SWE-bench on revision `6e043b9` at 256-token chunks: 22,691
+requests checked, 12 `response_not_in_input` (two `user` messages in a row:
+the agent dropped a response that failed its tool-call check), and none of
+the other kinds.
+
+**Timestamps** (`--timing`); session `s` starts at `s × --session-interval`
+seconds (default 0: all at 0), and the requests are sorted by timestamp
+before writing:
+
+- `session-sequential` (default): request `n` of a session is at request
+  `n − 1`'s timestamp plus `pre_gap(n)`, rounded to the nanosecond, with no
+  assumed latency, so consecutive requests of a session are exactly
+  `pre_gap` apart. These are not wall-clock times: a replayer should start a
+  session's next request that gap after the previous one finishes.
+- `open-loop`: request `n` is at request `n − 1`'s timestamp plus an assumed
+  latency for request `n − 1` plus `pre_gap(n)`. The latency is
+  `--latency-fixed` seconds plus new input tokens over `--prefill-rate` plus
+  output tokens over `--decode-rate` (tokens/s; 0 leaves the term out); new
+  input tokens are those after the longest common token prefix with the
+  session's previous request.
+
+The footer names the tokenizer, the chat template, their revisions and
+files' SHA-256 (`kvtrace.converter.tokenizer*`, `chat_template*`), the
+dataset URL, revision, license and attribution (`kvtrace.source.*`), and the
+timing option with its parameters (`kvtrace.converter.timing`,
+`timing_rule`, `session_offset`, `latency_*`). Without
+`--dataset-revision`, every input must be a file of revision `6e043b9` by
+name and SHA-256 (`kvtrace.source.revision_checked`). `--threads` (default
+4) render and tokenize in parallel; the SWE-bench conversion above took
+about 2.5 minutes with 8 threads and holds every request's chunk hashes in
+memory to sort them.
+
 #### Request trace format
 
 | Column          | Arrow Type             | Nullable | Description                                         |
 |-----------------|------------------------|----------|-----------------------------------------------------|
 | `timestamp`     | `Timestamp(ns, UTC)`   | no       | Request arrival in nanoseconds since Unix epoch     |
-| `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines; FreeInference: index in arrival order) |
+| `req_id`        | `UInt64`               | no       | Request id (Mooncake, Bailian: index among non-empty lines; FreeInference: index in arrival order; LMCache agentic: index after sorting by the assigned timestamps) |
 | `input_tokens`  | `UInt32`               | no       | Prompt length as the source gives it                |
 | `output_tokens` | `UInt32`               | no       | Generated tokens                                    |
 | `chunks`        | `List<UInt64>`         | no       | Full prefix chunk ids, in prefix order; each < 2^48. Version 2: a suffix of the prompt's chunks |
@@ -962,6 +1070,7 @@ crates/
 │   │   ├── mooncake.rs  # Mooncake trace → request trace
 │   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
 │   │   ├── freeinference.rs # FreeInference agentic trace week → request trace, sorted into arrival order
+│   │   ├── lmcache_agentic.rs # LMCache agentic dataset → request trace: chat template + tokenizer, chained chunk ids, prefix check, synthesized timestamps
 │   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
 │   │   ├── tiers.rs     # Local GPU, CPU and disk tiers of an instance; instances sharing a remote
@@ -1142,6 +1251,11 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
 - **`freeinference::convert_freeinference()`** — a week's FreeInference
   `requests.parquet` to a request trace in arrival order, with the chaining
   of block ids checked and counted.
+- **`lmcache_agentic::convert_lmcache_agentic()`** (feature
+  `lmcache-agentic`) — LMCache agentic dataset parquet files to a request
+  trace: each row's messages rendered with a chat template and tokenized,
+  chained chunk ids, the prefix check against the session's previous
+  request, and timestamps from `pre_gap` (`Timing`).
 - **`output::plan_output()`** — the output handling described above.
 - **`LocalTiers`** (`tiers`) — the local cache tiers of one engine instance
   (vLLM's GPU prefix cache, LMCache's CPU and disk backends) as specified in
@@ -1255,7 +1369,7 @@ theoretical upper bounds when evaluating online policies.
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
 | `mrc`       | Sweep cache sizes: one simulation per size, as a table and CSV |
-| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, Qwen-Bailian, or FreeInference) |
+| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, Qwen-Bailian, FreeInference, or the LMCache agentic dataset) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
@@ -1282,6 +1396,10 @@ cachesim convert -i qwen_coder_blksz_16.jsonl -o coder-requests.parquet -f baili
 
 # Convert one week of the FreeInference agentic trace (sessions.parquet beside it is read too)
 cachesim convert -i 2026-06-07_2026-06-13/processed/requests.parquet -o fi-0607.parquet -f freeinference
+
+# Convert the SWE-bench sessions of the LMCache agentic dataset (Qwen3-14B tokenizer and template)
+cachesim convert -i lmcache-agentic-traces/data -o swebench.parquet -f lmcache-agentic --source swebench \
+    --tokenizer Qwen3-14B/tokenizer.json --tokenizer-name Qwen/Qwen3-14B --tokenizer-revision 40c069824f4251a91eefaf281ebe4c544efd3e18
 
 # Expand it into KV-cache objects, model config from Hugging Face
 cachesim kv expand -i conv-requests.parquet -o conv.parquet --model Qwen/Qwen3-8B
@@ -1367,19 +1485,42 @@ output. Memory is one row group plus the map.
 -i, --input <PATH>         Input trace file (required)
 -o, --output <PATH>        Output Parquet file (required)
 -f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake | bailian | freeinference
-                           [default: oracle-general]
+                           | lmcache-agentic [default: oracle-general]
 ```
 
 The output may not be the input file.
 
-Request trace options (`-f mooncake`, `-f bailian`, `-f freeinference`):
+Request trace options (`-f mooncake`, `-f bailian`, `-f freeinference`,
+`-f lmcache-agentic`):
 
 ```
     --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: even,
-                                 Bailian and FreeInference: a multiple of 16
+                                 Bailian and FreeInference: a multiple of 16;
+                                 LMCache agentic: 1 to 65536
     --sessions <PATH>            FreeInference: the week's sessions.parquet
                                  [default: the one beside the input, if any]
     --subagent-sessions <MODE>   FreeInference: own | root [default: own]
+```
+
+LMCache agentic dataset options (`-f lmcache-agentic`; `-i` is a parquet
+file or a directory of them):
+
+```
+    --tokenizer <PATH>               tokenizer.json (required)
+    --tokenizer-name <NAME>          for the footer, e.g. Qwen/Qwen3-14B (required)
+    --tokenizer-revision <REV>       for the footer (required)
+    --chat-template <PATH>           tokenizer_config.json or a template file
+                                     [default: tokenizer_config.json beside --tokenizer]
+    --chat-template-name <NAME>      [default: --tokenizer-name]
+    --chat-template-revision <REV>   [default: --tokenizer-revision]
+    --dataset-revision <REV>         [default: 6e043b9e…, when every file matches it]
+    --source <NAME>                  swebench | gaia | wildclaw; repeatable [default: all]
+    --timing <MODE>                  session-sequential | open-loop [default: session-sequential]
+    --session-interval <SECS>        between session starts [default: 0]
+    --latency-fixed <SECS>           open-loop [default: 0]
+    --prefill-rate <TOK/S>           open-loop, new input tokens [default: 0, no term]
+    --decode-rate <TOK/S>            open-loop, output tokens [default: 0, no term]
+    --threads <N>                    render and tokenize [default: 4]
 ```
 
 ### `kv expand` options

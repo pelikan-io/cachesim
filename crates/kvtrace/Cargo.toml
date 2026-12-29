@@ -15,11 +15,18 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+# lmcache_agentic: Hugging Face chat templates (Jinja) and tokenizers.
+minijinja = { version = "3", default-features = false, features = ["builtins", "json", "serde", "loop_controls", "macros", "multi_template", "preserve_order", "adjacent_loop_items"], optional = true }
+minijinja-contrib = { version = "3", default-features = false, features = ["pycompat"], optional = true }
+tokenizers = { version = "1", default-features = false, features = ["bpe", "convert", "normalizers", "regex"], optional = true }
 
 [features]
-default = ["hf-fetch"]
+default = ["hf-fetch", "lmcache-agentic"]
 # hf::fetch_config: download a model config.json from Hugging Face.
 hf-fetch = ["dep:ureq"]
+# lmcache_agentic: convert the LMCache agentic dataset, rendering each
+# request with a chat template and tokenizing it.
+lmcache-agentic = ["dep:minijinja", "dep:minijinja-contrib", "dep:tokenizers"]
 
 [dev-dependencies]
 tempfile.workspace = true
