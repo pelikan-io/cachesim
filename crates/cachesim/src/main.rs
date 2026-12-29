@@ -830,6 +830,14 @@ fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Res
     )
 }
 
+/// Reject the LMCache agentic dataset options with another format.
+fn check_lmcache_options(format: &InputFormatArg, lmcache: &LmcacheArgs) -> Result<(), String> {
+    if !matches!(format, InputFormatArg::LmcacheAgentic) && lmcache.given() {
+        return Err("the LMCache agentic dataset options apply only to -f lmcache-agentic".into());
+    }
+    Ok(())
+}
+
 /// `convert -f lmcache-agentic`.
 #[cfg(feature = "lmcache-agentic")]
 fn convert_lmcache(
@@ -1552,11 +1560,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lmcache,
         } => {
             check_format_options(&format, &mooncake)?;
-            if !matches!(format, InputFormatArg::LmcacheAgentic) && lmcache.given() {
-                return Err(
-                    "the LMCache agentic dataset options apply only to -f lmcache-agentic".into(),
-                );
-            }
+            check_lmcache_options(&format, &lmcache)?;
             eprintln!("Converting {:?} trace …", format);
             let count = match format {
                 InputFormatArg::OracleGeneral => {
@@ -1873,6 +1877,98 @@ mod tests {
             } => check_format_options(&format, &mooncake),
             _ => unreachable!(),
         }
+    }
+
+    fn lmcache(args: &[&str]) -> (InputFormatArg, LmcacheArgs, Option<u64>) {
+        let cli = Cli::try_parse_from(
+            ["cachesim", "convert", "-i", "in", "-o", "out"]
+                .iter()
+                .chain(args),
+        )
+        .unwrap();
+        match cli.command {
+            Command::Convert {
+                format,
+                mooncake,
+                lmcache,
+                ..
+            } => (format, lmcache, mooncake.chunk_tokens),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn lmcache_options_only_with_their_format() {
+        let (f, l, _) = lmcache(&["-f", "bailian", "--source", "swebench"]);
+        assert!(check_lmcache_options(&f, &l).is_err());
+        let (f, l, _) = lmcache(&["-f", "bailian"]);
+        assert!(check_lmcache_options(&f, &l).is_ok());
+        let (f, l, _) = lmcache(&["-f", "lmcache-agentic", "--source", "swebench"]);
+        assert!(check_lmcache_options(&f, &l).is_ok());
+    }
+
+    #[cfg(feature = "lmcache-agentic")]
+    #[test]
+    fn lmcache_options() {
+        use cachesim::kvtrace::lmcache_agentic::{LatencyModel, Timing};
+        let base = [
+            "-f",
+            "lmcache-agentic",
+            "--tokenizer",
+            "q/tokenizer.json",
+            "--tokenizer-name",
+            "Qwen/Qwen3-14B",
+            "--tokenizer-revision",
+            "abc",
+        ];
+        let (_, l, c) = lmcache(&base);
+        let o = l.options(c).unwrap();
+        assert_eq!(o.chunk_tokens, 256);
+        assert_eq!(o.timing, Timing::Sequential);
+        assert_eq!(o.chat_template.path, Path::new("q/tokenizer_config.json"));
+        assert_eq!(o.chat_template.name, "Qwen/Qwen3-14B");
+        assert_eq!(o.chat_template.revision, "abc");
+        assert_eq!((o.session_interval_ns, o.threads), (0, 4));
+
+        let args: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain([
+                "--timing",
+                "open-loop",
+                "--latency-fixed",
+                "0.5",
+                "--prefill-rate",
+                "10000",
+                "--session-interval",
+                "2",
+                "--chunk-tokens",
+                "16",
+            ])
+            .collect();
+        let (_, l, c) = lmcache(&args);
+        let o = l.options(c).unwrap();
+        assert_eq!(o.chunk_tokens, 16);
+        assert_eq!(o.session_interval_ns, 2_000_000_000);
+        assert_eq!(
+            o.timing,
+            Timing::OpenLoop(LatencyModel {
+                fixed_ns: 500_000_000,
+                prefill_tokens_per_s: 10000.0,
+                decode_tokens_per_s: 0.0,
+            })
+        );
+
+        // Latency options need open-loop; the tokenizer flags are required.
+        let args: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--decode-rate", "50"])
+            .collect();
+        let (_, l, c) = lmcache(&args);
+        assert!(l.options(c).unwrap_err().contains("open-loop"));
+        let (_, l, c) = lmcache(&base[..6]);
+        assert!(l.options(c).unwrap_err().contains("--tokenizer-revision"));
     }
 
     #[test]

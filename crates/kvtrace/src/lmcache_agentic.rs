@@ -766,6 +766,9 @@ struct Pending {
     messages: Vec<Message>,
 }
 
+/// A row's rendered text and its token ids.
+type Encoded = (String, Vec<u32>);
+
 /// Chained chunk hashes of `tokens`.
 fn chunk_keys(tokens: &[u32], chunk_tokens: usize) -> Vec<[u8; 16]> {
     let mut prev = [0u8; 16];
@@ -898,7 +901,7 @@ impl Converter<'_> {
         let threads = self.opts.threads.max(1).min(pending.len());
         let template = &self.template;
         let tokenizer = &self.tokenizer;
-        let encode = |p: &Pending| -> Result<(String, Vec<u32>), Error> {
+        let encode = |p: &Pending| -> Result<Encoded, Error> {
             let text = template.render(&p.messages).map_err(|e| {
                 bad(
                     path,
@@ -920,7 +923,7 @@ impl Converter<'_> {
             let ids = enc.first().map(|e| e.ids().to_vec()).unwrap_or_default();
             Ok((text, ids))
         };
-        let mut results: Vec<Option<Result<(String, Vec<u32>), Error>>> =
+        let mut results: Vec<Option<Result<Encoded, Error>>> =
             (0..pending.len()).map(|_| None).collect();
         std::thread::scope(|s| {
             let chunks: Vec<_> = results
