@@ -879,10 +879,11 @@ fn convert_lmcache(
         s.last_timestamp_ns as f64 / 1e9
     );
     eprintln!(
-        "  prefix check: {} requests checked, {} whose chunks do not extend the previous request's: {} data, {} template rewrite, {} tokenization; {} whose messages do not extend",
+        "  prefix check: {} requests checked, {} whose chunks do not extend the previous request's: {} data, {} response not in input (data), {} template rewrite, {} tokenization; {} whose messages do not extend",
         s.prefix_checked,
         s.exceptions.len(),
         s.exceptions_of(ExceptionKind::Data),
+        s.exceptions_of(ExceptionKind::ResponseNotInInput),
         s.exceptions_of(ExceptionKind::TemplateRewrite),
         s.exceptions_of(ExceptionKind::Tokenization),
         s.messages_not_extending
@@ -891,6 +892,7 @@ fn convert_lmcache(
         ExceptionKind::TemplateRewrite,
         ExceptionKind::Tokenization,
         ExceptionKind::Data,
+        ExceptionKind::ResponseNotInInput,
     ] {
         for e in s.exceptions.iter().filter(|e| e.kind == kind) {
             eprintln!(
