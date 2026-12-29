@@ -2,7 +2,7 @@
 //! a reader that hashes what it returns.
 
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -70,4 +70,13 @@ impl<R: Read> Read for HashingReader<R> {
         self.hasher.update(&buf[..n]);
         Ok(n)
     }
+}
+
+/// SHA-256 of an open file, read from the start; leaves it at the start.
+pub(crate) fn sha256_of(file: &mut File) -> Result<String, Error> {
+    let mut hasher = Sha256::new();
+    file.seek(SeekFrom::Start(0))?;
+    std::io::copy(file, &mut hasher)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(hex(&hasher.finalize()))
 }

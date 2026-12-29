@@ -108,7 +108,7 @@ use sha2::{Digest, Sha256};
 
 use crate::format::{Request, RequestWriter};
 use crate::output::{plan_new_output, same_file};
-use crate::source::open_source;
+use crate::source::{open_source, sha256_of};
 use crate::{utc_now_iso8601, Error};
 
 /// The dataset, for the footer.
@@ -347,6 +347,14 @@ pub struct LmcacheAgenticSummary {
     /// Checked requests whose messages do not extend the previous ones,
     /// whether or not the chunks do.
     pub messages_not_extending: u64,
+    /// Checked requests whose messages extend the previous request's but
+    /// whose rendering does not continue the previous rendering's
+    /// generation prompt with the response (the test of
+    /// [`ExceptionKind::ResponseNotInInput`]), whether or not their full
+    /// chunks differ. Only those whose full chunks differ are listed in
+    /// [`Self::exceptions`], which makes that number depend on
+    /// `chunk_tokens`; this one does not.
+    pub responses_not_in_input: u64,
     /// First rows of a session with a nonzero `pre_gap` (not used).
     pub first_pre_gap_nonzero: u64,
     /// Last timestamp written, ns.
@@ -416,17 +424,127 @@ fn token_string(v: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-/// `tojson` as `transformers` defines it: `json.dumps(x, ensure_ascii=False)`
-/// with optional `indent`, and Python's default separators.
-fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
+/// Deepest nesting [`py_json`] writes; deeper is an error, not a stack
+/// overflow (Python's `json.dumps` raises `RecursionError` near 1000).
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Largest `indent` [`py_json`] accepts; larger is an error, not an
+/// allocation that aborts the process.
+const MAX_JSON_INDENT: usize = 64;
+
+/// The arguments of `tojson`, as `transformers` defines it:
+/// `json.dumps(x, ensure_ascii=ensure_ascii, indent=indent,
+/// separators=separators, sort_keys=sort_keys)`, with `ensure_ascii`
+/// defaulting to `False`.
+#[derive(Debug, Clone, Default)]
+struct JsonOptions {
+    ensure_ascii: bool,
+    indent: Option<usize>,
+    /// Item and key separators; `None` is Python's default: `(", ", ": ")`
+    /// without `indent`, `(",", ": ")` with it.
+    separators: Option<(String, String)>,
+    sort_keys: bool,
+}
+
+impl JsonOptions {
+    fn from_kwargs(kwargs: &minijinja::value::Kwargs) -> Result<Self, minijinja::Error> {
+        let invalid =
+            |msg: String| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg);
+        let indent: Option<usize> = kwargs.get("indent")?;
+        if indent.is_some_and(|n| n > MAX_JSON_INDENT) {
+            return Err(invalid(format!(
+                "tojson: indent above {MAX_JSON_INDENT} is not supported"
+            )));
+        }
+        let separators = match kwargs.get::<Option<Value>>("separators")? {
+            None => None,
+            Some(v) if v.is_none() => None,
+            Some(v) => {
+                let parts: Vec<String> = v
+                    .try_iter()
+                    .ok()
+                    .and_then(|i| i.map(|p| p.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                match <[String; 2]>::try_from(parts) {
+                    Ok([item, key]) => Some((item, key)),
+                    Err(_) => {
+                        return Err(invalid(
+                            "tojson: separators must be two strings, (item, key)".into(),
+                        ))
+                    }
+                }
+            }
+        };
+        let opts = Self {
+            ensure_ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
+            indent,
+            separators,
+            sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
+        };
+        kwargs.assert_all_used()?;
+        Ok(opts)
+    }
+
+    fn item_separator(&self) -> &str {
+        match (&self.separators, self.indent) {
+            (Some((item, _)), _) => item,
+            (None, Some(_)) => ",",
+            (None, None) => ", ",
+        }
+    }
+
+    fn key_separator(&self) -> &str {
+        self.separators.as_ref().map_or(": ", |(_, key)| key)
+    }
+}
+
+/// A float as Python's `repr` writes it (`json.dumps` uses `float.__repr__`,
+/// and `NaN`, `Infinity` and `-Infinity` for the others).
+fn py_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    // Shortest round-trip digits, as Python: `{:e}` gives them with the
+    // decimal exponent.
+    let sci = format!("{f:e}");
+    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("{:e} exponent is an integer");
+    if (-4..16).contains(&exp) {
+        let s = format!("{f}");
+        if s.contains('.') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    } else {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exp.unsigned_abs())
+    }
+}
+
+/// `tojson`: `v` as Python's `json.dumps` writes it with `opts`.
+fn py_json(
+    v: &Value,
+    opts: &JsonOptions,
+    level: usize,
+    out: &mut String,
+) -> Result<(), minijinja::Error> {
     use minijinja::value::ValueKind;
+    if level > MAX_JSON_DEPTH {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("tojson: value nested deeper than {MAX_JSON_DEPTH}"),
+        ));
+    }
     let nl = |out: &mut String, level: usize| {
-        if let Some(n) = indent {
+        if let Some(n) = opts.indent {
             out.push('\n');
             out.push_str(&" ".repeat(n * level));
         }
     };
-    let item_sep = if indent.is_some() { "," } else { ", " };
     match v.kind() {
         ValueKind::Undefined | ValueKind::None => out.push_str("null"),
         ValueKind::Bool => out.push_str(if v.is_true() { "true" } else { "false" }),
@@ -434,11 +552,7 @@ fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
             if v.is_integer() {
                 out.push_str(&v.to_string());
             } else if let Ok(f) = f64::try_from(v.clone()) {
-                if f.is_finite() && f == f.trunc() && f.abs() < 1e16 {
-                    out.push_str(&format!("{f:.1}"));
-                } else {
-                    out.push_str(&f.to_string());
-                }
+                out.push_str(&py_float(f));
             } else {
                 out.push_str(&v.to_string());
             }
@@ -448,10 +562,10 @@ fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(item_sep);
+                    out.push_str(opts.item_separator());
                 }
                 nl(out, level + 1);
-                py_json(item, indent, level + 1, out);
+                py_json(item, opts, level + 1, out)?;
             }
             if !items.is_empty() {
                 nl(out, level);
@@ -459,28 +573,53 @@ fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
             out.push(']');
         }
         ValueKind::Map => {
-            let keys: Vec<Value> = v.try_iter().map(|i| i.collect()).unwrap_or_default();
+            // Keys as json.dumps converts them: strings as they are, None as
+            // "null", booleans and numbers as their JSON text.
+            let mut keys: Vec<(String, Value)> = v
+                .try_iter()
+                .map(|i| i.collect::<Vec<Value>>())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|k| {
+                    let text = match k.kind() {
+                        ValueKind::String => k.to_string(),
+                        ValueKind::None | ValueKind::Undefined => "null".into(),
+                        ValueKind::Bool => (if k.is_true() { "true" } else { "false" }).into(),
+                        ValueKind::Number if !k.is_integer() => {
+                            f64::try_from(k.clone()).map_or_else(|_| k.to_string(), py_float)
+                        }
+                        _ => k.to_string(),
+                    };
+                    (text, k)
+                })
+                .collect();
+            if opts.sort_keys {
+                keys.sort_by(|a, b| a.0.cmp(&b.0));
+            }
             out.push('{');
-            for (i, k) in keys.iter().enumerate() {
+            for (i, (text, k)) in keys.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(item_sep);
+                    out.push_str(opts.item_separator());
                 }
                 nl(out, level + 1);
-                py_json_str(&k.to_string(), out);
-                out.push_str(": ");
-                py_json(&v.get_item(k).unwrap_or_default(), indent, level + 1, out);
+                py_json_str(text, opts.ensure_ascii, out);
+                out.push_str(opts.key_separator());
+                py_json(&v.get_item(k).unwrap_or_default(), opts, level + 1, out)?;
             }
             if !keys.is_empty() {
                 nl(out, level);
             }
             out.push('}');
         }
-        _ => py_json_str(&v.to_string(), out),
+        _ => py_json_str(&v.to_string(), opts.ensure_ascii, out),
     }
+    Ok(())
 }
 
-/// A JSON string as Python writes it with `ensure_ascii=False`.
-fn py_json_str(s: &str, out: &mut String) {
+/// A JSON string as Python writes it: with `ensure_ascii`, every character
+/// outside space ..= `~` is escaped (`\uXXXX`, surrogate pairs above the
+/// BMP); without it, only `"`, `\\` and control characters.
+fn py_json_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -491,7 +630,12 @@ fn py_json_str(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || (ensure_ascii && !(' '..='~').contains(&c)) => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{:04x}", u));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -499,17 +643,17 @@ fn py_json_str(s: &str, out: &mut String) {
 }
 
 impl ChatTemplate {
-    /// Load from a `tokenizer_config.json` (a `.json` file, its
+    /// Load `bytes`, read from `path`, as a `tokenizer_config.json` (a `.json` file, its
     /// `chat_template`: a string, or a list of `{name, template}` whose
     /// `default` is used) or from a file holding the template.
-    fn load(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path)?;
+    fn load(path: &Path, bytes: Vec<u8>) -> Result<Self, Error> {
         let bad = |msg: &str| {
             Error::InvalidFormat(format!(
                 "lmcache-agentic: chat template {}: {msg}",
                 path.display()
             ))
         };
+        let text = String::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?;
         let is_json = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("json"));
@@ -547,10 +691,9 @@ impl ChatTemplate {
         env.add_filter(
             "tojson",
             |v: Value, kwargs: minijinja::value::Kwargs| -> Result<Value, minijinja::Error> {
-                let indent: Option<usize> = kwargs.get("indent")?;
-                kwargs.assert_all_used()?;
+                let opts = JsonOptions::from_kwargs(&kwargs)?;
                 let mut out = String::new();
-                py_json(&v, indent, 0, &mut out);
+                py_json(&v, &opts, 0, &mut out)?;
                 Ok(Value::from_safe_string(out))
             },
         );
@@ -586,6 +729,10 @@ impl ChatTemplate {
         let mut ctx: BTreeMap<&str, Value> = BTreeMap::new();
         ctx.insert("messages", Value::from(minijinja::value::Serde(messages)));
         ctx.insert("add_generation_prompt", Value::from(add_generation_prompt));
+        // `apply_chat_template` with no tools and no documents passes both
+        // as None: defined, and falsy.
+        ctx.insert("tools", Value::from(()));
+        ctx.insert("documents", Value::from(()));
         if let Some(b) = &self.bos_token {
             ctx.insert("bos_token", Value::from(b.as_str()));
         }
@@ -968,29 +1115,34 @@ impl Converter<'_> {
             let messages_extend = prev.messages.len() <= p.messages.len()
                 && prev.messages[..] == p.messages[..prev.messages.len()];
             self.summary.messages_not_extending += u64::from(!messages_extend);
+            // How the rendering relates to the previous one; `None`: it
+            // extends the previous rendering, generation prompt included.
+            let text_kind = if !messages_extend {
+                Some(ExceptionKind::Data)
+            } else if text.starts_with(prev.text.as_str()) {
+                None
+            } else {
+                let bare = self
+                    .template
+                    .render_with(&prev.messages, false)
+                    .map_err(|e| {
+                        Error::InvalidFormat(format!(
+                            "lmcache-agentic: session {} turn {}: template: {e:#}",
+                            p.session_name,
+                            p.turn - 1
+                        ))
+                    })?;
+                Some(if text.starts_with(bare.as_str()) {
+                    ExceptionKind::ResponseNotInInput
+                } else {
+                    ExceptionKind::TemplateRewrite
+                })
+            };
+            self.summary.responses_not_in_input +=
+                u64::from(text_kind == Some(ExceptionKind::ResponseNotInInput));
             let common = common_prefix(&prev.chunk_keys, &keys);
             if common < prev.chunk_keys.len() {
-                let kind = if !messages_extend {
-                    ExceptionKind::Data
-                } else if text.starts_with(prev.text.as_str()) {
-                    ExceptionKind::Tokenization
-                } else {
-                    let bare = self
-                        .template
-                        .render_with(&prev.messages, false)
-                        .map_err(|e| {
-                            Error::InvalidFormat(format!(
-                                "lmcache-agentic: session {} turn {}: template: {e:#}",
-                                p.session_name,
-                                p.turn - 1
-                            ))
-                        })?;
-                    if text.starts_with(bare.as_str()) {
-                        ExceptionKind::ResponseNotInInput
-                    } else {
-                        ExceptionKind::TemplateRewrite
-                    }
-                };
+                let kind = text_kind.unwrap_or(ExceptionKind::Tokenization);
                 self.summary.exceptions.push(PrefixException {
                     session: p.session_name.clone(),
                     turn: p.turn,
@@ -1115,7 +1267,7 @@ pub fn convert_lmcache_agentic(
             "lmcache-agentic: no input files".into(),
         ));
     }
-    let mut files = Vec::with_capacity(inputs.len());
+    let mut files: Vec<File> = Vec::with_capacity(inputs.len());
     for input in inputs {
         let (file, meta) = open_source(input, "lmcache-agentic")?;
         if same_file(input, &meta, output) {
@@ -1126,6 +1278,19 @@ pub fn convert_lmcache_agentic(
         }
         files.push(file);
     }
+    for (what, f) in [
+        ("tokenizer", &opts.tokenizer),
+        ("chat template", &opts.chat_template),
+    ] {
+        if let Ok(meta) = std::fs::metadata(&f.path) {
+            if same_file(&f.path, &meta, output) {
+                return Err(Error::InvalidFormat(format!(
+                    "output {} is the {what} file",
+                    output.display()
+                )));
+            }
+        }
+    }
     let out = plan_new_output(output)?;
     let created = utc_now_iso8601();
 
@@ -1133,8 +1298,9 @@ pub fn convert_lmcache_agentic(
         || -> Result<LmcacheAgenticSummary, Error> {
             // Hashes of the inputs and the revision check.
             let mut input_hashes = Vec::with_capacity(inputs.len());
-            for p in inputs {
-                input_hashes.push(crate::sha256_file(p)?);
+            // From the open files, so the hash is of what is read.
+            for f in &mut files {
+                input_hashes.push(sha256_of(f)?);
             }
             let all_known = inputs.iter().zip(&input_hashes).all(|(p, h)| {
                 KNOWN_FILES
@@ -1153,15 +1319,19 @@ pub fn convert_lmcache_agentic(
             };
             let revision_checked = all_known && revision == KNOWN_REVISION;
 
-            let tokenizer = tokenizers::from_file(&opts.tokenizer.path).map_err(|e| {
+            // Each read once: the hash is of the bytes used.
+            let tokenizer_bytes = std::fs::read(&opts.tokenizer.path)?;
+            let tokenizer = tokenizers::from_bytes(&tokenizer_bytes).map_err(|e| {
                 Error::InvalidFormat(format!(
                     "lmcache-agentic: tokenizer {}: {e}",
                     opts.tokenizer.path.display()
                 ))
             })?;
-            let template = ChatTemplate::load(&opts.chat_template.path)?;
-            let tokenizer_sha = crate::sha256_file(&opts.tokenizer.path)?;
-            let template_sha = crate::sha256_file(&opts.chat_template.path)?;
+            let tokenizer_sha = crate::sha256_hex(&tokenizer_bytes);
+            drop(tokenizer_bytes);
+            let template_bytes = std::fs::read(&opts.chat_template.path)?;
+            let template_sha = crate::sha256_hex(&template_bytes);
+            let template = ChatTemplate::load(&opts.chat_template.path, template_bytes)?;
 
             let mut conv = Converter {
                 opts,
@@ -1181,6 +1351,19 @@ pub fn convert_lmcache_agentic(
             };
             for (p, f) in inputs.iter().zip(files) {
                 conv.read_file(p, f)?;
+            }
+            for source in &opts.sources {
+                if !conv.summary.sources.contains_key(source) {
+                    let read: Vec<&str> = conv.summary.sources.keys().map(String::as_str).collect();
+                    return Err(Error::InvalidFormat(format!(
+                        "lmcache-agentic: no row is from source {source} (the sources read: {})",
+                        if read.is_empty() {
+                            "none".to_string()
+                        } else {
+                            read.join(", ")
+                        }
+                    )));
+                }
             }
             let ts = timestamps(&conv.rows, &opts.timing, opts.session_interval_ns)?;
             let mut order: Vec<usize> = (0..conv.rows.len()).collect();
@@ -1406,6 +1589,10 @@ pub fn convert_lmcache_agentic(
                 s.messages_not_extending.to_string(),
             ),
             (
+                "kvtrace.converter.response_not_in_input",
+                s.responses_not_in_input.to_string(),
+            ),
+            (
                 "kvtrace.converter.first_pre_gap_nonzero",
                 s.first_pre_gap_nonzero.to_string(),
             ),
@@ -1514,6 +1701,18 @@ mod tests {
 
     /// Write `rows` with the dataset's column types.
     fn write_dataset(path: &Path, rows: &[Src]) {
+        write_batch(path, &dataset_batch(rows));
+    }
+
+    fn write_batch(path: &Path, batch: &RecordBatch) {
+        let mut w =
+            ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+        w.write(batch).unwrap();
+        w.close().unwrap();
+    }
+
+    /// `rows` as a batch with the dataset's column types.
+    fn dataset_batch(rows: &[Src]) -> RecordBatch {
         let msgs: Vec<&Msg> = rows.iter().flat_map(|r| &r.input).collect();
         let calls: Vec<(&str, &str)> = msgs.iter().filter_map(|m| m.2).collect();
         let function = StructArray::new(
@@ -1571,8 +1770,8 @@ mod tests {
             Field::new("output_length", DataType::Int64, true),
             Field::new("pre_gap", DataType::Float64, true),
         ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
+        RecordBatch::try_new(
+            schema,
             vec![
                 Arc::new(StringArray::from_iter_values(
                     rows.iter().map(|r| r.session),
@@ -1585,26 +1784,34 @@ mod tests {
                 )),
             ],
         )
-        .unwrap();
-        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
-        w.write(&batch).unwrap();
-        w.close().unwrap();
+        .unwrap()
     }
 
     /// A legacy (1.0) tokenizer.json: BPE over single printable ASCII
     /// characters and newline, no merges, so each character is one token.
     fn write_tokenizer(path: &Path) {
+        write_tokenizer_with(path, &[]);
+    }
+
+    /// [`write_tokenizer`] with `merges`, each pair of single characters
+    /// merged into one token.
+    fn write_tokenizer_with(path: &Path, merges: &[(char, char)]) {
         let mut vocab = serde_json::Map::new();
         for (i, c) in ('\n'..='\n').chain(' '..='~').enumerate() {
             vocab.insert(c.to_string(), serde_json::json!(i));
         }
+        for (a, b) in merges {
+            let next = vocab.len();
+            vocab.insert(format!("{a}{b}"), serde_json::json!(next));
+        }
+        let merges: Vec<String> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
         let t = serde_json::json!({
             "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
             "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
             "model": {"type": "BPE", "dropout": null, "unk_token": null,
                       "continuing_subword_prefix": null, "end_of_word_suffix": null,
                       "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
-                      "vocab": vocab, "merges": []}
+                      "vocab": vocab, "merges": merges}
         });
         std::fs::write(path, t.to_string()).unwrap();
     }
@@ -2030,7 +2237,7 @@ mod tests {
             serde_json::json!({"chat_template": "{{ eos_token }}|{{ messages | length }}", "eos_token": {"content": "<e>"}}).to_string(),
         )
         .unwrap();
-        let t = ChatTemplate::load(&cfg).unwrap();
+        let t = ChatTemplate::load(&cfg, std::fs::read(&cfg).unwrap()).unwrap();
         let m = vec![Message {
             role: "user".into(),
             content: Some("x".into()),
@@ -2047,15 +2254,354 @@ mod tests {
             "b": [1, 2.5, 3.0, true, null], "a": "é\"\n<"
         })));
         let mut s = String::new();
-        py_json(&v, None, 0, &mut s);
+        py_json(&v, &JsonOptions::default(), 0, &mut s).unwrap();
         assert_eq!(s, r#"{"a": "é\"\n<", "b": [1, 2.5, 3.0, true, null]}"#);
         let mut s = String::new();
         py_json(
             &Value::from(minijinja::value::Serde(serde_json::json!({"k": [1]}))),
-            Some(2),
+            &JsonOptions {
+                indent: Some(2),
+                ..Default::default()
+            },
             0,
             &mut s,
-        );
+        )
+        .unwrap();
         assert_eq!(s, "{\n  \"k\": [\n    1\n  ]\n}");
+    }
+
+    /// Renders the contents alone, so a test controls every token.
+    const CONTENT: &str = "{% for m in messages %}{{ m.content }}{% endfor %}";
+
+    fn convert_err(f: &Fixture) -> String {
+        let out = f.dir.path().join("refused.parquet");
+        let e = convert_lmcache_agentic(&f.inputs, &out, &f.opts, 3).unwrap_err();
+        assert!(!out.exists());
+        e.to_string()
+    }
+
+    #[test]
+    fn chunk_ids_chain_over_the_earlier_chunks() {
+        let row = |session, content| Src {
+            session,
+            input: vec![Msg("user", content, None)],
+            pre_gap: 0.0,
+            output: 1,
+        };
+        // Chunk 1 holds the same tokens in all three; chunk 0 differs in the
+        // second.
+        let rows = vec![
+            row("swebench__a", "AAAAAAAACCCCCCCC"),
+            row("swebench__b", "BBBBBBBBCCCCCCCC"),
+            row("swebench__c", "AAAAAAAACCCCCCCCD"),
+        ];
+        let f = fixture(&[&rows], CONTENT);
+        let (_, reqs, _) = run(&f);
+        assert_eq!(
+            reqs.iter().map(|r| r.chunks.clone()).collect::<Vec<_>>(),
+            [vec![0, 1], vec![2, 3], vec![0, 1]]
+        );
+        let keys = |t: &str| chunk_keys(&t.bytes().map(u32::from).collect::<Vec<_>>(), 8);
+        let (a, b) = (keys("AAAAAAAACCCCCCCC"), keys("BBBBBBBBCCCCCCCC"));
+        assert_ne!(a[1], b[1]);
+        assert_eq!(a, keys("AAAAAAAACCCCCCCCDDDD"));
+    }
+
+    /// Whitespace control, Python string methods, `tojson` with its
+    /// arguments, `bos_token`, `tools` and `documents` as None, and a tool
+    /// call whose arguments stay a JSON string, as `transformers` renders
+    /// them. The expected text is jinja2 3.1's (set up as transformers'
+    /// `apply_chat_template`) for the same template and messages.
+    #[test]
+    fn rendering_matches_transformers() {
+        const TEMPLATE: &str = r#"{{- bos_token }}
+{%- for m in messages %}
+    {%- if m.role == 'system' and not loop.first %}
+        {{- raise_exception('System message must be first') }}
+    {%- endif %}
+    {%- if m.role == 'assistant' %}
+<|assistant|>
+{{ m.content.split('</think>')[-1].strip() }}
+        {%- if m.tool_calls %}
+            {%- for c in m.tool_calls %}
+<tool_call>{{ c.function | tojson }}</tool_call>
+            {%- endfor %}
+        {%- endif %}
+    {% else %}
+<|{{ m.role }}|>
+{{ m.content | trim }}
+    {% endif %}
+{% endfor %}
+{%- if add_generation_prompt %}
+<|assistant|>
+{% endif %}
+{%- if tools is defined and tools is none and documents is none %}[no tools]{% endif %}
+{{ {'b': [1, 2.5], 'a': 'é'} | tojson(sort_keys=true, separators=(',', ':'), ensure_ascii=true) }}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("tokenizer_config.json");
+        std::fs::write(
+            &cfg,
+            serde_json::json!({"chat_template": TEMPLATE, "bos_token": "<s>", "eos_token": "</s>"})
+                .to_string(),
+        )
+        .unwrap();
+        let t = ChatTemplate::load(&cfg, std::fs::read(&cfg).unwrap()).unwrap();
+        let msg = |role: &str, content: &str| Message {
+            role: role.into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        let mut assistant = msg("assistant", "<think>hmm</think>\n\n Done. ");
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: Some("call_0".into()),
+            kind: Some("function".into()),
+            function: Some(Function {
+                name: Some("read".into()),
+                arguments: Some("{\"p\": \"a.py\"}".into()),
+            }),
+        }]);
+        let messages = vec![
+            msg("system", "  Be brief.  "),
+            msg("user", "Fix\ta.py\n"),
+            assistant,
+            msg("tool", "ok"),
+        ];
+        assert_eq!(
+            t.render(&messages).unwrap(),
+            "<s><|system|>\nBe brief.\n<|user|>\nFix\ta.py\n<|assistant|>\nDone.<tool_call>{\"name\": \"read\", \"arguments\": \"{\\\"p\\\": \\\"a.py\\\"}\"}</tool_call><|tool|>\nok\n<|assistant|>\n[no tools]{\"a\":\"\\u00e9\",\"b\":[1,2.5]}"
+        );
+        let e = t
+            .render(&[messages[1].clone(), messages[0].clone()])
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("System message must be first"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn null_columns_are_refused() {
+        use arrow::array::make_array;
+        use arrow::buffer::NullBuffer;
+        let rows = growing();
+        for name in ["session_id", "input", "pre_gap", "output_length"] {
+            let f = fixture(&[&rows[..2]], PLAIN);
+            let batch = dataset_batch(&rows[..2]);
+            let i = batch.schema().index_of(name).unwrap();
+            let mut columns = batch.columns().to_vec();
+            let data = columns[i]
+                .to_data()
+                .into_builder()
+                .nulls(Some(NullBuffer::from(vec![true, false])))
+                .build()
+                .unwrap();
+            columns[i] = make_array(data);
+            write_batch(
+                &f.inputs[0],
+                &RecordBatch::try_new(batch.schema(), columns).unwrap(),
+            );
+            let e = convert_err(&f);
+            assert!(e.contains(&format!("row 1: null {name}")), "{name}: {e}");
+        }
+    }
+
+    #[test]
+    fn pre_gap_is_checked_rounded_and_unused_on_a_first_row() {
+        let rows = |first: f64, second: f64| {
+            let mut r: Vec<Src> = growing().into_iter().take(2).collect();
+            r[0].pre_gap = first;
+            r[1].pre_gap = second;
+            r
+        };
+        for gap in [-1.0, f64::NAN, f64::INFINITY, 1e12] {
+            let r = rows(0.0, gap);
+            let e = convert_err(&fixture(&[&r], PLAIN));
+            assert!(e.contains("is not a time"), "{gap}: {e}");
+        }
+        // Rounded to the nanosecond, not truncated.
+        let r = rows(0.0, 1.000_000_000_6);
+        let (s, reqs, meta) = run(&fixture(&[&r], PLAIN));
+        assert_eq!(reqs[1].timestamp, 1_000_000_001);
+        assert_eq!(s.first_pre_gap_nonzero, 0);
+        assert_eq!(meta["kvtrace.converter.first_pre_gap_nonzero"], "0");
+        // A first row's nonzero pre_gap is counted and not used.
+        let r = rows(5.0, 0.25);
+        let (s, reqs, meta) = run(&fixture(&[&r], PLAIN));
+        assert_eq!(
+            reqs.iter().map(|r| r.timestamp).collect::<Vec<_>>(),
+            [0, 250_000_000]
+        );
+        assert_eq!(s.first_pre_gap_nonzero, 1);
+        assert_eq!(meta["kvtrace.converter.first_pre_gap_nonzero"], "1");
+    }
+
+    #[test]
+    fn a_token_merging_across_the_old_end_is_a_tokenization_exception() {
+        // The gaia session: its second rendering continues the first's
+        // "<assistant>" with "It is b.", and the tokenizer merges ">I".
+        let rows: Vec<Src> = growing().into_iter().skip(3).collect();
+        let mut f = fixture(&[&rows], PLAIN);
+        write_tokenizer_with(&f.opts.tokenizer.path, &[('>', 'I')]);
+        f.opts.chunk_tokens = 1;
+        let (s, _, meta) = run(&f);
+        assert_eq!(
+            s.exceptions
+                .iter()
+                .map(|e| (e.turn, e.kind))
+                .collect::<Vec<_>>(),
+            [(1, ExceptionKind::Tokenization)]
+        );
+        assert_eq!(s.responses_not_in_input, 0);
+        assert_eq!(
+            meta["kvtrace.converter.prefix_exceptions_tokenization"],
+            "1"
+        );
+        // Without the merge, the tokens extend.
+        let mut f = fixture(&[&rows], PLAIN);
+        f.opts.chunk_tokens = 1;
+        assert!(run(&f).0.exceptions.is_empty());
+    }
+
+    #[test]
+    fn the_known_revision_is_checked_by_name_and_sha256() {
+        let rows = growing();
+        let mut f = fixture(&[&rows], PLAIN);
+        // A known file name with other contents.
+        let renamed = f.dir.path().join(KNOWN_FILES[0].0);
+        std::fs::rename(&f.inputs[0], &renamed).unwrap();
+        f.inputs[0] = renamed;
+        f.opts.dataset_revision = None;
+        assert!(convert_err(&f).contains("not all files of revision"));
+        // Naming the revision converts it, recorded as not checked.
+        f.opts.dataset_revision = Some(KNOWN_REVISION.into());
+        let (s, _, meta) = run(&f);
+        assert!(!s.revision_checked);
+        assert_eq!(
+            meta["kvtrace.source.revision_checked"],
+            "given, not checked"
+        );
+        assert_eq!(
+            meta["kvtrace.source.sha256"],
+            crate::sha256_file(&f.inputs[0]).unwrap()
+        );
+    }
+
+    #[test]
+    fn responses_not_in_input_are_counted_whatever_the_chunk_length() {
+        let q = Msg("user", "Fix the bug in a.py please.", None);
+        let row = |input: Vec<Msg>| Src {
+            session: "swebench__x__m",
+            input,
+            pre_gap: 0.0,
+            output: 1,
+        };
+        // The second row adds a user message where the response would be.
+        let rows = vec![
+            row(vec![sys(), q.clone()]),
+            row(vec![sys(), q, Msg("user", "Missing a parameter.", None)]),
+        ];
+        let mut f = fixture(&[&rows], PLAIN);
+        let (s, _, meta) = run(&f);
+        assert_eq!(s.exceptions_of(ExceptionKind::ResponseNotInInput), 1);
+        assert_eq!(s.responses_not_in_input, 1);
+        assert_eq!(meta["kvtrace.converter.response_not_in_input"], "1");
+        // Chunks longer than the prompts: nothing is listed, the count
+        // stays.
+        f.opts.chunk_tokens = 4096;
+        let (s, _, meta) = run(&f);
+        assert!(s.exceptions.is_empty());
+        assert_eq!(s.responses_not_in_input, 1);
+        assert_eq!(meta["kvtrace.converter.response_not_in_input"], "1");
+        assert_eq!(
+            meta["kvtrace.converter.prefix_exceptions_response_not_in_input"],
+            "0"
+        );
+    }
+
+    #[test]
+    fn the_output_is_not_the_tokenizer_or_template_and_sources_match() {
+        let rows = growing();
+        let f = fixture(&[&rows], PLAIN);
+        for (what, path) in [
+            ("tokenizer", &f.opts.tokenizer.path),
+            ("chat template", &f.opts.chat_template.path),
+        ] {
+            let before = std::fs::read(path).unwrap();
+            let e = convert_lmcache_agentic(&f.inputs, path, &f.opts, 3).unwrap_err();
+            assert!(
+                e.to_string().contains(&format!("is the {what} file")),
+                "{e}"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        let mut f = fixture(&[&rows], PLAIN);
+        f.opts.sources = vec!["gaia".into(), "wildclaw".into()];
+        let e = convert_err(&f);
+        assert!(
+            e.contains("no row is from source wildclaw (the sources read: gaia, swebench)"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn tojson_arguments_and_limits() {
+        let json = |v: serde_json::Value, opts: &JsonOptions| {
+            let mut s = String::new();
+            py_json(&Value::from(minijinja::value::Serde(v)), opts, 0, &mut s).map(|()| s)
+        };
+        let ascii = JsonOptions {
+            ensure_ascii: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            json(serde_json::json!("é😀\u{7f}~"), &ascii).unwrap(),
+            r#""\u00e9\ud83d\ude00\u007f~""#
+        );
+        assert_eq!(
+            json(serde_json::json!("é\u{7f}"), &JsonOptions::default()).unwrap(),
+            "\"é\u{7f}\""
+        );
+        assert_eq!(
+            json(
+                serde_json::json!([1e16, 1.5e-5, 0.0001, 1e15, 123.0, -0.0, 0.1]),
+                &JsonOptions::default()
+            )
+            .unwrap(),
+            "[1e+16, 1.5e-05, 0.0001, 1000000000000000.0, 123.0, -0.0, 0.1]"
+        );
+        assert_eq!(
+            py_float(f64::NAN) + &py_float(f64::NEG_INFINITY),
+            "NaN-Infinity"
+        );
+        let mut deep = serde_json::json!(1);
+        for _ in 0..MAX_JSON_DEPTH + 1 {
+            deep = serde_json::json!([deep]);
+        }
+        assert!(json(deep, &JsonOptions::default()).is_err());
+
+        // Through a template: the arguments, a refused indent and an
+        // unknown argument.
+        let dir = tempfile::tempdir().unwrap();
+        let render = |tpl: &str| {
+            let p = dir.path().join("t.jinja");
+            std::fs::write(&p, tpl).unwrap();
+            ChatTemplate::load(&p, tpl.as_bytes().to_vec())
+                .unwrap()
+                .render(&[])
+        };
+        assert_eq!(
+            render("{{ {'b': 1, 'a': [1]} | tojson(indent=1, sort_keys=true) }}").unwrap(),
+            "{\n \"a\": [\n  1\n ],\n \"b\": 1\n}"
+        );
+        assert_eq!(
+            render("{{ {'b': 1, 'a': 2} | tojson(separators=(';', '=')) }}").unwrap(),
+            "{\"b\"=1;\"a\"=2}"
+        );
+        assert!(render("{{ [1] | tojson(indent=100000000000) }}").is_err());
+        assert!(render("{{ [1] | tojson(separators=(',',)) }}").is_err());
+        assert!(render("{{ [1] | tojson(default=1) }}").is_err());
     }
 }
