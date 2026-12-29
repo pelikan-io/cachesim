@@ -94,8 +94,8 @@ jobs:
         shell: bash
         run: |
           deps=$(cargo tree -p kvtrace --no-default-features -e normal --prefix none)
-          if echo "$deps" | grep -E '^(cachetrace|ureq) '; then
-            echo "kvtrace without hf-fetch depends on cachetrace or ureq" >&2
+          if echo "$deps" | grep -E '^(cachetrace|ureq|tokenizers|minijinja) '; then
+            echo "kvtrace without default features depends on cachetrace, ureq, tokenizers or minijinja" >&2
             exit 1
           fi
           if cargo tree -p kvtrace -e normal --prefix none | grep -E '^cachetrace '; then

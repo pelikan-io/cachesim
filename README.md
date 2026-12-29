@@ -470,11 +470,23 @@ rows are not contiguous is an error.
 
 Rendering follows `transformers`' `apply_chat_template`: Jinja with
 `trim_blocks` and `lstrip_blocks` (minijinja with Python string methods),
-`tojson` as `json.dumps(ensure_ascii=False)`, and `bos_token`/`eos_token`
-from `tokenizer_config.json`. `--chat-template <PATH>` takes another
-`tokenizer_config.json` or a file holding a template;
+`tools` and `documents` given as None, `bos_token`/`eos_token` from
+`tokenizer_config.json`, and `tojson` as `json.dumps` with its
+`ensure_ascii` (default false), `indent`, `separators` and `sort_keys`
+arguments, floats written as Python's `repr`. Unlike Python, `tojson`
+refuses a value nested deeper than 128 and an `indent` above 64 (an error,
+not a crash), and accepts only an integer `indent`. `--chat-template <PATH>`
+takes another `tokenizer_config.json` or a file holding a template;
 `--chat-template-name` and `--chat-template-revision` default to the
-tokenizer's. Null message fields are left out of the message. On revision
+tokenizer's. Null message fields are left out of the message.
+
+A tool call's `function.arguments` is passed to the template as the
+dataset's JSON string, as `transformers` does, so a template that writes it
+with `tojson` writes a quoted string. vLLM (v0.31.0, `chat_utils.py`)
+parses the string into an object before rendering, so the same template
+there writes the object: of 128 sampled Sonnet rows, 86 would tokenize
+differently. The token counts and chunks here are `transformers`'
+rendering, not vLLM's. On revision
 `6e043b9` with Qwen3-14B's tokenizer and template, the token counts of 1,167
 SWE-bench rows (every 20th row) equal those of a separate Python rendering
 (jinja2 3.1.6, tokenizers 0.22.1).
@@ -508,6 +520,18 @@ no such turn. SWE-bench on revision `6e043b9` at 256-token chunks: 22,691
 requests checked, 12 `response_not_in_input` (two `user` messages in a row:
 the agent dropped a response that failed its tool-call check), and none of
 the other kinds.
+
+The list holds only the requests whose full chunks differ, so the number
+of `response_not_in_input` entries depends on `--chunk-tokens`: a request
+without the previous response diverges right after the previous
+generation prompt, which is usually in the dropped partial chunk. The
+converter also counts every checked request whose messages extend the
+previous request's but whose rendering does not continue the previous
+rendering, generation prompt included, while the rendering without the
+generation prompt is a prefix (the `response_not_in_input` test), whatever
+the chunks: it prints the count and records it as
+`kvtrace.converter.response_not_in_input`. In the SWE-bench rows, 1,779 of
+the 22,691 checked requests lack the previous response.
 
 **Timestamps** (`--timing`); session `s` starts at `s × --session-interval`
 seconds (default 0: all at 0), and the requests are sorted by timestamp
