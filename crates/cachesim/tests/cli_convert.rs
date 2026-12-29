@@ -344,8 +344,9 @@ fn convert_lmcache_agentic_through_the_binary() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
 
-    // (session_id, messages as (role, content), pre_gap, output_length)
-    let rows: [(&str, &[(&str, &str)], f64, i64); 3] = [
+    /// (session_id, messages as (role, content), pre_gap, output_length)
+    type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], f64, i64);
+    let rows: [Row; 3] = [
         ("swebench__s1", &[("user", "Fix a.py")], 0.0, 3),
         (
             "swebench__s1",
