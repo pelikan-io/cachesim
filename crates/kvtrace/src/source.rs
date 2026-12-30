@@ -14,6 +14,22 @@ use crate::{hex, Error};
 /// must be an uncompressed regular file: a directory, a pipe or a
 /// `.zst`/`.zstd`/`.gz` file is an error.
 pub(crate) fn open_source(input: &Path, label: &str) -> Result<(File, Metadata), Error> {
+    let (file, meta) = open_regular(input, label)?;
+    if input.extension().is_some_and(|e| {
+        let e = e.to_string_lossy().to_ascii_lowercase();
+        e == "zst" || e == "zstd" || e == "gz"
+    }) {
+        return Err(Error::InvalidFormat(format!(
+            "{label}: {} looks compressed; decompress it first",
+            input.display()
+        )));
+    }
+    Ok((file, meta))
+}
+
+/// Open `input`, which must be a regular file (compressed or not), for a
+/// converter whose errors start with `label`.
+pub(crate) fn open_regular(input: &Path, label: &str) -> Result<(File, Metadata), Error> {
     let not_regular = |meta: &Metadata| {
         Error::InvalidFormat(format!(
             "{label}: {} is {}, not a regular file",
@@ -31,15 +47,6 @@ pub(crate) fn open_source(input: &Path, label: &str) -> Result<(File, Metadata),
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(not_regular(&meta));
-    }
-    if input.extension().is_some_and(|e| {
-        let e = e.to_string_lossy().to_ascii_lowercase();
-        e == "zst" || e == "zstd" || e == "gz"
-    }) {
-        return Err(Error::InvalidFormat(format!(
-            "{label}: {} looks compressed; decompress it first",
-            input.display()
-        )));
     }
     Ok((file, meta))
 }

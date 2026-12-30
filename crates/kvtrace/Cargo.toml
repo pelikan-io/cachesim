@@ -19,14 +19,19 @@ ureq = { version = "3", default-features = false, features = ["rustls"], optiona
 minijinja = { version = "3", default-features = false, features = ["builtins", "json", "serde", "loop_controls", "macros", "multi_template", "preserve_order", "adjacent_loop_items"], optional = true }
 minijinja-contrib = { version = "3", default-features = false, features = ["pycompat"], optional = true }
 tokenizers = { version = "1", default-features = false, features = ["bpe", "convert", "normalizers", "regex"], optional = true }
+# lcp: read zstd-compressed lcp files directly.
+zstd = { workspace = true, optional = true }
 
 [features]
-default = ["hf-fetch", "lmcache-agentic"]
+default = ["hf-fetch", "lmcache-agentic", "lcp-zstd"]
 # hf::fetch_config: download a model config.json from Hugging Face.
 hf-fetch = ["dep:ureq"]
 # lmcache_agentic: convert the LMCache agentic dataset, rendering each
 # request with a chat template and tokenizing it.
 lmcache-agentic = ["dep:minijinja", "dep:minijinja-contrib", "dep:tokenizers"]
+# lcp: decompress a zstd-compressed lcp file as it is read. Without it, an
+# lcp file must be decompressed first.
+lcp-zstd = ["dep:zstd"]
 
 [dev-dependencies]
 tempfile.workspace = true

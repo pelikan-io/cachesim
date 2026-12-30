@@ -18,6 +18,10 @@
 //! * [`freeinference`]: conversion of the FreeInference agentic trace (one
 //!   `requests.parquet` per week) into the request format, sorted into
 //!   arrival order.
+//! * [`lcp`]: conversion of block-level traces in PrefixSim's `lcp` format
+//!   (the Chutes and FreeInference prefix-cache traces of arXiv 2609.28870)
+//!   into the request format, sorted into arrival order; zstd-compressed
+//!   files are read directly with the feature `lcp-zstd` (on by default).
 //! * `lmcache_agentic` (feature `lmcache-agentic`, on by default):
 //!   conversion of the LMCache Agentic Dataset Collection, whose rows hold
 //!   chat messages: each is rendered with a chat template and tokenized,
@@ -44,6 +48,7 @@ pub mod freeinference;
 pub mod geometry;
 #[cfg(feature = "hf-fetch")]
 pub mod hf;
+pub mod lcp;
 #[cfg(feature = "lmcache-agentic")]
 pub mod lmcache_agentic;
 pub mod mooncake;

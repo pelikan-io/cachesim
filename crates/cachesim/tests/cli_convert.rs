@@ -592,3 +592,120 @@ fn convert_lmcache_agentic_through_the_binary() {
     assert!(!d.join("none.parquet").exists());
     assert_eq!(listing(), before);
 }
+
+/// The bytes of an lcp file (PrefixSim doc/lcp_format.md) holding
+/// `(start_time_us, input_length, first block id)` requests, each with
+/// ceil(input_length / 16) consecutive block ids.
+fn lcp_file(recs: &[(i64, i32, u64)]) -> Vec<u8> {
+    const MAGIC: u64 = 0x6c63_7000_0000_0001;
+    let mut b = vec![0u8; 8192];
+    let n_block: u64 = recs.iter().map(|r| (r.1 as u64).div_ceil(16)).sum();
+    for (off, v) in [
+        (0, MAGIC),
+        (8, 1),
+        (16, 1),
+        (24, recs.len() as u64),
+        (32, n_block),
+        (88, 16),
+        (8184, MAGIC),
+    ] {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &(start, input, first)) in recs.iter().enumerate() {
+        let n = (input as u64).div_ceil(16);
+        b.extend_from_slice(&start.to_le_bytes());
+        b.extend_from_slice(&(100 + i as i64).to_le_bytes()); // complete_time_us
+        b.extend_from_slice(&[0u8; 24]); // chat_id, parent_chat_id, session_next_req
+        b.extend_from_slice(&(i as u32 + 1).to_le_bytes()); // session_id
+        b.extend_from_slice(&0u32.to_le_bytes()); // user_id
+        b.extend_from_slice(&(n as u32).to_le_bytes());
+        b.extend_from_slice(&input.to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // output_length
+        b.extend_from_slice(&[0u8; 8]); // turn, type_id
+        for id in first..first + n {
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&0i64.to_le_bytes());
+        }
+    }
+    b
+}
+
+/// `convert -f lcp` sorts into arrival order, removes the time origin, adds
+/// the epoch and applies the window.
+#[test]
+fn convert_lcp_sorts_and_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let base = 14_701_072_601_984;
+    std::fs::write(
+        d.join("t.lcp"),
+        lcp_file(&[
+            (base + 2_000_000, 512, 1),
+            (base, 250, 33),
+            (base + 86_400_000_000, 256, 49),
+        ]),
+    )
+    .unwrap();
+    let (ok, err) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lcp",
+            "-i",
+            "t.lcp",
+            "-o",
+            "out.parquet",
+            "--epoch-ns",
+            "1000",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(err.contains("read 3 requests (header n_req 3)"), "{err}");
+    let rows: Vec<_> = cachesim::kvtrace::RequestReader::open(d.join("out.parquet"))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .map(|r| {
+            (
+                r.timestamp,
+                r.req_id,
+                r.chunks,
+                r.session_id,
+                r.output_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (1000, 0, vec![], Some(2), 0),
+            (2_000_001_000, 1, vec![16, 32], Some(1), 0),
+            (86_400_000_001_000, 2, vec![64], Some(3), 0),
+        ]
+    );
+
+    let (ok, err) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lcp",
+            "-i",
+            "t.lcp",
+            "-o",
+            "win.parquet",
+            "--window-start",
+            "1s",
+            "--window-end",
+            "1d",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(err.contains("1 requests before it, 1 after it"), "{err}");
+    let rows: Vec<_> = cachesim::kvtrace::RequestReader::open(d.join("win.parquet"))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .map(|r| (r.timestamp, r.req_id))
+        .collect();
+    assert_eq!(rows, vec![(2_000_000_000, 0)]);
+}

@@ -24,6 +24,8 @@ Meta's key-value cache trace CSV files, and the public
 LLM serving traces and the
 [FreeInference agentic trace](https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace)
 and the [LMCache agentic dataset](https://huggingface.co/datasets/sammshen/lmcache-agentic-traces)
+and PrefixSim's `lcp` block traces, such as the Chutes and FreeInference
+traces of [harvardMadsys/2026_prefixcache](https://huggingface.co/datasets/harvardMadsys/2026_prefixcache)
 (as KV-cache request traces, which `cachesim kv expand`
 turns into object traces for a given model).
 
@@ -252,8 +254,8 @@ models" below.
 `cachesim convert -f mooncake` makes the first from a Mooncake trace,
 `cachesim convert -f bailian` from a Qwen-Bailian trace, and
 `cachesim convert -f freeinference` from a week of the FreeInference agentic
-trace, and `cachesim convert -f lmcache-agentic` from the LMCache agentic
-dataset;
+trace, `cachesim convert -f lmcache-agentic` from the LMCache agentic
+dataset, and `cachesim convert -f lcp` from a PrefixSim `lcp` block trace;
 `cachesim kv expand` makes the second from the first. Between the two,
 `cachesim kv tiers` can filter a request trace through the serving engines'
 local cache tiers, leaving the requests as they reach the remote store.
@@ -429,6 +431,95 @@ sessions file's, when read), the dataset URL, license and attribution
 (`kvtrace.source.url`, `.license`, `.attribution`), and the converter's
 counts. The converter holds the whole week in memory to sort it: on the
 185 MB week 2026-06-28 it peaked at 1.1 GB.
+
+#### Converting PrefixSim lcp traces (2026_prefixcache)
+
+[harvardMadsys/2026_prefixcache](https://huggingface.co/datasets/harvardMadsys/2026_prefixcache)
+(CC BY 4.0) accompanies Y. Liu, M. Yu and J. Yang, "When Fancy Eviction
+Fails: Rethinking Cache Replacement For LLM Prefix Reuse",
+[arXiv 2609.28870](https://arxiv.org/abs/2609.28870); cite the paper if you
+use the converted traces. It has two block-level traces in the `lcp` format
+of [PrefixSim](https://github.com/cacheMon/PrefixSim)
+([`doc/lcp_format.md`](https://github.com/cacheMon/PrefixSim/blob/main/doc/lcp_format.md)):
+`chutes.lcp.zst` (human chat and roleplay, agentic sessions and API calls
+on the Chutes service, 2026-03-10 to 07-19, 130.9 days) and
+`freeinference.lcp.zst` (the FreeInference gateway, 2026-07-11 to 07-17).
+The converter reads the files itself and runs no PrefixSim code. A
+zstd-compressed file is read directly with the feature `lcp-zstd` (on by
+default; recognised by the zstd frame magic, not the name); without it,
+decompress the file first.
+
+```bash
+cachesim convert -f lcp -i chutes.lcp.zst -o chutes.parquet
+# Days 30 to 37 of chutes only, timestamps from 2026-03-10T00:00:00Z
+cachesim convert -f lcp -i chutes.lcp.zst -o chutes-d30.parquet \
+    --window-start 30d --window-end 37d --epoch-ns 1773100800000000000
+```
+
+| Request trace column | From |
+|----------------------|------|
+| `timestamp`     | (`start_time_us` − the smallest `start_time_us` in the file) × 1000 ns + `--epoch-ns` [default: 0] |
+| `req_id`        | the index after sorting by `start_time_us`, ties in file order (the file is ordered by `complete_time_us`), among the requests written |
+| `input_tokens`  | `input_length` |
+| `output_tokens` | `output_length`; −1 (not recorded) is written as 0 and counted |
+| `chunks`        | the id of every `--chunk-tokens / 16`-th block (default 256 tokens: blocks 16, 32, …), min(`n_blocks` / 16, `input_length` / 256) of them, each division rounded down |
+| `session_id`    | `session_id`; 0 (none) is written as null |
+
+Block ids in an lcp file are prefix-interned and dense (1 to
+`n_unique_block`): two entries share an id exactly when the block and its
+whole prefix are identical, so a chunk's last block id names the chunk's
+whole prefix. The ids are kept as they are, not renumbered; one of 2^48 or
+more is an error. A prompt's last block may be partial (`n_blocks` =
+⌈`input_length` / 16⌉), hence the `input_length` cap: a 250-token prompt
+has 16 blocks but no full 256-token chunk. The converter checks the
+chaining on the chunk ids over the whole file and counts chunk ids seen
+after two different parent chunk ids (`chain_parent_conflicts`) or at two
+positions (`chain_position_conflicts`), and new block ids that are not one
+above the largest so far (`block_density_violations`). A file whose header
+`n_req` or `n_block` differs from what was read, or that ends inside a
+record, is an error; the header's `n_session` and `n_unique_block` are
+recorded beside the counted values.
+
+Times in an lcp file are microseconds from the source's own origin, which is
+not the start of the trace (freeinference's first arrival is at about 170
+days), and the file does not record the calendar date. The converter
+subtracts the smallest `start_time_us` and adds `--epoch-ns`.
+`--window-start` and `--window-end` (a whole number with a unit `us`, `ms`,
+`s`, `m`, `h` or `d`; no unit means seconds) keep the requests whose offset
+from that first arrival is in `[start, end)`. The timestamps keep the same
+origin, so a window does not start at the epoch.
+
+What is lost: `complete_time_us` (a request's blocks become reusable at its
+completion in PrefixSim; here every request is instantaneous),
+`user_id`, `turn`, `type_id`, `chat_id`, `parent_chat_id`,
+`session_next_req`, each block's `next_access_delta`, and each prompt's
+partial last chunk.
+
+The footer records the source file's SHA-256 (of the file as given), the
+dataset URL, license and attribution, the header's stats
+(`kvtrace.source.n_req`, `.n_block`, `.n_unique_block`, `.n_session`,
+`.n_user`, `.max_blocks_per_req`), the origin, epoch and window, and the
+counts. On the published files (256-token chunks, no window):
+
+| | `chutes.lcp.zst` | `freeinference.lcp.zst` |
+|---|---:|---:|
+| SHA-256 | `da57f89c…bd99970b` | `39f75bbb…aa5d1f7` |
+| requests (= `n_req`) | 515,817 | 327,548 |
+| block entries (= `n_block`) | 603,642,254 | 656,240,179 |
+| sessions (= `n_session`) | 402,221 | 222,934 |
+| largest block id (= `n_unique_block`) | 139,518,804 | 39,578,367 |
+| full chunks | 37,465,450 | 40,844,367 |
+| distinct chunks | 8,686,183 | 2,445,045 |
+| requests without a full chunk | 43,430 | 43,590 |
+| chunk counts capped by `input_length` | 29,450 | 19,753 |
+| `output_length` −1 | 12,268 | 0 |
+| requests out of arrival order in the file | 165,653 | 71,229 |
+| chaining conflicts, density violations | 0, 0 | 0, 0 |
+| span | 130.9 days | 7.0 days |
+| time, peak memory | 1 min 54 s, 1.0 GB | 42 s, 0.7 GB |
+
+The converter holds the requests and their chunk ids in memory to sort
+them.
 
 #### Converting the LMCache agentic dataset
 
@@ -1106,6 +1197,7 @@ crates/
 │   │   ├── mooncake.rs  # Mooncake trace → request trace
 │   │   ├── bailian.rs   # Qwen-Bailian trace → request trace, with sessions
 │   │   ├── freeinference.rs # FreeInference agentic trace week → request trace, sorted into arrival order
+│   │   ├── lcp.rs       # PrefixSim lcp block trace (plain or zstd, feature lcp-zstd) → request trace, sorted into arrival order, optional time window
 │   │   ├── lmcache_agentic.rs # LMCache agentic dataset → request trace: chat template + tokenizer, chained chunk ids, prefix check, synthesized timestamps
 │   │   ├── source.rs    # Converter input checks and SHA-256 of the input
 │   │   ├── output.rs    # Output file refusal and temporary-file rename
@@ -1287,6 +1379,10 @@ are still built, through `arrow` and `parquet` (Parquet's ZSTD codec needs
 - **`freeinference::convert_freeinference()`** — a week's FreeInference
   `requests.parquet` to a request trace in arrival order, with the chaining
   of block ids checked and counted.
+- **`lcp::convert_lcp()`** — a PrefixSim `lcp` file (plain, or zstd with
+  feature `lcp-zstd`) to a request trace in arrival order, with the header
+  checked, chunks capped by `input_length`, an optional time window, and the
+  chaining of chunk ids counted.
 - **`lmcache_agentic::convert_lmcache_agentic()`** (feature
   `lmcache-agentic`) — LMCache agentic dataset parquet files to a request
   trace: each row's messages rendered with a chat template and tokenized,
@@ -1405,7 +1501,7 @@ theoretical upper bounds when evaluating online policies.
 |-------------|--------------------------------------------------------------|
 | `simulate`  | Replay a Parquet trace against segcache, cuckoo, or oracle   |
 | `mrc`       | Sweep cache sizes: one simulation per size, as a table and CSV |
-| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, Qwen-Bailian, FreeInference, or the LMCache agentic dataset) |
+| `convert`   | Import a trace to Parquet (binary, CSV, Meta CSV, Mooncake, Qwen-Bailian, FreeInference, the LMCache agentic dataset, or a PrefixSim lcp trace) |
 | `annotate`  | Fill in `next_access_vtime` from the request sequence        |
 | `info`      | Print summary statistics for a Parquet trace file            |
 | `kv expand` | Expand a KV-cache request trace into an object-level trace   |
@@ -1432,6 +1528,9 @@ cachesim convert -i qwen_coder_blksz_16.jsonl -o coder-requests.parquet -f baili
 
 # Convert one week of the FreeInference agentic trace (sessions.parquet beside it is read too)
 cachesim convert -i 2026-06-07_2026-06-13/processed/requests.parquet -o fi-0607.parquet -f freeinference
+
+# Convert a PrefixSim lcp block trace (2026_prefixcache's chutes; zstd is read directly)
+cachesim convert -i chutes.lcp.zst -o chutes.parquet -f lcp
 
 # Convert the SWE-bench sessions of the LMCache agentic dataset (Qwen3-14B tokenizer and template)
 cachesim convert -i lmcache-agentic-traces/data -o swebench.parquet -f lmcache-agentic --source swebench \
@@ -1521,21 +1620,31 @@ output. Memory is one row group plus the map.
 -i, --input <PATH>         Input trace file (required)
 -o, --output <PATH>        Output Parquet file (required)
 -f, --format <FORMAT>      oracle-general | oracle-general-op-ns | cache-trace | meta-kv | mooncake | bailian | freeinference
-                           | lmcache-agentic [default: oracle-general]
+                           | lmcache-agentic | lcp [default: oracle-general]
 ```
 
 The output may not be the input file.
 
 Request trace options (`-f mooncake`, `-f bailian`, `-f freeinference`,
-`-f lmcache-agentic`):
+`-f lmcache-agentic`, `-f lcp`):
 
 ```
     --chunk-tokens <N>           Tokens per chunk [default: 256]; Mooncake: even,
                                  Bailian and FreeInference: a multiple of 16;
-                                 LMCache agentic: 1 to 65536
+                                 LMCache agentic: 1 to 65536;
+                                 lcp: a multiple of the file's block size
     --sessions <PATH>            FreeInference: the week's sessions.parquet
                                  [default: the one beside the input, if any]
     --subagent-sessions <MODE>   FreeInference: own | root [default: own]
+```
+
+lcp options (`-f lcp`):
+
+```
+    --epoch-ns <NS>                  added to every timestamp [default: 0]
+    --window-start <DURATION>        keep arrivals at or after this offset from the
+                                     first one, e.g. 30d (us, ms, s, m, h, d; no unit: s)
+    --window-end <DURATION>          keep arrivals before this offset
 ```
 
 LMCache agentic dataset options (`-f lmcache-agentic`; `-i` is a parquet
