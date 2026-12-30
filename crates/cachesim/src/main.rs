@@ -11,6 +11,7 @@ use cachesim::kvtrace::format::{FORMAT_REQUESTS, KEY_FORMAT};
 use cachesim::kvtrace::freeinference::{
     convert_freeinference, FreeInferenceOptions, SubagentSessions,
 };
+use cachesim::kvtrace::lcp::{convert_lcp, LcpOptions};
 use cachesim::kvtrace::mooncake::{convert_mooncake, MooncakeOptions};
 use cachesim::kvtrace::{
     filter_to_parquet, sha256_hex, FilterOptions, Geometry, ModelSizes, RouterKind, StateLayout,
@@ -74,6 +75,9 @@ enum Command {
 
         #[command(flatten)]
         lmcache: LmcacheArgs,
+
+        #[command(flatten)]
+        lcp: LcpArgs,
     },
 
     /// Fill in `next_access_vtime` from the request sequence.
@@ -414,6 +418,65 @@ impl MooncakeArgs {
             sessions: self.sessions.clone(),
         }
     }
+}
+
+/// Options for `-f lcp`.
+#[derive(Args)]
+#[command(next_help_heading = "lcp trace options (-f lcp)")]
+struct LcpArgs {
+    /// Nanoseconds added to every timestamp: the time the trace's first
+    /// arrival is placed at [default: 0].
+    #[arg(long, value_name = "NS")]
+    epoch_ns: Option<i64>,
+
+    /// Keep requests that arrive at or after this offset from the trace's
+    /// first arrival: a number with a unit us, ms, s, m, h or d (no unit:
+    /// seconds), e.g. 30d.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration_us)]
+    window_start: Option<u64>,
+
+    /// Keep requests that arrive before this offset from the trace's first
+    /// arrival (same units as --window-start).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration_us)]
+    window_end: Option<u64>,
+}
+
+impl LcpArgs {
+    fn given(&self) -> bool {
+        self.epoch_ns.is_some() || self.window_start.is_some() || self.window_end.is_some()
+    }
+
+    fn options(&self, chunk_tokens: Option<u64>) -> LcpOptions {
+        let d = LcpOptions::default();
+        LcpOptions {
+            chunk_tokens: chunk_tokens.unwrap_or(d.chunk_tokens),
+            epoch_ns: self.epoch_ns.unwrap_or(d.epoch_ns),
+            window_start_us: self.window_start,
+            window_end_us: self.window_end,
+        }
+    }
+}
+
+/// A duration with a unit (us, ms, s, m, h, d; none means seconds), in
+/// microseconds.
+fn parse_duration_us(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("{s:?} is not a whole number with a unit (us, ms, s, m, h, d)"))?;
+    let per: u64 = match unit {
+        "us" => 1,
+        "ms" => 1_000,
+        "" | "s" => 1_000_000,
+        "m" => 60_000_000,
+        "h" => 3_600_000_000,
+        "d" => 86_400_000_000,
+        _ => return Err(format!("{s:?}: unknown unit {unit:?} (us, ms, s, m, h, d)")),
+    };
+    n.checked_mul(per)
+        .ok_or_else(|| format!("{s:?} is too long"))
 }
 
 /// Options for `-f lmcache-agentic`.
@@ -817,17 +880,28 @@ fn check_format_options(format: &InputFormatArg, mooncake: &MooncakeArgs) -> Res
     if freeinference
         || matches!(
             format,
-            InputFormatArg::Mooncake | InputFormatArg::Bailian | InputFormatArg::LmcacheAgentic
+            InputFormatArg::Mooncake
+                | InputFormatArg::Bailian
+                | InputFormatArg::LmcacheAgentic
+                | InputFormatArg::Lcp
         )
         || mooncake.chunk_tokens.is_none()
     {
         return Ok(());
     }
     Err(
-        "--chunk-tokens applies only to -f mooncake, -f bailian, -f freeinference and \
-         -f lmcache-agentic"
+        "--chunk-tokens applies only to -f mooncake, -f bailian, -f freeinference, \
+         -f lmcache-agentic and -f lcp"
             .into(),
     )
+}
+
+/// Reject the lcp options with another format.
+fn check_lcp_options(format: &InputFormatArg, lcp: &LcpArgs) -> Result<(), String> {
+    if !matches!(format, InputFormatArg::Lcp) && lcp.given() {
+        return Err("--epoch-ns, --window-start and --window-end apply only to -f lcp".into());
+    }
+    Ok(())
 }
 
 /// Reject the LMCache agentic dataset options with another format.
@@ -1150,6 +1224,10 @@ enum InputFormatArg {
     /// files), rendered with a chat template and tokenized, to a KV-cache
     /// request trace
     LmcacheAgentic,
+    /// PrefixSim lcp block trace (plain or zstd-compressed), e.g. the
+    /// 2026_prefixcache chutes and freeinference traces, to a KV-cache
+    /// request trace
+    Lcp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1559,9 +1637,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format,
             mooncake,
             lmcache,
+            lcp,
         } => {
             check_format_options(&format, &mooncake)?;
             check_lmcache_options(&format, &lmcache)?;
+            check_lcp_options(&format, &lcp)?;
             eprintln!("Converting {:?} trace …", format);
             let count = match format {
                 InputFormatArg::OracleGeneral => {
@@ -1621,6 +1701,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 #[cfg(feature = "lmcache-agentic")]
                 InputFormatArg::LmcacheAgentic => {
                     return convert_lmcache(&input, &output, mooncake.chunk_tokens, &lmcache);
+                }
+                InputFormatArg::Lcp => {
+                    let opts = lcp.options(mooncake.chunk_tokens);
+                    let s = convert_lcp(&input, &output, &opts, 65_536)?;
+                    let h = &s.header;
+                    eprintln!(
+                        "  read {} requests (header n_req {}), {} block entries (n_block {}), {} sessions (n_session {}), largest block id {} (n_unique_block {})",
+                        s.records, h.n_req, s.block_entries, h.n_block, s.source_sessions, h.n_session, s.max_block_id, h.n_unique_block
+                    );
+                    eprintln!(
+                        "  {} requests out of arrival order in the file, span {:.1} days from start_time_us {}",
+                        s.rows_out_of_order, s.span_us as f64 / 86_400e6, s.origin_start_us
+                    );
+                    eprintln!(
+                        "  {} requests without a session, {} with output_length -1 (written as 0), {} whose n_blocks disagrees with input_length, {} capped by input_length",
+                        s.records_without_session, s.output_length_missing, s.n_blocks_not_matching_input, s.chunks_capped_by_input
+                    );
+                    eprintln!(
+                        "  chaining: {} chunk ids with two parents, {} at two positions; {} block density violations; largest chunk id {}",
+                        s.chain_parent_conflicts, s.chain_position_conflicts, s.block_density_violations, s.max_chunk_id
+                    );
+                    if opts.window_start_us.is_some() || opts.window_end_us.is_some() {
+                        eprintln!(
+                            "  window: {} requests before it, {} after it",
+                            s.before_window, s.after_window
+                        );
+                    }
+                    eprintln!(
+                        "  wrote {} requests, {} full chunks of {} tokens ({} distinct), {} requests without a full chunk, {} sessions ({} with more than one request)",
+                        s.requests, s.chunks, opts.chunk_tokens, s.distinct_chunks, s.requests_without_chunks, s.sessions, s.multi_request_sessions
+                    );
+                    if s.chaining_violations() > 0 {
+                        eprintln!("  warning: chunk ids are not chained in this file; equal chunk ids may not mean equal prefixes");
+                    }
+                    eprintln!(
+                        "Converted {} requests → {} (expand with `cachesim kv expand`)",
+                        s.requests,
+                        output.display()
+                    );
+                    return Ok(());
                 }
                 InputFormatArg::Freeinference => {
                     let opts = mooncake.freeinference_options();
