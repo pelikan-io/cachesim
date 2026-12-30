@@ -92,19 +92,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use arrow::array::{Array, Int32Array, Int64Array, LargeListArray, StringArray, StructArray};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
-use sha2::{Digest, Sha256};
 
 use crate::format::{Request, RequestWriter};
 use crate::output::plan_output;
-use crate::source::open_source;
-use crate::{hex, utc_now_iso8601, Error};
+use crate::source::{open_source, sha256_of};
+use crate::{utc_now_iso8601, Error};
 
 /// Tokens per `block_ids` block.
 pub const SOURCE_BLOCK_TOKENS: u64 = 16;
@@ -641,15 +639,6 @@ fn session_groups(
         out.push(group);
     }
     Ok(out)
-}
-
-/// SHA-256 of an open file, read from the start; leaves it at the start.
-fn sha256_of(file: &mut File) -> Result<String, Error> {
-    let mut hasher = Sha256::new();
-    file.seek(SeekFrom::Start(0))?;
-    std::io::copy(file, &mut hasher)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(hex(&hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------

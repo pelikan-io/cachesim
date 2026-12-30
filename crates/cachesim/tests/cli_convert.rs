@@ -325,3 +325,270 @@ fn convert_freeinference_sorts_and_maps_subagents() {
     );
     assert!(!ok && stderr.contains("--subagent-sessions"), "{stderr}");
 }
+
+/// `convert -f lmcache-agentic` through the binary: a two-source dataset
+/// file, a one-token-per-character tokenizer and a plain template.
+#[cfg(feature = "lmcache-agentic")]
+#[test]
+fn convert_lmcache_agentic_through_the_binary() {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        Array, ArrayRef, Float64Array, Int64Array, ListArray, StringArray, StructArray,
+    };
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    /// (session_id, messages as (role, content), pre_gap, output_length)
+    type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], f64, i64);
+    let rows: [Row; 3] = [
+        ("swebench__s1", &[("user", "Fix a.py")], 0.0, 3),
+        (
+            "swebench__s1",
+            &[
+                ("user", "Fix a.py"),
+                ("assistant", "Done."),
+                ("user", "Thanks"),
+            ],
+            0.5,
+            4,
+        ),
+        ("gaia__g1", &[("user", "Why?")], 0.0, 5),
+    ];
+    let write_dataset = |name: &str, rows: &[Row]| {
+        let msgs: Vec<&(&str, &str)> = rows.iter().flat_map(|r| r.1.iter()).collect();
+        let fields = Fields::from(vec![
+            Field::new("role", DataType::Utf8, true),
+            Field::new("content", DataType::Utf8, true),
+        ]);
+        let message = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.0))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(msgs.iter().map(|m| m.1))),
+            ],
+            None,
+        );
+        let input = ListArray::new(
+            Arc::new(Field::new("element", DataType::Struct(fields), true)),
+            OffsetBuffer::from_lengths(rows.iter().map(|r| r.1.len())),
+            Arc::new(message),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session_id", DataType::Utf8, true),
+            Field::new("input", input.data_type().clone(), true),
+            Field::new("output_length", DataType::Int64, true),
+            Field::new("pre_gap", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(input),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(d.join(name)).unwrap(), schema, None)
+                .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+    write_dataset("data.parquet", &rows);
+
+    // A legacy tokenizer.json: one token per printable ASCII character.
+    let vocab: Vec<String> = std::iter::once('\n')
+        .chain(' '..='~')
+        .enumerate()
+        .map(|(i, c)| {
+            let key = match c {
+                '\n' => "\\n".to_string(),
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            };
+            format!("\"{key}\": {i}")
+        })
+        .collect();
+    std::fs::write(
+        d.join("tokenizer.json"),
+        format!(
+            "{{\"version\": \"1.0\", \"truncation\": null, \"padding\": null, \
+             \"added_tokens\": [], \"normalizer\": null, \"pre_tokenizer\": null, \
+             \"post_processor\": null, \"decoder\": null, \"model\": {{\"type\": \"BPE\", \
+             \"dropout\": null, \"unk_token\": null, \"continuing_subword_prefix\": null, \
+             \"end_of_word_suffix\": null, \"fuse_unk\": false, \"byte_fallback\": false, \
+             \"ignore_merges\": false, \"vocab\": {{{}}}, \"merges\": []}}}}",
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("chat.jinja"),
+        "{% for m in messages %}<{{ m.role }}>{{ m.content }}\n{% endfor %}\
+         {% if add_generation_prompt %}<assistant>{% endif %}",
+    )
+    .unwrap();
+
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lmcache-agentic",
+            "-i",
+            "data.parquet",
+            "-o",
+            "out.parquet",
+            "--chunk-tokens",
+            "4",
+            "--source",
+            "swebench",
+            "--tokenizer",
+            "tokenizer.json",
+            "--tokenizer-name",
+            "test/chars",
+            "--tokenizer-revision",
+            "r1",
+            "--chat-template",
+            "chat.jinja",
+            "--dataset-revision",
+            "test-rev",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("read 3 rows"), "{stderr}");
+    assert!(stderr.contains("1 requests checked"), "{stderr}");
+
+    let reader = cachesim::kvtrace::RequestReader::open(d.join("out.parquet")).unwrap();
+    let meta = reader.metadata().clone();
+    let reqs: Vec<_> = reader.map(|r| r.unwrap()).collect();
+    let first = "<user>Fix a.py\n<assistant>";
+    let second = "<user>Fix a.py\n<assistant>Done.\n<user>Thanks\n<assistant>";
+    assert_eq!(
+        reqs.iter()
+            .map(|r| (r.timestamp, r.session_id, r.input_tokens, r.output_tokens))
+            .collect::<Vec<_>>(),
+        [
+            (0, Some(0), first.len() as u32, 3),
+            (500_000_000, Some(0), second.len() as u32, 4)
+        ]
+    );
+    // 26 and 56 tokens: 6 and 14 full chunks of 4, the first 6 shared.
+    assert_eq!(reqs[0].chunks, (0..6).collect::<Vec<u64>>());
+    assert_eq!(reqs[1].chunks, (0..14).collect::<Vec<u64>>());
+    for (k, v) in [
+        ("kvtrace.source.format", "lmcache-agentic"),
+        ("kvtrace.source.revision", "test-rev"),
+        ("kvtrace.converter.tokenizer", "test/chars"),
+        ("kvtrace.converter.chat_template", "test/chars"),
+        ("kvtrace.converter.chat_template_revision", "r1"),
+        ("kvtrace.converter.sources_written", "swebench"),
+        ("kvtrace.converter.source_rows_read", "gaia=1,swebench=2"),
+        ("kvtrace.converter.response_not_in_input", "0"),
+        ("kvtrace.chunk_tokens", "4"),
+    ] {
+        assert_eq!(meta.get(k).map(String::as_str), Some(v), "{k}");
+    }
+
+    // A second request without the previous response: the count is
+    // printed (and recorded) whatever the chunks.
+    write_dataset(
+        "missing.parquet",
+        &[
+            ("swebench__s2", &[("user", "Fix a.py")], 0.0, 3),
+            (
+                "swebench__s2",
+                &[("user", "Fix a.py"), ("user", "Missing a parameter.")],
+                0.5,
+                4,
+            ),
+        ],
+    );
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lmcache-agentic",
+            "-i",
+            "missing.parquet",
+            "-o",
+            "missing-out.parquet",
+            "--chunk-tokens",
+            "4096",
+            "--tokenizer",
+            "tokenizer.json",
+            "--tokenizer-name",
+            "test/chars",
+            "--tokenizer-revision",
+            "r1",
+            "--chat-template",
+            "chat.jinja",
+            "--dataset-revision",
+            "test-rev",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("0 response not in input (data)")
+            && stderr.contains("1 without the previous response"),
+        "{stderr}"
+    );
+    let meta = cachesim::kvtrace::RequestReader::open(d.join("missing-out.parquet"))
+        .unwrap()
+        .metadata()
+        .clone();
+    assert_eq!(meta["kvtrace.converter.response_not_in_input"], "1");
+
+    // A source with no row is an error, and writes nothing: no output and
+    // no temporary file.
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let (ok, stderr) = run(
+        d,
+        &[
+            "convert",
+            "-f",
+            "lmcache-agentic",
+            "-i",
+            "data.parquet",
+            "-o",
+            "none.parquet",
+            "--source",
+            "wildclaw",
+            "--tokenizer",
+            "tokenizer.json",
+            "--tokenizer-name",
+            "test/chars",
+            "--tokenizer-revision",
+            "r1",
+            "--chat-template",
+            "chat.jinja",
+            "--dataset-revision",
+            "test-rev",
+        ],
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("no row is from source wildclaw"),
+        "{stderr}"
+    );
+    assert!(!d.join("none.parquet").exists());
+    assert_eq!(listing(), before);
+}
