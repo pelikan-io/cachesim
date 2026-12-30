@@ -531,7 +531,7 @@ fn read_records(
             if read_full(r, buf)? < buf.len() {
                 return Err(err("the file ends inside the block entries".into()));
             }
-            for e in buf.chunks_exact(BLOCK_ENTRY_BYTES) {
+            for e in buf.as_chunks::<BLOCK_ENTRY_BYTES>().0 {
                 let id = u64_at(e, 0);
                 if id > summary.max_block_id {
                     if id != summary.max_block_id + 1 {

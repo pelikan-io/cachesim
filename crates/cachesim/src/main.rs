@@ -2728,4 +2728,64 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&csv).unwrap(), "previous\n");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
+
+    #[test]
+    fn lcp_options_and_durations() {
+        assert_eq!(parse_duration_us("30d"), Ok(30 * 86_400_000_000));
+        assert_eq!(parse_duration_us("90"), Ok(90_000_000));
+        assert_eq!(parse_duration_us("12h"), Ok(12 * 3_600_000_000));
+        assert_eq!(parse_duration_us("5m"), Ok(300_000_000));
+        assert_eq!(parse_duration_us("250ms"), Ok(250_000));
+        assert_eq!(parse_duration_us("7us"), Ok(7));
+        assert!(parse_duration_us("1.5d").is_err());
+        assert!(parse_duration_us("3w").is_err());
+        assert!(parse_duration_us("-1s").is_err());
+
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["cachesim", "convert", "-i", "in", "-o", "out"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap();
+            match cli.command {
+                Command::Convert {
+                    format,
+                    mooncake,
+                    lcp,
+                    ..
+                } => (format, mooncake, lcp),
+                _ => unreachable!(),
+            }
+        };
+        let (f, m, l) = parse(&[
+            "-f",
+            "lcp",
+            "--chunk-tokens",
+            "512",
+            "--epoch-ns",
+            "1000",
+            "--window-start",
+            "1d",
+            "--window-end",
+            "2d",
+        ]);
+        assert!(check_format_options(&f, &m).is_ok());
+        assert!(check_lcp_options(&f, &l).is_ok());
+        let o = l.options(m.chunk_tokens);
+        assert_eq!(
+            o,
+            LcpOptions {
+                chunk_tokens: 512,
+                epoch_ns: 1000,
+                window_start_us: Some(86_400_000_000),
+                window_end_us: Some(2 * 86_400_000_000),
+            }
+        );
+        let (_, m, l) = parse(&["-f", "lcp"]);
+        assert_eq!(l.options(m.chunk_tokens), LcpOptions::default());
+        // The lcp options belong to -f lcp.
+        let (f, _, l) = parse(&["-f", "mooncake", "--window-end", "1d"]);
+        assert!(check_lcp_options(&f, &l).is_err());
+    }
 }

@@ -14,8 +14,10 @@ KV-cache traces for LLM serving, used by
   and chunk index, in prefix order. A load generator and the simulator get
   the same keys and sizes from it.
 - Converters from the public Mooncake trace (FAST '25), the
-  Qwen-Bailian usage traces and the FreeInference agentic trace
-  (CC BY 4.0, arXiv 2612.11778) to the request format.
+  Qwen-Bailian usage traces, the FreeInference agentic trace
+  (CC BY 4.0, arXiv 2612.11778), the LMCache agentic dataset and
+  PrefixSim's `lcp` block traces (harvardMadsys/2026_prefixcache, CC BY 4.0,
+  arXiv 2609.28870) to the request format.
 - A model of a serving engine's local cache tiers (vLLM's GPU prefix cache,
   LMCache's CPU and disk backends) for one or more instances that share a
   remote store, with round-robin, session and prefix routers, and
@@ -24,7 +26,9 @@ KV-cache traces for LLM serving, used by
 
 The `hf-fetch` feature (on by default) adds `hf::fetch_config`, which
 downloads a model's `config.json` from Hugging Face. With
-`default-features = false` the crate has no HTTP client.
+`default-features = false` the crate has no HTTP client. The `lcp-zstd`
+feature (on by default) lets the `lcp` converter read zstd-compressed files
+directly; without it they must be decompressed first.
 
 Dense and MLA geometry is checked against vLLM and LMCache. Hybrid
 (linear-attention) geometry is an approximation pending a follow-up: object
