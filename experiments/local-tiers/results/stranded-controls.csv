@@ -1,0 +1,44 @@
+control,case,expected,observed,holds
+C4,lmcache unmutated,pass,pass,True
+C4,tail-first unmutated,pass,pass,True
+C4,lmcache 4a: count from c[Lc+2],fail,fail: stranded_seen=1(want 2) stranded_get=1(want 2),True
+C4,tail-first 4a: count from c[Lc+2],either,pass,True
+C4,tail-first 4b: touch in forward order,fail,"fail: stranded_seen=2(want 0) stranded_get=2(want 0) local=0(want 2) get=3(want 1) evictions=[1, 2, 3, 4, 1](want [3, 4, 3]) end_share=0.6666666666666666(want 0.0)",True
+C1,conversation gpu off cpu 348284 chunks,"evictions 0, both orders identical, stranded 0","evictions 0/0, digests 6a529938e7d13b19/6a529938e7d13b19, stranded_seen 0/0, stranded_gpu 0/0",True
+C1,conversation gpu h100 cpu 348284 chunks,"evictions 0, both orders identical","evictions 0/0, digests 6a529938e7d13b19/6a529938e7d13b19, stranded_seen 0/0, stranded_gpu 0/0",True
+C1,toolagent gpu off cpu 329993 chunks,"evictions 0, both orders identical, stranded 0","evictions 0/0, digests 004abf33d0041fd6/004abf33d0041fd6, stranded_seen 0/0, stranded_gpu 0/0",True
+C1,toolagent gpu h100 cpu 329993 chunks,"evictions 0, both orders identical","evictions 0/0, digests 004abf33d0041fd6/004abf33d0041fd6, stranded_seen 0/0, stranded_gpu 0/0",True
+C1,synthetic gpu off cpu 81770 chunks,"evictions 0, both orders identical, stranded 0","evictions 0/0, digests 47f06a8638dd96fa/47f06a8638dd96fa, stranded_seen 0/0, stranded_gpu 0/0",True
+C1,synthetic gpu h100 cpu 81770 chunks,"evictions 0, both orders identical","evictions 0/0, digests 47f06a8638dd96fa/47f06a8638dd96fa, stranded_seen 0/0, stranded_gpu 0/0",True
+C2,30 lmcache arms against cachesim kv tiers,0 differing requests and footer,0 differences in 0 arms,True
+C3,60 arms run twice,identical totals and per-request outputs,0 arms differ,True
+C5,conversation cpu 5 lmcache,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 5 tail-first,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 10 lmcache,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 10 tail-first,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 20 lmcache,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 20 tail-first,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 50 lmcache,local_chunks + GET = 211258,211258,True
+C5,conversation cpu 50 tail-first,local_chunks + GET = 211258,211258,True
+C5,conversation cpu no-evict lmcache,local_chunks + GET = 211258,211258,True
+C5,conversation cpu no-evict tail-first,local_chunks + GET = 211258,211258,True
+C5,toolagent cpu 5 lmcache,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 5 tail-first,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 10 lmcache,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 10 tail-first,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 20 lmcache,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 20 tail-first,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 50 lmcache,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu 50 tail-first,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu no-evict lmcache,local_chunks + GET = 452224,452224,True
+C5,toolagent cpu no-evict tail-first,local_chunks + GET = 452224,452224,True
+C5,synthetic cpu 5 lmcache,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 5 tail-first,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 10 lmcache,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 10 tail-first,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 20 lmcache,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 20 tail-first,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 50 lmcache,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu 50 tail-first,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu no-evict lmcache,local_chunks + GET = 155577,155577,True
+C5,synthetic cpu no-evict tail-first,local_chunks + GET = 155577,155577,True
