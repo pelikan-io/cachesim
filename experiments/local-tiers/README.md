@@ -61,6 +61,10 @@ every request). No vLLM, LMCache or remote store was run.
   remote turns GETs into PUTs. At 1% of the distinct chunks (122.4 GiB),
   conversation's GET falls from 188,507 to 7,102 and PUT rises from 348,284 to
   529,738 (Part 6).
+- Chunks held in the CPU tier after a request's first CPU miss (CACHESIM-88,
+  `stranded.md`). They occupy up to 41.6% of the tier on average with the GPU
+  off, but cost at most 0.535% of remote GET. A tail-first recency order
+  lowers GET by under 0.3% wherever no request overflows the tier.
 
 ## Question
 
@@ -779,7 +783,8 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary a1c` (`a1c` is described in `a1-concurrency.md`). With the
+sizes summary a1c stranded` (`a1c` is described in `a1-concurrency.md`,
+`stranded` in `stranded.md`; `stranded` needs only the downloaded traces). With the
 traces already downloaded, the build and the stages other than `a1c` took
 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
 of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage

@@ -16,7 +16,7 @@ shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
   STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
-          diag sizes summary a1c)
+          diag sizes summary a1c stranded)
 fi
 
 # The absolute physical path DATA_DIR names, without creating anything: the
@@ -73,5 +73,9 @@ BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/cachesim"
 
 for s in "${STAGES[@]}"; do
   echo "== $s" >&2
-  /usr/bin/python3 -I "$HERE/run.py" "$s" "$DATA" "$BIN"
+  if [ "$s" = stranded ]; then
+    /usr/bin/python3 -I "$HERE/stranded.py" "$DATA" "$BIN"
+  else
+    /usr/bin/python3 -I "$HERE/run.py" "$s" "$DATA" "$BIN"
+  fi
 done
