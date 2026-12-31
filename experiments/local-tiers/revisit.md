@@ -233,7 +233,7 @@ conversation). It appears on Bailian:
 | qwen_traceB | 100 | 247,224 | 247,224 | 30,926 | 231,598 | 29,337 | −5.14% |
 
 With one instance, native H100 GET is the same within 27 chunks from 5 to 50
-GiB on all four traces: the CPU tier serves no chunk the GPU lacks until it is
+GiB on all four traces: the CPU tier saves at most 27 GETs until it is
 larger than the GPU tier (100 GiB, 2,844 against 1,524 chunks). That is the
 collapse in GET terms. In `local_chunks` it recovers earlier (`qwen_traceA`
 28,261 of the GPU-off 34,920 at 10 GiB; the other three reach 88% to 97% of
