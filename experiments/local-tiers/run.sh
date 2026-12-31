@@ -17,7 +17,7 @@ shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
   STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
-          diag sizes summary a1c stranded revisit)
+          diag sizes summary a1c stranded session revisit)
 fi
 
 # The absolute physical path DATA_DIR names, without creating anything: the
@@ -72,10 +72,31 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 (cd "$ROOT" && cargo build --release -q -p cachesim-rs)
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/cachesim"
 
+# The Qwen-Bailian files for the session stage (CACHESIM-78), Git LFS.
+BAILIAN_COMMIT=5f7439c51ec248a0c585f7d90a41a6f57773b912
+for s in "${STAGES[@]}"; do
+  [ "$s" = session ] || continue
+  mkdir -p "$DATA/bailian"
+  while read -r sha name; do
+    f="$DATA/bailian/$name"
+    if [ ! -f "$f" ]; then
+      curl -sSfL -o "$f" \
+        "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/$BAILIAN_COMMIT/$name"
+    fi
+    echo "$sha  $f" | shasum -a 256 -c - >/dev/null
+  done <<'EOF'
+07cedc9ed8aff301994ac68ed4aede8123b7603673575eeba9dd677de663db17 qwen_traceA_blksz_16.jsonl
+41ac36d9d1b54d084eeb6b05e9d142ba9d02f8bf79cfc9fff418d8ab7cdee906 qwen_thinking_blksz_16.jsonl
+3d74974cebb7bccb69b1ca6ea210a44d9a3033443c0271ed015327284dea1aff qwen_coder_blksz_16.jsonl
+EOF
+done
+
 for s in "${STAGES[@]}"; do
   echo "== $s" >&2
   if [ "$s" = stranded ]; then
     /usr/bin/python3 -I "$HERE/stranded.py" "$DATA" "$BIN"
+  elif [ "$s" = session ]; then
+    /usr/bin/python3 -I "$HERE/session_eviction.py" all "$DATA" "$BIN"
   elif [ "$s" = revisit ]; then
     # Qwen-Bailian files (Git LFS) at the pinned commit; revisit.py checks
     # their SHA-256.

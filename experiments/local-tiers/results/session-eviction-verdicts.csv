@@ -1,0 +1,10 @@
+trace,claim,counted_arms,failed_arms,verdict
+qwen_traceA,a_oracle_gt_lru,4,0,held
+qwen_traceA,b_ewma_gt_lru,4,0,held
+qwen_traceA,c_ewma_le_oracle,4,0,held
+qwen_thinking,a_oracle_gt_lru,4,2,refuted
+qwen_thinking,b_ewma_gt_lru,4,1,held
+qwen_thinking,c_ewma_le_oracle,4,2,refuted
+qwen_coder,a_oracle_gt_lru,4,3,refuted
+qwen_coder,b_ewma_gt_lru,4,0,held
+qwen_coder,c_ewma_le_oracle,4,4,refuted
