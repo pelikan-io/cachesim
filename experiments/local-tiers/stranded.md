@@ -294,7 +294,7 @@ Inferred, each with what it rests on:
   the H100 tables. That a CPU hit only replaces a GPU skip here is read from
   the model: GET is `r - g` and `local + g + GET` is fixed per request.
 - The arms with nonzero overflow (5 and 10 GiB, and synthetic at 20 GiB)
-  were not judged. Toolagent at 5 GiB has the largest reduction, −0.879%
+  were not judged. Toolagent at 5 GiB has the largest reduction, −0.880%
   of GET. It is still below 1%, so judging the overflow arms would not
   change the verdict. In five of those seven arms `tail-first` still leaves
   stranded chunks (mean share 0% to 28.6% with the GPU off), because a request
