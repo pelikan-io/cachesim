@@ -71,7 +71,7 @@ every request). No vLLM, LMCache or remote store was run.
   `qwen_traceA` (+0.26% to +28.70%) and lowered them on 7 of 7 arms of
   `qwen_thinking` and 8 of 9 of `qwen_coder`. Without the gate it lowered
   them on every low-turnover arm (−22.66% to −71.06%). The H100 CPU-tier
-  collapse appears on Bailian: one-instance H100 GET is the same within 5
+  collapse appears on Bailian: one-instance H100 GET is the same within 27
   chunks from 5 to 50 GiB on all four files.
 
 ## Question
