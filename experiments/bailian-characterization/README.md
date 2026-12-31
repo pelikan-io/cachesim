@@ -127,7 +127,7 @@ unless stated.
 | 5. ideal hit ratio | 54% | 54.24% (53.96% from 3,600 s); chunks 52.57% (51.93%) | 0.2 points higher |
 | 6. hits on single-turn requests | 97% | 100% | by construction: every request is a first visit, so this does not test the paper's 97% |
 | 7. reuses within 10 s | 80% | 67.2% | 12.8 points lower |
-| 7. lifespan P90 | 0.3 s | 0 s over all blocks (2.9% of distinct blocks are reused); 6,784 s over reused blocks | over all blocks, both are under a second; the paper's 0.3 s implies more than 10% of its blocks are reused, against 2.9% here |
+| 7. lifespan P90 | 0.3 s | 0 s over all blocks (2.9% of distinct blocks are reused); 6,784 s over reused blocks | over all blocks, both are under a second; if the paper's population is all blocks, its 0.3 s needs more than 10% of blocks reused, against 2.9% here |
 | 7. longest lifespan | 1,200 min | 120.0 min | the window caps it at 120 min |
 | 8. next-turn probability | not stated | 0 | none |
 
