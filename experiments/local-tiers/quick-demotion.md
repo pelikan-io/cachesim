@@ -119,6 +119,10 @@ All hold.
 3. `s3fifo` and `arc` on thinking, 5 GiB, GPU off, run twice: identical
    digests of every request's output and every counter
    (`5d0f64b4c503394a`, `6a1096102969c99f`). The noise floor is 0 chunks.
+   A second run of `quick_demotion.py all` gave a byte-identical
+   `quick-demotion.csv` except the `cpu_seconds` column, which is CPU time
+   and differs between runs (so `git diff results` is not empty for this
+   stage).
 4. 300 seeded random tiny traces (5 to 40 requests, prefixes of 1 to 5
    documents plus fresh suffix ids, CPU capacity 1 to 12), GPU off and on
    (600 runs per policy):
