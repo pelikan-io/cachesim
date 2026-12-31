@@ -25,6 +25,8 @@ Definitions (all of them follow crates/kvtrace/src/bailian.rs):
   chain starting a new session at the request that names the missing parent.
 - Reuse time: time of a hit minus the time of the key's previous access.
   Lifespan: last access minus first access of a key, 0 if it is never reused.
+- Hit ratio from 3600 s: hits / accesses over accesses at t >= 3600 s, the
+  cache holding everything accessed earlier.
 - Percentiles are nearest-rank: the value at sorted index ceil(p n) - 1.
 """
 
@@ -38,7 +40,8 @@ from collections import Counter
 
 BLOCK_TOKENS = 16
 CHUNK_BLOCKS = 16  # 256-token chunks
-TAIL_S = 600.0  # next-turn probability also reported without the last 10 min
+TAIL_S = 600.0
+WARM_S = 3600.0  # hit ratio also reported over accesses from the second hour  # next-turn probability also reported without the last 10 min
 
 
 def pct(sorted_vals, p):
@@ -83,6 +86,10 @@ class ReuseStats:
     def __init__(self):
         self.accesses = 0
         self.hits = 0
+        # Accesses and hits at or after WARM_S (the cache state still
+        # includes everything before it).
+        self.late_accesses = 0
+        self.late_hits = 0
         # Of the hits:
         self.h_reader_fv = 0  # (a) the reader is a first visit
         self.h_writer_fv = 0  # (b) the key's first writer is a first visit
@@ -101,6 +108,9 @@ class ReuseStats:
 
     def access(self, key, t, fv, sess):
         self.accesses += 1
+        late = t >= WARM_S
+        if late:
+            self.late_accesses += 1
         if key == len(self.first_t):
             self.first_t.append(t)
             self.last_t.append(t)
@@ -110,6 +120,8 @@ class ReuseStats:
             self.sessions.append(sess)
             return
         self.hits += 1
+        if late:
+            self.late_hits += 1
         self.reuse_times.append(t - self.last_t[key])
         self.last_t[key] = t
         if fv:
@@ -151,6 +163,9 @@ class ReuseStats:
             f"{prefix}_distinct": len(self.first_t),
             f"{prefix}_hits": h,
             f"{prefix}_hit_ratio": h / self.accesses if self.accesses else float("nan"),
+            f"{prefix}_hit_ratio_from_3600s": (
+                self.late_hits / self.late_accesses if self.late_accesses else float("nan")
+            ),
             f"{prefix}_hit_a_reader_first_visit": sh(self.h_reader_fv),
             f"{prefix}_hit_b_writer_first_visit": sh(self.h_writer_fv),
             f"{prefix}_hit_c_all_earlier_first_visit": sh(self.h_all_fv),
@@ -171,6 +186,10 @@ class ReuseStats:
             f"{prefix}_life_reused_p99_s": pct(life_reused, 0.99),
         }
         return out
+
+
+def _share(flags):
+    return sum(flags) / len(flags) if flags else float("nan")
 
 
 def characterize(path):
@@ -327,6 +346,12 @@ def characterize(path):
         "first_visits": sum(first_visit),
         "first_visit_share": sum(first_visit) / n if n else float("nan"),
         "sessions": len(set(session)),
+        "first_visit_share_first_600s": _share(
+            [first_visit[i] for i in range(n) if recs[i][2] < TAIL_S]
+        ),
+        "first_visit_share_from_600s": _share(
+            [first_visit[i] for i in range(n) if recs[i][2] >= TAIL_S]
+        ),
         "turn_p50": pct(turns, 0.5),
         "turn_p90": pct(turns, 0.9),
         "turn_max": turns[-1] if turns else 0,

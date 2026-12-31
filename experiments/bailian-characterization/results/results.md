@@ -17,6 +17,8 @@
 | first_visits | 23101 | 172800 | 9612 | 26406 |
 | first_visit_share | 0.5365 | 1 | 0.8890 | 0.6139 |
 | sessions | 23101 | 172800 | 9612 | 26406 |
+| first_visit_share_first_600s | 0.7308 | 1 | 0.6507 | 0.7453 |
+| first_visit_share_from_600s | 0.5268 | 1 | 0.9373 | 0.6052 |
 | turn_p50 | 1 | 1 | 1 | 1 |
 | turn_p90 | 4 | 1 | 2 | 5 |
 | turn_max | 37 | 1 | 16 | 54 |
@@ -43,6 +45,7 @@
 | blk16_distinct | 2616778 | 4482110 | 1726171 | 5162917 |
 | blk16_hits | 3636823 | 5312091 | 1487687 | 10267781 |
 | blk16_hit_ratio | 0.5816 | 0.5424 | 0.4629 | 0.6654 |
+| blk16_hit_ratio_from_3600s | 0.6142 | 0.5396 | 0.3854 | 0.6773 |
 | blk16_hit_a_reader_first_visit | 0.1562 | 1 | 0.6739 | 0.5295 |
 | blk16_hit_b_writer_first_visit | 0.7276 | 1 | 0.8638 | 0.8302 |
 | blk16_hit_c_all_earlier_first_visit | 0.2497 | 1 | 0.6955 | 0.5603 |
@@ -65,6 +68,7 @@
 | chk256_distinct | 163070 | 250990 | 107002 | 320072 |
 | chk256_hits | 207774 | 278150 | 88966 | 624718 |
 | chk256_hit_ratio | 0.5603 | 0.5257 | 0.4540 | 0.6612 |
+| chk256_hit_ratio_from_3600s | 0.5956 | 0.5193 | 0.3787 | 0.6732 |
 | chk256_hit_a_reader_first_visit | 0.1218 | 1 | 0.6651 | 0.5290 |
 | chk256_hit_b_writer_first_visit | 0.7025 | 1 | 0.8582 | 0.8258 |
 | chk256_hit_c_all_earlier_first_visit | 0.2672 | 1 | 0.6984 | 0.5717 |
