@@ -65,6 +65,14 @@ every request). No vLLM, LMCache or remote store was run.
   `stranded.md`). They occupy up to 41.6% of the tier on average with the GPU
   off, but cost at most 0.535% of remote GET. A tail-first recency order
   lowers GET by under 0.3% wherever no request overflows the tier.
+- Revisit-distance write admission (CACHESIM-73, `revisit.md`, predictions in
+  `revisit-predictions.md`), on four Qwen-Bailian files. With its turnover
+  gate it raised GPU-off local chunks on every high-turnover arm of
+  `qwen_traceA` (+0.26% to +28.70%) and lowered them on 7 of 7 arms of
+  `qwen_thinking` and 8 of 9 of `qwen_coder`. Without the gate it lowered
+  them on every low-turnover arm (−22.66% to −71.06%). The H100 CPU-tier
+  collapse appears on Bailian: one-instance H100 GET is the same within 5
+  chunks from 5 to 50 GiB on all four files.
 
 ## Question
 
@@ -783,8 +791,10 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary a1c stranded` (`a1c` is described in `a1-concurrency.md`,
-`stranded` in `stranded.md`; `stranded` needs only the downloaded traces). With the
+sizes summary a1c stranded revisit` (`a1c` is described in `a1-concurrency.md`,
+`stranded` in `stranded.md`, `revisit` in `revisit.md`; `stranded` needs only
+the downloaded traces, and `revisit` downloads the Qwen-Bailian files into
+`DATA/bailian`). With the
 traces already downloaded, the build and the stages other than `a1c` took
 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
 of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage
