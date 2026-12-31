@@ -1,0 +1,46 @@
+control,case,expected,observed,holds
+C4,"300 tiny traces x GPU off and on: s3fifo = naive (per request, final S/M/freq/ghost, counters)",600 of 600,600 of 600,True
+C4,"300 tiny traces x GPU off and on: arc = naive (per request, final T1/T2/B1/B2/p, counters)",600 of 600,600 of 600,True
+C4,mutation: s3fifo promotes from S at freq > 0,mismatch on >= 1 trace,mismatch on 206 of 300,True
+C4,mutation (added): arc with delta always 1,mismatch on >= 1 trace,mismatch on 56 of 300,True
+C4,coverage: s3fifo runs with an S-to-M promotion,> 0,381 of 600,True
+C4,coverage: s3fifo runs with a ghost hit,> 0,392 of 600,True
+C4,coverage: arc runs with a B1 hit,> 0,287 of 600,True
+C4,coverage: arc runs with a B2 hit,> 0,234 of 600,True
+C4,coverage: runs (both policies) with an insert into a full tier while pins are held,> 0,712 of 1200,True
+C4,coverage: runs (both policies) with an insert dropped because every resident chunk is pinned,> 0,69 of 1200,True
+C4,coverage: runs (both policies) with an eviction,> 0,1168 of 1200,True
+C6,s3fifo C=10: first 10 inserts all in S,"(10, 0)","(10, 0)",True
+C6,"s3fifo: freq 2 promoted to M, freq 1 evicted to ghost","([0], False, [1])","([0], False, [1])",True
+C6,s3fifo: ghost id reinserted into M with freq 0,"([0, 1], 0, False)","([0, 1], 0, False)",True
+C6,"s3fifo: S exhausted by promotions and a pin, evict from M (no ghost)","([2, 3], [1], [])","([2, 3], [1], [])",True
+C6,"s3fifo: every resident pinned, insert dropped, no state change","((0, 1), (), ((0, 0), (1, 0)), ())","((0, 1), (), ((0, 0), (1, 0)), ())",True
+C6,"arc: case IV.A with |T1| = c drops LRU of T1, no ghost","((1, 2), (), (), (), 0.0)","((1, 2), (), (), (), 0.0)",True
+C6,arc: case IV.B REPLACE moves T1's LRU to B1,"((3,), (1,), (2,), (), 0.0)","((3,), (1,), (2,), (), 0.0)",True
+C6,arc: case II raises p by 1 and REPLACE takes T2,"((3,), (2,), (), (1,), 1.0)","((3,), (2,), (), (1,), 1.0)",True
+C1,qwen_traceB gpu off cpu 250990 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests d7293c45f1c2b38a/d7293c45f1c2b38a/d7293c45f1c2b38a,True
+C1,qwen_traceB gpu h100 cpu 250990 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests d7293c45f1c2b38a/d7293c45f1c2b38a/d7293c45f1c2b38a,True
+C1,qwen_traceA gpu off cpu 163070 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests 0047a9926b657d8b/0047a9926b657d8b/0047a9926b657d8b,True
+C1,qwen_traceA gpu h100 cpu 163070 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests 0047a9926b657d8b/0047a9926b657d8b/0047a9926b657d8b,True
+C1,qwen_thinking gpu off cpu 107002 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests ac919c9ad04dc9fa/ac919c9ad04dc9fa/ac919c9ad04dc9fa,True
+C1,qwen_thinking gpu h100 cpu 107002 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests ac919c9ad04dc9fa/ac919c9ad04dc9fa/ac919c9ad04dc9fa,True
+C1,qwen_coder gpu off cpu 320072 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests 618718630a7627b9/618718630a7627b9/618718630a7627b9,True
+C1,qwen_coder gpu h100 cpu 320072 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests 618718630a7627b9/618718630a7627b9/618718630a7627b9,True
+C1,conversation gpu off cpu 348284 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests c4fe2e64ea1b656b/c4fe2e64ea1b656b/c4fe2e64ea1b656b,True
+C1,conversation gpu h100 cpu 348284 chunks (distinct count),0 evictions; 3 policies identical per request,evictions 0/0/0; output digests c4fe2e64ea1b656b/c4fe2e64ea1b656b/c4fe2e64ea1b656b,True
+C2,40 lru arms against cachesim kv tiers,0 differing requests and footer,0 differences in 0 arms,True
+C3,qwen_thinking gpu off 5 GiB s3fifo run twice,identical digest,5d0f64b4c503394a / 5d0f64b4c503394a,True
+C3,qwen_thinking gpu off 5 GiB arc run twice,identical digest,6a1096102969c99f / 6a1096102969c99f,True
+C5,60 GPU-off arms: local_chunks <= min-bound,0 arms above the bound,0 arms above,True
+C5,qwen_coder 5 GiB min-bound against CACHESIM-78 (added),294199,294199,True
+C5,qwen_coder 10 GiB min-bound against CACHESIM-78 (added),356132,356132,True
+C5,qwen_coder 20 GiB min-bound against CACHESIM-78 (added),404108,404108,True
+C5,qwen_coder 50 GiB min-bound against CACHESIM-78 (added),470908,470908,True
+C5,qwen_thinking 5 GiB min-bound against CACHESIM-78 (added),68137,68137,True
+C5,qwen_thinking 10 GiB min-bound against CACHESIM-78 (added),76742,76742,True
+C5,qwen_thinking 20 GiB min-bound against CACHESIM-78 (added),83803,83803,True
+C5,qwen_thinking 50 GiB min-bound against CACHESIM-78 (added),88452,88452,True
+C5,qwen_traceA 5 GiB min-bound against CACHESIM-78 (added),60837,60837,True
+C5,qwen_traceA 10 GiB min-bound against CACHESIM-78 (added),75789,75789,True
+C5,qwen_traceA 20 GiB min-bound against CACHESIM-78 (added),98240,98240,True
+C5,qwen_traceA 50 GiB min-bound against CACHESIM-78 (added),138185,138185,True

@@ -9,6 +9,7 @@ STAGE is one of:
   time     time one 5 GiB s3fifo arm on qwen_coder, GPU off
   sweep    every arm, controls 1, 2, 3 and 5, the judging table
   all      tiny, then sweep
+  diag     post-hoc: chunks referenced once, request sizes (results/quick-demotion-diag.csv)
 
 DATA_DIR holds bailian/qwen_{traceB,traceA,thinking,coder}_blksz_16.jsonl
 and mooncake/conversation_trace.jsonl. Converted traces go to DATA_DIR/work,
@@ -501,6 +502,29 @@ def stage_sweep(data, bin_, jobs_n):
     print("controls 1, 2, 3, 5 hold", file=sys.stderr)
 
 
+def stage_diag(data):
+    """Post-hoc, added after the sweep: chunk reference counts and request
+    sizes per trace."""
+    from collections import Counter
+    rows = []
+    for t in TRACES:
+        a, _ = common.read(se.parquet_path(data, t))
+        cnt = Counter(x for c in a["chunks"] for x in c)
+        once = sum(1 for v in cnt.values() if v == 1)
+        refs = sum(cnt.values())
+        L = sorted(map(len, a["chunks"]))
+        n = len(L)
+        rows.append(dict(trace=t, distinct_chunks=len(cnt), chunks_referenced_once=once,
+                         once_share_of_distinct=round(once / len(cnt), 4),
+                         once_share_of_references=round(once / refs, 4),
+                         request_chunks_p50=L[n // 2], request_chunks_p99=L[int(n * 0.99)],
+                         request_chunks_max=L[-1],
+                         requests_over_142_chunks=sum(x > 142 for x in L)))
+    common.write_csv(os.path.join(RESULTS, "quick-demotion-diag.csv"), rows, list(rows[0]))
+    for r in rows:
+        print(r, file=sys.stderr)
+
+
 def stage_tiny():
     rows = control4() + control_hand()
     common.write_csv(os.path.join(RESULTS, "quick-demotion-controls.csv"), rows,
@@ -518,7 +542,9 @@ def main():
         return
     data, bin_ = sys.argv[2], sys.argv[3]
     jobs_n = int(sys.argv[4]) if len(sys.argv) > 4 else 4
-    if stage == "time":
+    if stage == "diag":
+        stage_diag(data)
+    elif stage == "time":
         stage_time(data, bin_)
     elif stage == "sweep":
         stage_sweep(data, bin_, jobs_n)

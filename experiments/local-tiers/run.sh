@@ -17,7 +17,7 @@ shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
   STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
-          diag sizes summary a1c stranded session revisit)
+          diag sizes summary a1c stranded session revisit quick)
 fi
 
 # The absolute physical path DATA_DIR names, without creating anything: the
@@ -108,6 +108,18 @@ for s in "${STAGES[@]}"; do
       fi
     done
     /usr/bin/python3 -I "$HERE/revisit.py" "$DATA" "$BIN"
+  elif [ "$s" = quick ]; then
+    # Qwen-Bailian files (Git LFS) at the pinned commit; quick_demotion.py
+    # records their SHA-256 (results/quick-demotion-inputs.csv).
+    mkdir -p "$DATA/bailian"
+    for f in qwen_traceA qwen_traceB qwen_thinking qwen_coder; do
+      if [ ! -f "$DATA/bailian/${f}_blksz_16.jsonl" ]; then
+        curl -sSfL -o "$DATA/bailian/${f}_blksz_16.jsonl" \
+          "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/$BAILIAN_COMMIT/${f}_blksz_16.jsonl"
+      fi
+    done
+    /usr/bin/python3 -I "$HERE/quick_demotion.py" all "$DATA" "$BIN"
+    /usr/bin/python3 -I "$HERE/quick_demotion.py" diag "$DATA" "$BIN"
   else
     /usr/bin/python3 -I "$HERE/run.py" "$s" "$DATA" "$BIN"
   fi

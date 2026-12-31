@@ -1,0 +1,6 @@
+trace,distinct_chunks,chunks_referenced_once,once_share_of_distinct,once_share_of_references,request_chunks_p50,request_chunks_p99,request_chunks_max,requests_over_142_chunks
+qwen_traceB,250990,244109,0.9726,0.4613,2,24,259,14
+qwen_traceA,163070,88489,0.5426,0.2386,4,56,348,17
+qwen_thinking,107002,91661,0.8566,0.4677,14,97,201,10
+qwen_coder,320072,194711,0.6083,0.2061,17,56,100,0
+conversation,348284,260119,0.7469,0.4649,26,333,492,685

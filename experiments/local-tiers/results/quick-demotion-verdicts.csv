@@ -1,0 +1,8 @@
+prediction,trace,detail,verdict
+P1,qwen_traceB,"5 GiB gain 0.476542, counted True",held
+P2,qwen_traceB,"5 GiB gain 0.476542 (counted True), 50 GiB gain 0.153546",held
+P2,qwen_traceA,"5 GiB gain 0.2167 (counted True), 50 GiB gain 0.123495",held
+P2,qwen_thinking,"5 GiB gain 0.299417 (counted True), 50 GiB gain -0.035342",held
+P2,qwen_coder,"5 GiB gain 1.800741 (counted True), 50 GiB gain 0.034213",held
+P2,conversation,"5 GiB gain 0.132346 (counted True), 50 GiB gain 0.265427",refuted
+P3,qwen_traceB vs session traces,"traceB 0.476542; qwen_traceA 0.2167, qwen_thinking 0.299417, qwen_coder 1.800741",refuted

@@ -79,6 +79,14 @@ every request). No vLLM, LMCache or remote store was run.
   them on every low-turnover arm (−22.66% to −71.06%). The H100 CPU-tier
   collapse appears on Bailian: one-instance H100 GET is the same within 27
   chunks from 5 to 50 GiB on all four files.
+- Quick-demotion CPU-tier eviction (CACHESIM-87, `quick-demotion.md`,
+  predictions in `quick-demotion-predictions.md`). With the GPU off, S3-FIFO
+  raises local chunks over LRU in 19 of 20 arms (−3.5% on thinking at 50 GiB
+  to +180% on coder at 5 GiB; +47.7% on `qwen_traceB` at 5 GiB) and ARC in
+  20 of 20, taking up to 78.6% of the gap to the offline bound. With the
+  H100, both lower remote GET on every Bailian arm, by up to 68% (ARC on
+  traceB at 50 GiB), where LRU's GET is the same within 2 chunks from 5 to
+  50 GiB.
 
 ## Question
 
@@ -797,11 +805,11 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary a1c stranded session revisit` (`a1c` is described in `a1-concurrency.md`,
+sizes summary a1c stranded session revisit quick` (`a1c` is described in `a1-concurrency.md`,
 `stranded` in `stranded.md`, `session` in `session-eviction.md`, `revisit` in
-`revisit.md`; `stranded` needs only the downloaded traces, `session` downloads
-three Qwen-Bailian files, and `revisit` downloads all four into
-`DATA/bailian`). With the
+`revisit.md`, `quick` in `quick-demotion.md`; `stranded` needs only the
+downloaded traces, `session` downloads three Qwen-Bailian files, and
+`revisit` and `quick` download all four into `DATA/bailian`). With the
 traces already downloaded, the build and the stages other than `a1c` took
 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
 of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage
