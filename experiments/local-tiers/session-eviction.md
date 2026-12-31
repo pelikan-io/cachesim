@@ -442,6 +442,15 @@ beats LRU in 11 of 12 GPU-off arms, by 0.2% to 183% of `lru`.
   sharing, which is where the owner rule fails here (I1).
 - CACHESIM-62 on Mooncake found the same flat `lru` GET with the GPU on;
   Bailian shows it too. Not a difference.
+- CACHESIM-73 (`experiments/cachesim-73-revisit-admission`) ran the same
+  traces, sizes and geometry with one instance. Its native arms match the
+  `lru` arms here: GPU-off local chunks 32,538 / 48,504 (traceA 5 / 50 GiB),
+  38,919 / 73,143 (thinking), 68,042 / 332,450 (coder), and H100 GET
+  157,874, 14,742 and 287,813 at 5 GiB. With the GPU off, local chunks +
+  GET is 207,774 on traceA for every policy here too. Its finding that a
+  session rule loses on thinking and coder because their reuse crosses
+  sessions points the same way as I1, from a different rule (write
+  admission rather than eviction order).
 
 ## Limits
 
