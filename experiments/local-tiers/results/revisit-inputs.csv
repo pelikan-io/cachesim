@@ -1,0 +1,6 @@
+trace,file,sha256,requests,chunks,null_sessions,sessions,multi_request_sessions,span_s
+qwen_traceA,qwen_traceA_blksz_16.jsonl,07cedc9ed8aff301994ac68ed4aede8123b7603673575eeba9dd677de663db17,43058,370844,0,23101,9012,7199.464
+qwen_thinking,qwen_thinking_blksz_16.jsonl,41ac36d9d1b54d084eeb6b05e9d142ba9d02f8bf79cfc9fff418d8ab7cdee906,10812,195968,0,9612,509,7191.734
+qwen_coder,qwen_coder_blksz_16.jsonl,3d74974cebb7bccb69b1ca6ea210a44d9a3033443c0271ed015327284dea1aff,43011,944790,0,26406,6693,7198.879
+qwen_traceB,qwen_traceB_blksz_16.jsonl,68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59,172800,529140,0,172800,0,7199.97
+conversation,conversation_trace.jsonl,b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df,12031,559542,12031,,,3536.999

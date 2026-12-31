@@ -1,0 +1,13 @@
+trace,prediction,arms,held,failed,verdict,note
+qwen_traceA,p1,9,9,0,held,
+qwen_traceA,p2,1,1,0,held,
+qwen_traceA,p3_gate,9,2,7,refuted,
+qwen_traceA,p3_nogate,9,9,0,held,
+qwen_thinking,p1,7,0,7,refuted,
+qwen_thinking,p2,3,3,0,held,
+qwen_thinking,p3_gate,7,5,2,held,
+qwen_thinking,p3_nogate,7,7,0,held,
+qwen_coder,p1,9,1,8,refuted,
+qwen_coder,p2,1,1,0,held,
+qwen_coder,p3_gate,9,9,0,held,
+qwen_coder,p3_nogate,9,9,0,held,
