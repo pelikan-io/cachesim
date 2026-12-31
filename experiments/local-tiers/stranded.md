@@ -268,8 +268,9 @@ has `tail-first` lowering GET by 1% or more. The largest reduction is 0.283%
 
 Measured: every number in the tables above. They come from `stranded.py` at
 620c83c, through the command under Method, with 4 runs per arm, all
-identical. There is no SystemsLab experiment id. The run identifier is the
-commit that adds `results/stranded*.csv` together with the command.
+identical. There is no SystemsLab experiment id. The run identifier is
+commit ceb58a4, which adds `results/stranded*.csv`, together with the
+command.
 
 Inferred, each with what it rests on:
 
@@ -340,9 +341,9 @@ evidence.
 
 ## Differences from earlier measurements
 
-- `local_chunks`, GET and `cpu_overflow_requests` of the `lmcache` arms
-  agree with `results/cpu-gpu.csv` and `results/sweep.csv` at 5 and 10 GiB.
-  Two examples: conversation, GPU off, 5 GiB, local 22,751, GET 188,507,
+- All 24 `lmcache` arms agree with the same arms in `results/cpu-gpu.csv`
+  on six fields: `local_chunks`, `gpu_skip_chunks`, GET, PUT, total EXISTS
+  and `cpu_overflow_requests`. Two examples: conversation, GPU off, 5 GiB, local 22,751, GET 188,507,
   overflow 626; toolagent, H100, 5 GiB, local 124. They also agree with
   CACHESIM-62's collapse figures, 22 and 124 local chunks with the H100 at
   5 GiB.
