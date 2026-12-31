@@ -1,0 +1,15 @@
+control,case,expected,observed,holds
+C5,hand rule revisit-nogate unmutated,pass,pass,True
+C5,hand rule revisit-fvw-nogate unmutated,pass,pass,True
+C5,hand gate revisit-gate unmutated,pass,pass,True
+C5,hand rule revisit-nogate cutoff-le,fail,fail at requests 10,True
+C5,hand rule revisit-nogate no-allowance,fail,fail at requests 3,True
+C5,hand rule revisit-fvw-nogate cutoff-le,fail,fail at requests 10,True
+C5,hand gate revisit-gate sample-after,fail,"fail: decisions=[(True, False, None), (True, False, None), (False, True, None), (True, False, None)]; rho=[0.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; inserts=5",True
+C1m,"conversation gpu off x1 5 GiB revisit-gate, mutation null-rule (null session not bypassed)",differs from native,"local 21196 against 22751, inserts 21487 against 536791",True
+C1m,"conversation gpu off x1 5 GiB revisit-nogate, mutation null-rule (null session not bypassed)",differs from native,"local 0 against 22751, inserts 0 against 536791",True
+C1,conversation: 80 revisit arms against native,identical per-request outputs and CPU inserts,0 differ,True
+C2,"14 Bailian arms with native rho < 1 at every sample, 2 gated policies each: qwen_traceA gpu off x4 100 GiB; qwen_traceA gpu h100 x4 100 GiB; qwen_thinking gpu off x1 100 GiB; qwen_thinking gpu off x4 50 GiB; qwen_thinking gpu off x4 100 GiB; qwen_thinking gpu h100 x1 100 GiB; qwen_thinking gpu h100 x4 50 GiB; qwen_thinking gpu h100 x4 100 GiB; qwen_coder gpu off x4 100 GiB; qwen_coder gpu h100 x4 100 GiB; qwen_traceB gpu off x4 50 GiB; qwen_traceB gpu off x4 100 GiB; qwen_traceB gpu h100 x4 50 GiB; qwen_traceB gpu h100 x4 100 GiB",identical per-request outputs and CPU inserts; gate never on,0 differ,True
+C3,100 native arms against cachesim kv tiers,0 differing requests and overflow footer,0 differences in 0 arms,True
+C4,500 arms run twice,"identical digest (outputs, totals, decisions, rho samples)",0 arms differ,True
+C6,100 native arms against tiers_model.Model,0 differing requests,0 differences in 0 arms,True

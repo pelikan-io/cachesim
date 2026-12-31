@@ -9,6 +9,7 @@
 set -euo pipefail
 
 MOONCAKE_COMMIT=7edef3e44903c6414ce0ad900871b7caec9c05dd
+BAILIAN_COMMIT=5f7439c51ec248a0c585f7d90a41a6f57773b912
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 ROOT="$(cd "$HERE/../.." && pwd -P)"
 DATA="${1:?usage: run.sh DATA_DIR [STAGE...]}"
@@ -16,7 +17,7 @@ shift
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
   STAGES=(prepare examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p
-          diag sizes summary a1c stranded)
+          diag sizes summary a1c stranded revisit)
 fi
 
 # The absolute physical path DATA_DIR names, without creating anything: the
@@ -75,6 +76,17 @@ for s in "${STAGES[@]}"; do
   echo "== $s" >&2
   if [ "$s" = stranded ]; then
     /usr/bin/python3 -I "$HERE/stranded.py" "$DATA" "$BIN"
+  elif [ "$s" = revisit ]; then
+    # Qwen-Bailian files (Git LFS) at the pinned commit; revisit.py checks
+    # their SHA-256.
+    mkdir -p "$DATA/bailian"
+    for f in qwen_traceA qwen_traceB qwen_thinking qwen_coder; do
+      if [ ! -f "$DATA/bailian/${f}_blksz_16.jsonl" ]; then
+        curl -sSfL -o "$DATA/bailian/${f}_blksz_16.jsonl" \
+          "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/$BAILIAN_COMMIT/${f}_blksz_16.jsonl"
+      fi
+    done
+    /usr/bin/python3 -I "$HERE/revisit.py" "$DATA" "$BIN"
   else
     /usr/bin/python3 -I "$HERE/run.py" "$s" "$DATA" "$BIN"
   fi
