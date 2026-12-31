@@ -65,6 +65,12 @@ every request). No vLLM, LMCache or remote store was run.
   `stranded.md`). They occupy up to 41.6% of the tier on average with the GPU
   off, but cost at most 0.535% of remote GET. A tail-first recency order
   lowers GET by under 0.3% wherever no request overflows the tier.
+- CPU-tier eviction by session next arrival on Qwen-Bailian (CACHESIM-78,
+  `session-eviction.md`). With the GPU off, an offline bound is 21% to 332%
+  above LRU's CPU hits and chunk-level Belady reaches 99.5% or more of that
+  gap. A session-level oracle takes 79% to 95% of it on traceA but falls
+  below LRU on coder at 10 to 50 GiB, where reuse crosses sessions; a
+  session EWMA beats LRU in 11 of 12 arms.
 
 ## Question
 
@@ -783,8 +789,10 @@ experiments/local-tiers/run.sh /path/outside/the/repo
 It downloads the traces at the pinned commit if absent, checks their SHA-256,
 builds `cachesim` with `cargo build --release`, and runs the stages `prepare
 examples controls sweep cpugpu gpu instances perinst a1 a1g a5 a5x a5p diag
-sizes summary a1c stranded` (`a1c` is described in `a1-concurrency.md`,
-`stranded` in `stranded.md`; `stranded` needs only the downloaded traces). With the
+sizes summary a1c stranded session` (`a1c` is described in `a1-concurrency.md`,
+`stranded` in `stranded.md`, `session` in `session-eviction.md`; `stranded`
+needs only the downloaded traces, and `session` also downloads three
+Qwen-Bailian files). With the
 traces already downloaded, the build and the stages other than `a1c` took
 13.5 minutes on a shared machine at load averages of 100 to 160. A subset
 of stages runs with `run.sh DATA STAGE...`, given what each reads: every stage

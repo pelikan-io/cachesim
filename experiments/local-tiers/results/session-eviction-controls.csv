@@ -1,0 +1,44 @@
+control,case,expected,observed,holds
+C5,200 tiny traces: min-bound = exhaustive replay,200 of 200,200 of 200,True
+C5,"min-bound >= best model local_chunks, GPU off",200 of 200,200 of 200,True
+C5,"min-bound >= best model local_chunks, GPU on",200 of 200,200 of 200,True
+C5,"belady = naive rescan, request by request, GPU off and on",200 of 200,200 of 200,True
+C5,"session-ewma and session-oracle (heap) = key rescan at every eviction, GPU off and on (an addition)",800 of 800,800 of 800,True
+C5,mutation: belady next request searched from i+2,mismatch on >= 1 trace,mismatch on 35 of 200,True
+C5,mutation: min-bound next use searched from p+2,mismatch on >= 1 trace,mismatch on 24 of 200,True
+C5,coverage: belady runs with an eviction (of 2 per trace),> 0,344,True
+C5,coverage: traces with min-bound > lru local_chunks,> 0,161,True
+C6,no active owner,"(-1, 0, 7)","(-1, 0, 7)",True
+C6,two active owners,"(100, 0, 7)","(100, 0, 7)",True
+C6,ETA unknown,"(1, 0, 7)","(1, 0, 7)",True
+C6,ETA 12.0 s,"(2, -120, 7)","(2, -120, 7)",True
+C6,ETA 11.96 s,"(3, -120, 7)","(3, -120, 7)",True
+C6,ETA 4.0 s,"(3, -40, 7)","(3, -40, 7)",True
+C6,ETA 1.19 s,"(5, -12, 7)","(5, -12, 7)",True
+C6,ETA 1.2 s,"(4, -12, 7)","(4, -12, 7)",True
+C6,"no gap anywhere: active, ETA unknown","(True, None)","(True, None)",True
+C6,"session EWMA after gaps 10 s, 4 s",8.2,8.2,True
+C6,"global EWMA after gaps 10 s, 4 s",8.2,8.2,True
+C6,"session 0 at 20 s: active, ETA = 8.2 - 6",True,True,True
+C6,session 0 ETA,2.2,2.2,True
+C6,"session 1, no own gap: global estimate, ETA 8.2","(True, 8.2)","(True, 8.2)",True
+C6,session 0 past 2 x estimate: inactive,"(False, None)","(False, None)",True
+C1,Mooncake conversation gpu off cpu 5 GiB: session-ewma vs lru,identical per-request output,output digests 06fd6a8e000072c5 / 06fd6a8e000072c5; evictions 536649 / 536649,True
+C1,Mooncake conversation gpu off cpu 5 GiB: session-oracle vs lru,identical per-request output,output digests 06fd6a8e000072c5 / 06fd6a8e000072c5; evictions 536649 / 536649,True
+C1,Mooncake conversation gpu off cpu 50 GiB: session-ewma vs lru,identical per-request output,output digests 60a458bec435135c / 60a458bec435135c; evictions 533439 / 533439,True
+C1,Mooncake conversation gpu off cpu 50 GiB: session-oracle vs lru,identical per-request output,output digests 60a458bec435135c / 60a458bec435135c; evictions 533439 / 533439,True
+C1,Mooncake conversation gpu h100 cpu 5 GiB: session-ewma vs lru,identical per-request output,output digests 1d763e38d540ff3a / 1d763e38d540ff3a; evictions 534505 / 534505,True
+C1,Mooncake conversation gpu h100 cpu 5 GiB: session-oracle vs lru,identical per-request output,output digests 1d763e38d540ff3a / 1d763e38d540ff3a; evictions 534505 / 534505,True
+C2,qwen_traceA gpu off cpu 163070 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14,True
+C2,qwen_traceA gpu h100 cpu 163070 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14/aea8dfff79612a14,True
+C2,qwen_thinking gpu off cpu 107002 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests 1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412,True
+C2,qwen_thinking gpu h100 cpu 107002 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests 1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412/1a8306a6cae2e412,True
+C2,qwen_coder gpu off cpu 320072 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests 9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7,True
+C2,qwen_coder gpu h100 cpu 320072 chunks (distinct count),0 evictions; 5 policies identical per request,evictions 0/0/0/0/0; digests 9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7/9b2d21171e6925f7,True
+C3,24 lru arms against cachesim kv tiers,0 differing requests and footer,0 differences in 0 arms,True
+C4,qwen_thinking gpu off 5 GiB belady run twice,identical digest,543d783f29b3be16 / 543d783f29b3be16,True
+C4,qwen_thinking gpu off 5 GiB session-ewma run twice,identical digest,7c4de65901cfdb3c / 7c4de65901cfdb3c,True
+C4,qwen_thinking gpu off 5 GiB session-oracle run twice,identical digest,2c1e899be6affde5 / 2c1e899be6affde5,True
+C4,qwen_thinking gpu off 5 GiB wa run twice,identical digest,711600fcfa1f3a18 / 711600fcfa1f3a18,True
+C4,qwen_thinking 5 GiB min-bound run twice,identical,68137 / 68137,True
+C5,120 sweep arms: local_chunks <= min-bound,0 arms above the bound,0 arms above,True
