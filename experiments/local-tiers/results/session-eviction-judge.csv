@@ -1,0 +1,13 @@
+trace,cpu_gib,lru,min_bound,gap,chunks_in,counted,belady,session_ewma,session_oracle,wa,a_oracle_gt_lru,b_ewma_gt_lru,c_ewma_le_oracle
+qwen_traceA,5,32538,60837,28299,370844,True,60702,43034,54974,36884,True,True,True
+qwen_traceA,10,34920,75789,40869,370844,True,75680,46795,69416,41577,True,True,True
+qwen_traceA,20,37942,98240,60298,370844,True,98172,52664,91638,47821,True,True,True
+qwen_traceA,50,48504,138185,89681,370844,True,138160,69772,133346,61021,True,True,True
+qwen_thinking,5,38919,68137,29218,195968,True,68049,53823,29863,36458,False,True,False
+qwen_thinking,10,50334,76742,26408,195968,True,76711,58949,47796,51343,False,True,False
+qwen_thinking,20,62003,83803,21800,195968,True,83793,63932,64349,62169,True,True,True
+qwen_thinking,50,73143,88452,15309,195968,True,88451,70686,80443,73309,True,False,True
+qwen_coder,5,68042,294199,226157,944790,True,293448,192299,91593,46790,True,True,False
+qwen_coder,10,156536,356132,199596,944790,True,355901,252353,118955,104097,False,True,False
+qwen_coder,20,260982,404108,143126,944790,True,403997,281190,152269,253761,False,True,False
+qwen_coder,50,332450,470908,138458,944790,True,470874,333120,208174,344057,False,True,False
